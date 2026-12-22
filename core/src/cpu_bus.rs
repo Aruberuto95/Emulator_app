@@ -45,6 +45,11 @@ pub trait CpuBus {
         self.read_halfword(addr)
     }
 
+    /// Notify the bus whether the CPU is currently executing from BIOS ROM.
+    /// Used by the GBA bus to enforce BIOS open-bus protection; no-op elsewhere.
+    #[inline]
+    fn on_fetch_pc(&mut self, _in_bios: bool) {}
+
     /// Read `out.len()` consecutive words starting at the word-aligned `addr`.
     ///
     /// Exists because LDM is **one instruction that performs up to sixteen bus

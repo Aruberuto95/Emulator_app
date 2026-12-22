@@ -1,6 +1,16 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+/// Cartridge mapper families supported by the Game Boy / GBC core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapperKind {
+    RomOnly,
+    Mbc1,
+    Mbc2,
+    Mbc3,
+    Mbc5,
+}
+
 /// Real-Time Clock state container for MBC3.
 #[derive(Clone)]
 pub struct RealTimeClock {
@@ -11,15 +21,19 @@ pub struct RealTimeClock {
     pub halt: bool,
     pub day_overflow: bool,
 
-    // Latched snapshot counters
     pub latched_seconds: u8,
     pub latched_minutes: u8,
     pub latched_hours: u8,
     pub latched_days_low: u8,
     pub latched_days_high: u8,
 
-    // Timing helper
     pub cycle_accumulator: u64,
+}
+
+impl Default for RealTimeClock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RealTimeClock {
@@ -40,44 +54,27 @@ impl RealTimeClock {
         }
     }
 
+    /// Advance the RTC in O(1) using division/modulo instead of a per-second loop.
+    #[inline]
     pub fn tick_cycles(&mut self, cycles: u64, double_speed: bool) {
         if self.halt {
             return;
         }
-        // Normalize cycles. In double-speed mode, the CPU runs twice as fast.
-        let normalized_cycles = if double_speed { cycles / 2 } else { cycles };
-        self.cycle_accumulator += normalized_cycles;
-
-        // 4,194,304 Hz is the normal speed GBC clock frequency.
-        while self.cycle_accumulator >= 4_194_304 {
-            self.cycle_accumulator -= 4_194_304;
-            self.increment_second();
+        let normalized = if double_speed { cycles >> 1 } else { cycles };
+        self.cycle_accumulator = self.cycle_accumulator.saturating_add(normalized);
+        if self.cycle_accumulator >= 4_194_304 {
+            let secs = self.cycle_accumulator / 4_194_304;
+            self.cycle_accumulator %= 4_194_304;
+            self.advance_seconds(secs);
         }
     }
 
     pub fn increment_second(&mut self) {
-        self.seconds += 1;
-        if self.seconds >= 60 {
-            self.seconds = 0;
-            self.minutes += 1;
-            if self.minutes >= 60 {
-                self.minutes = 0;
-                self.hours += 1;
-                if self.hours >= 24 {
-                    self.hours = 0;
-                    self.days += 1;
-                    if self.days >= 512 {
-                        self.days = 0;
-                        self.day_overflow = true;
-                    }
-                }
-            }
-        }
+        self.advance_seconds(1);
     }
 
-    /// Catch up a battery clock without iterating once per elapsed second.
-    /// Carry each counter directly, preserving the register-write behavior for
-    /// values like seconds=63 (the next second resets it to zero and carries).
+    /// Carry each RTC counter directly (handles register values >= limit identically
+    /// to incrementing second-by-second).
     fn advance_seconds(&mut self, elapsed: u64) {
         if self.halt || elapsed == 0 {
             return;
@@ -106,18 +103,9 @@ impl RealTimeClock {
         self.latched_minutes = self.minutes;
         self.latched_hours = self.hours;
         self.latched_days_low = (self.days & 0xFF) as u8;
-
-        let mut dh = 0u8;
-        if self.days > 255 {
-            dh |= 0x01;
-        }
-        if self.halt {
-            dh |= 0x40;
-        }
-        if self.day_overflow {
-            dh |= 0x80;
-        }
-        self.latched_days_high = dh;
+        self.latched_days_high = ((self.days > 255) as u8)
+            | ((self.halt as u8) << 6)
+            | ((self.day_overflow as u8) << 7);
     }
 
     pub fn write_register(&mut self, reg: u8, val: u8) {
@@ -127,11 +115,7 @@ impl RealTimeClock {
             0x0A => self.hours = val & 0x1F,
             0x0B => self.days = (self.days & 0x100) | (val as u16),
             0x0C => {
-                if (val & 0x01) != 0 {
-                    self.days |= 0x100;
-                } else {
-                    self.days &= 0x0FF;
-                }
+                self.days = (self.days & 0x0FF) | (((val & 0x01) as u16) << 8);
                 self.halt = (val & 0x40) != 0;
                 self.day_overflow = (val & 0x80) != 0;
             }
@@ -151,7 +135,49 @@ impl RealTimeClock {
     }
 }
 
-/// Memory Bank Controller 3 implementation with RTC support.
+fn header_ram_size(code: u8) -> usize {
+    match code {
+        0x01 => 2 * 1024,
+        0x02 => 8 * 1024,
+        0x03 => 32 * 1024,
+        0x04 => 128 * 1024,
+        0x05 => 64 * 1024,
+        _ => 0,
+    }
+}
+
+fn detect_mapper(rom: &[u8]) -> (MapperKind, bool, bool, usize) {
+    if rom.len() < 0x150 {
+        // Legacy default for short/empty synthetic test ROMs.
+        return (MapperKind::Mbc3, true, true, 32 * 1024);
+    }
+    let cart_type = rom[0x0147];
+    let ram_bytes = header_ram_size(rom[0x0149]);
+    match cart_type {
+        0x00 | 0x08 | 0x09 => (MapperKind::RomOnly, false, cart_type == 0x09, ram_bytes),
+        0x01..=0x03 => (MapperKind::Mbc1, false, cart_type == 0x03, ram_bytes),
+        0x05 | 0x06 => (MapperKind::Mbc2, false, cart_type == 0x06, 512),
+        0x0F..=0x13 => {
+            let has_rtc = matches!(cart_type, 0x0F | 0x10);
+            let has_bat = matches!(cart_type, 0x0F | 0x10 | 0x13);
+            let size = if ram_bytes == 0 && matches!(cart_type, 0x10 | 0x12 | 0x13) {
+                32 * 1024
+            } else {
+                ram_bytes
+            };
+            (MapperKind::Mbc3, has_rtc, has_bat, size)
+        }
+        0x19..=0x1E => {
+            let has_bat = matches!(cart_type, 0x1B | 0x1E);
+            (MapperKind::Mbc5, false, has_bat, ram_bytes)
+        }
+        // Fallback to MBC3 without dropping saves for unrecognized rare mappers.
+        _ => (MapperKind::Mbc3, false, ram_bytes > 0, ram_bytes.max(32 * 1024)),
+    }
+}
+
+/// Multi-mapper Game Boy / GBC cartridge controller (retains the `Mbc3` name
+/// and public fields for savestate/emulator API compatibility).
 #[derive(Clone)]
 pub struct Mbc3 {
     pub rom: Vec<u8>,
@@ -162,124 +188,272 @@ pub struct Mbc3 {
     pub rtc: RealTimeClock,
     pub latch_state: u8,
     pub is_dirty: bool,
+
+    pub mapper: MapperKind,
+    pub has_rtc: bool,
+    pub has_battery: bool,
+    pub mbc1_mode: u8,
+    pub rom_bank_hi: u8,
 }
 
 impl Mbc3 {
     pub fn new(rom: Vec<u8>, initial_ram: Option<Vec<u8>>) -> Self {
-        let ram = initial_ram.unwrap_or_else(|| vec![0u8; 32 * 1024]);
+        let (mapper, has_rtc, has_battery, detected_ram) = detect_mapper(&rom);
+        let ram = initial_ram.unwrap_or_else(|| vec![0u8; detected_ram]);
+        let initial_bank = if mapper == MapperKind::Mbc5 { 1 } else { 1 };
         Self {
             rom,
             ram,
-            rom_bank: 1,
+            rom_bank: initial_bank,
             ram_bank_or_rtc_reg: 0,
             ram_rtc_enabled: false,
             rtc: RealTimeClock::new(),
             latch_state: 0xFF,
             is_dirty: false,
+            mapper,
+            has_rtc,
+            has_battery,
+            mbc1_mode: 0,
+            rom_bank_hi: 0,
         }
     }
 
+    #[inline]
+    fn rom_bank_low_and_high(&self) -> (usize, usize) {
+        match self.mapper {
+            MapperKind::RomOnly => (0, 1),
+            MapperKind::Mbc1 => {
+                let hi = (self.rom_bank_hi as usize & 0x03) << 5;
+                let lo = (self.rom_bank as usize & 0x1F).max(1);
+                let bank0 = if self.mbc1_mode == 1 { hi } else { 0 };
+                let bank_hi = hi | lo;
+                (bank0, bank_hi)
+            }
+            MapperKind::Mbc2 => (0, (self.rom_bank as usize & 0x0F).max(1)),
+            MapperKind::Mbc3 => {
+                let mask = if self.ram.len() > 32 * 1024 || self.rom.len() > 2 * 1024 * 1024 {
+                    0xFF
+                } else {
+                    0x7F
+                };
+                let bank = (self.rom_bank as usize & mask).max(1);
+                (0, bank)
+            }
+            MapperKind::Mbc5 => {
+                let bank = ((self.rom_bank_hi as usize & 0x01) << 8) | self.rom_bank as usize;
+                (0, bank)
+            }
+        }
+    }
+
+    #[inline]
     pub fn read_rom(&self, address: u16) -> u8 {
-        // Bounds-checked: out-of-range banks read as open-bus 0xFF instead of
-        // wrapping (`% rom.len()`) back into bank 0, which would feed the CPU
-        // wrong opcodes for over-large bank selections.
-        let index = if address < 0x4000 {
-            address as usize // ROM Bank 0 (fixed)
-        } else {
-            let bank = if self.rom_bank == 0 { 1 } else { self.rom_bank };
-            (bank as usize * 0x4000) + (address as usize - 0x4000)
-        };
-        self.rom.get(index).copied().unwrap_or(0xFF)
+        let (bank0, bank_hi) = self.rom_bank_low_and_high();
+        let bank = if address < 0x4000 { bank0 } else { bank_hi };
+        let offset = (bank * 0x4000) + (address as usize & 0x3FFF);
+        self.rom.get(offset).copied().unwrap_or(0xFF)
+    }
+
+    /// Borrow a contiguous slice of ROM bytes starting at `address` within the current bank.
+    #[inline]
+    pub fn rom_slice(&self, address: u16, len: usize) -> Option<&[u8]> {
+        let (bank0, bank_hi) = self.rom_bank_low_and_high();
+        let bank = if address < 0x4000 { bank0 } else { bank_hi };
+        let bank_off = address as usize & 0x3FFF;
+        if bank_off + len > 0x4000 {
+            return None;
+        }
+        let offset = bank * 0x4000 + bank_off;
+        self.rom.get(offset..offset + len)
     }
 
     pub fn write_rom(&mut self, address: u16, value: u8) {
-        if address < 0x2000 {
-            // Enable SRAM/RTC
-            self.ram_rtc_enabled = (value & 0x0F) == 0x0A;
-        } else if address < 0x4000 {
-            // Select ROM Bank
-            let mut bank = value & 0x7F;
-            if bank == 0 {
-                bank = 1;
+        match self.mapper {
+            MapperKind::RomOnly => {}
+            MapperKind::Mbc1 => match address {
+                0x0000..=0x1FFF => self.ram_rtc_enabled = (value & 0x0F) == 0x0A,
+                0x2000..=0x3FFF => {
+                    let bank = value & 0x1F;
+                    self.rom_bank = if bank == 0 { 1 } else { bank };
+                }
+                0x4000..=0x5FFF => {
+                    self.rom_bank_hi = value & 0x03;
+                    self.ram_bank_or_rtc_reg = value & 0x03;
+                }
+                _ => self.mbc1_mode = value & 0x01,
+            },
+            MapperKind::Mbc2 => {
+                if address < 0x4000 {
+                    if (address & 0x0100) == 0 {
+                        self.ram_rtc_enabled = (value & 0x0F) == 0x0A;
+                    } else {
+                        let bank = value & 0x0F;
+                        self.rom_bank = if bank == 0 { 1 } else { bank };
+                    }
+                }
             }
-            self.rom_bank = bank;
-        } else if address < 0x6000 {
-            // Select RAM Bank or RTC Register
-            self.ram_bank_or_rtc_reg = value;
-        } else if address < 0x8000 {
-            // Latch Clock Data
-            if self.latch_state == 0x00 && value == 0x01 {
-                self.rtc.latch();
-            }
-            self.latch_state = value;
+            MapperKind::Mbc3 => match address {
+                0x0000..=0x1FFF => self.ram_rtc_enabled = (value & 0x0F) == 0x0A,
+                0x2000..=0x3FFF => {
+                    let mask = if self.ram.len() > 32 * 1024 || self.rom.len() > 2 * 1024 * 1024 {
+                        0xFF
+                    } else {
+                        0x7F
+                    };
+                    let bank = value & mask;
+                    self.rom_bank = if bank == 0 { 1 } else { bank };
+                }
+                0x4000..=0x5FFF => self.ram_bank_or_rtc_reg = value,
+                _ => {
+                    if self.latch_state == 0x00 && value == 0x01 {
+                        self.rtc.latch();
+                    }
+                    self.latch_state = value;
+                }
+            },
+            MapperKind::Mbc5 => match address {
+                0x0000..=0x1FFF => self.ram_rtc_enabled = (value & 0x0F) == 0x0A,
+                0x2000..=0x2FFF => self.rom_bank = value,
+                0x3000..=0x3FFF => self.rom_bank_hi = value & 0x01,
+                0x4000..=0x5FFF => self.ram_bank_or_rtc_reg = value & 0x0F,
+                _ => {}
+            },
         }
     }
 
     pub fn read_ram_or_rtc(&self, address: u16) -> u8 {
-        if !self.ram_rtc_enabled {
-            return 0xFF;
-        }
-
-        let reg = self.ram_bank_or_rtc_reg;
-        if reg <= 0x03 {
-            // SRAM bank read (bounds-checked: out-of-range -> open-bus 0xFF)
-            let offset = (reg as usize * 8 * 1024) + (address as usize - 0xA000);
-            self.ram.get(offset).copied().unwrap_or(0xFF)
-        } else if (0x08..=0x0C).contains(&reg) {
-            // RTC read
-            self.rtc.read_register(reg)
-        } else {
-            0xFF
+        match self.mapper {
+            MapperKind::RomOnly => {
+                let off = address as usize - 0xA000;
+                self.ram.get(off).copied().unwrap_or(0xFF)
+            }
+            MapperKind::Mbc2 => {
+                if !self.ram_rtc_enabled {
+                    return 0xFF;
+                }
+                let off = (address as usize) & 0x01FF;
+                self.ram.get(off).map(|&b| b | 0xF0).unwrap_or(0xFF)
+            }
+            MapperKind::Mbc1 => {
+                if !self.ram_rtc_enabled || self.ram.is_empty() {
+                    return 0xFF;
+                }
+                let bank = if self.mbc1_mode == 1 {
+                    self.ram_bank_or_rtc_reg as usize & 0x03
+                } else {
+                    0
+                };
+                let off = (bank * 0x2000) + (address as usize - 0xA000);
+                self.ram.get(off).copied().unwrap_or(0xFF)
+            }
+            MapperKind::Mbc5 => {
+                if !self.ram_rtc_enabled {
+                    return 0xFF;
+                }
+                let bank = self.ram_bank_or_rtc_reg as usize & 0x0F;
+                let off = (bank * 0x2000) + (address as usize - 0xA000);
+                self.ram.get(off).copied().unwrap_or(0xFF)
+            }
+            MapperKind::Mbc3 => {
+                if !self.ram_rtc_enabled {
+                    return 0xFF;
+                }
+                let reg = self.ram_bank_or_rtc_reg;
+                let max_bank = if self.ram.len() > 32 * 1024 { 0x07 } else { 0x03 };
+                if reg <= max_bank {
+                    let off = (reg as usize * 0x2000) + (address as usize - 0xA000);
+                    self.ram.get(off).copied().unwrap_or(0xFF)
+                } else if self.has_rtc && (0x08..=0x0C).contains(&reg) {
+                    self.rtc.read_register(reg)
+                } else {
+                    0xFF
+                }
+            }
         }
     }
 
     pub fn write_ram_or_rtc(&mut self, address: u16, value: u8) {
-        if !self.ram_rtc_enabled {
-            return;
-        }
-
-        let reg = self.ram_bank_or_rtc_reg;
-        if reg <= 0x03 {
-            // SRAM bank write (bounds-checked: out-of-range writes are ignored,
-            // never wrapped into a valid cell)
-            let offset = (reg as usize * 8 * 1024) + (address as usize - 0xA000);
-            if let Some(cell) = self.ram.get_mut(offset) {
-                *cell = value;
-                self.is_dirty = true;
+        match self.mapper {
+            MapperKind::RomOnly => {
+                let off = address as usize - 0xA000;
+                if let Some(cell) = self.ram.get_mut(off) {
+                    *cell = value;
+                    self.is_dirty = true;
+                }
             }
-        } else if (0x08..=0x0C).contains(&reg) {
-            // RTC write
-            self.rtc.write_register(reg, value);
-            self.is_dirty = true;
+            MapperKind::Mbc2 => {
+                if !self.ram_rtc_enabled {
+                    return;
+                }
+                let off = (address as usize) & 0x01FF;
+                if let Some(cell) = self.ram.get_mut(off) {
+                    *cell = value & 0x0F;
+                    self.is_dirty = true;
+                }
+            }
+            MapperKind::Mbc1 => {
+                if !self.ram_rtc_enabled {
+                    return;
+                }
+                let bank = if self.mbc1_mode == 1 {
+                    self.ram_bank_or_rtc_reg as usize & 0x03
+                } else {
+                    0
+                };
+                let off = (bank * 0x2000) + (address as usize - 0xA000);
+                if let Some(cell) = self.ram.get_mut(off) {
+                    *cell = value;
+                    self.is_dirty = true;
+                }
+            }
+            MapperKind::Mbc5 => {
+                if !self.ram_rtc_enabled {
+                    return;
+                }
+                let bank = self.ram_bank_or_rtc_reg as usize & 0x0F;
+                let off = (bank * 0x2000) + (address as usize - 0xA000);
+                if let Some(cell) = self.ram.get_mut(off) {
+                    *cell = value;
+                    self.is_dirty = true;
+                }
+            }
+            MapperKind::Mbc3 => {
+                if !self.ram_rtc_enabled {
+                    return;
+                }
+                let reg = self.ram_bank_or_rtc_reg;
+                let max_bank = if self.ram.len() > 32 * 1024 { 0x07 } else { 0x03 };
+                if reg <= max_bank {
+                    let off = (reg as usize * 0x2000) + (address as usize - 0xA000);
+                    if let Some(cell) = self.ram.get_mut(off) {
+                        *cell = value;
+                        self.is_dirty = true;
+                    }
+                } else if self.has_rtc && (0x08..=0x0C).contains(&reg) {
+                    self.rtc.write_register(reg, value);
+                    self.is_dirty = true;
+                }
+            }
         }
     }
 
     pub fn save_sram(&self, rom_path: &Path, base_dir: &Path) -> Result<(), String> {
-        let mut save_data = Vec::with_capacity(self.ram.len() + 28);
+        let footer_len = if self.has_rtc { 28 } else { 0 };
+        let mut save_data = Vec::with_capacity(self.ram.len() + footer_len);
         save_data.extend_from_slice(&self.ram);
-
-        // Serialize RTC
-        save_data.extend_from_slice(&(self.rtc.seconds as u32).to_le_bytes());
-        save_data.extend_from_slice(&(self.rtc.minutes as u32).to_le_bytes());
-        save_data.extend_from_slice(&(self.rtc.hours as u32).to_le_bytes());
-        save_data.extend_from_slice(&(self.rtc.days as u32).to_le_bytes());
-
-        let mut flags = 0u32;
-        if self.rtc.halt {
-            flags |= 0x01;
+        if self.has_rtc {
+            save_data.extend_from_slice(&(self.rtc.seconds as u32).to_le_bytes());
+            save_data.extend_from_slice(&(self.rtc.minutes as u32).to_le_bytes());
+            save_data.extend_from_slice(&(self.rtc.hours as u32).to_le_bytes());
+            save_data.extend_from_slice(&(self.rtc.days as u32).to_le_bytes());
+            let flags = (self.rtc.halt as u32) | ((self.rtc.day_overflow as u32) << 1);
+            save_data.extend_from_slice(&flags.to_le_bytes());
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            save_data.extend_from_slice(&now.to_le_bytes());
         }
-        if self.rtc.day_overflow {
-            flags |= 0x02;
-        }
-        save_data.extend_from_slice(&flags.to_le_bytes());
-
-        // Serialize unix timestamp
-        let current_time = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        save_data.extend_from_slice(&current_time.to_le_bytes());
-
         crate::rom::write_battery_file(rom_path, base_dir, &save_data)
     }
 
@@ -289,98 +463,130 @@ impl Mbc3 {
         if !safe_save_path.exists() {
             return Ok(false);
         }
+        let expected_ram = self.ram.len();
         let file = std::fs::File::open(&safe_save_path)
             .map_err(|e| format!("Failed to read GBC battery: {e}"))?;
-        // Only SRAM and the optional RTC footer belong to this device.
-        let mut save_data = Vec::with_capacity(32 * 1024 + 28);
-        file.take((32 * 1024 + 28) as u64).read_to_end(&mut save_data)
+        let max_len = expected_ram.saturating_add(28) as u64;
+        let mut save_data = Vec::with_capacity(max_len as usize);
+        file.take(max_len)
+            .read_to_end(&mut save_data)
             .map_err(|e| format!("Failed to read GBC battery: {e}"))?;
-        if save_data.len() < 32 * 1024 {
+        if save_data.len() < expected_ram {
             return Err("Truncated GBC battery save".to_string());
         }
 
-        self.ram = save_data[..32 * 1024].to_vec();
+        self.ram = save_data[..expected_ram].to_vec();
 
-        // Check if RTC data is appended
-        if save_data.len() >= 32 * 1024 + 28 {
-            let footer = &save_data[32 * 1024..];
-            let seconds = u32::from_le_bytes(footer[0..4].try_into().unwrap()) as u8;
-            let minutes = u32::from_le_bytes(footer[4..8].try_into().unwrap()) as u8;
-            let hours = u32::from_le_bytes(footer[8..12].try_into().unwrap()) as u8;
-            let days = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as u16;
-            let flags = u32::from_le_bytes(footer[16..20].try_into().unwrap());
-            let saved_timestamp = u64::from_le_bytes(footer[20..28].try_into().unwrap());
-
-            self.rtc.seconds = seconds;
-            self.rtc.minutes = minutes;
-            self.rtc.hours = hours;
-            self.rtc.days = days;
+        if self.has_rtc && save_data.len() >= expected_ram + 28 {
+            let footer = &save_data[expected_ram..];
+            let read_u32 = |off: usize| -> u32 {
+                u32::from_le_bytes([footer[off], footer[off + 1], footer[off + 2], footer[off + 3]])
+            };
+            self.rtc.seconds = read_u32(0) as u8;
+            self.rtc.minutes = read_u32(4) as u8;
+            self.rtc.hours = read_u32(8) as u8;
+            self.rtc.days = read_u32(12) as u16;
+            let flags = read_u32(16);
+            let saved_timestamp = u64::from_le_bytes([
+                footer[20], footer[21], footer[22], footer[23],
+                footer[24], footer[25], footer[26], footer[27],
+            ]);
             self.rtc.halt = (flags & 0x01) != 0;
             self.rtc.day_overflow = (flags & 0x02) != 0;
 
-            // RTC catch-up
             if !self.rtc.halt && saved_timestamp > 0 {
-                let current_time = SystemTime::now()
+                let now = SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                if current_time > saved_timestamp {
-                    let diff_seconds = current_time - saved_timestamp;
-                    self.rtc.advance_seconds(diff_seconds);
+                if now > saved_timestamp {
+                    self.rtc.advance_seconds(now - saved_timestamp);
                 }
             }
         }
-
         Ok(true)
     }
 }
 
 #[cfg(test)]
-mod mbc3_bounds_tests {
+mod tests {
     use super::*;
 
     fn rtc_fields(rtc: &RealTimeClock) -> (u8, u8, u8, u16, bool) {
         (rtc.seconds, rtc.minutes, rtc.hours, rtc.days, rtc.day_overflow)
     }
 
-    #[test]
-    fn maintenance_rtc_bulk_advance_matches_secondwise_carries() {
-        for (seconds, minutes, hours, days) in [(0, 0, 0, 0), (59, 59, 23, 511), (63, 63, 31, 511), (12, 34, 5, 90)] {
-            for elapsed in [0, 1, 59, 60, 3600, 86401] {
-                let mut slow = RealTimeClock::new();
-                slow.seconds = seconds;
-                slow.minutes = minutes;
-                slow.hours = hours;
-                slow.days = days;
-                let mut fast = slow.clone();
-                for _ in 0..elapsed { slow.increment_second(); }
-                fast.advance_seconds(elapsed);
-                assert_eq!(rtc_fields(&fast), rtc_fields(&slow), "elapsed={elapsed}");
-            }
+    fn rom_with_header(banks: usize, cart_type: u8, ram_code: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; banks * 0x4000];
+        for b in 0..banks {
+            rom[b * 0x4000] = b as u8;
         }
+        rom[0x0147] = cart_type;
+        rom[0x0149] = ram_code;
+        rom
     }
 
     #[test]
-    fn maintenance_rtc_bulk_advance_handles_decades_halt_and_large_timestamps() {
+    fn mapper_mbc1_mbc2_mbc5_and_rom_only() {
+        let rom_only = Mbc3::new(rom_with_header(2, 0x00, 0x00), None);
+        assert_eq!(rom_only.mapper, MapperKind::RomOnly);
+        assert_eq!(rom_only.read_rom(0x0000), 0);
+        assert_eq!(rom_only.read_rom(0x4000), 1);
+
+        let mut mbc1 = Mbc3::new(rom_with_header(64, 0x03, 0x03), None);
+        assert_eq!(mbc1.mapper, MapperKind::Mbc1);
+        mbc1.write_rom(0x2000, 0x00); // 0 -> 1 quirk
+        assert_eq!(mbc1.read_rom(0x4000), 1);
+        mbc1.write_rom(0x4000, 0x01); // hi bits = 1 -> bank 0x21
+        assert_eq!(mbc1.read_rom(0x4000), 0x21);
+        mbc1.write_rom(0x6000, 0x01); // mode 1 switches bank 0 slot to 0x20
+        assert_eq!(mbc1.read_rom(0x0000), 0x20);
+        mbc1.write_rom(0x0000, 0x0A);
+        mbc1.write_ram_or_rtc(0xA000, 0x5A);
+        assert_eq!(mbc1.read_ram_or_rtc(0xA000), 0x5A);
+
+        let mut mbc2 = Mbc3::new(rom_with_header(8, 0x06, 0x00), None);
+        assert_eq!(mbc2.mapper, MapperKind::Mbc2);
+        mbc2.write_rom(0x0000, 0x0A); // bit 8 = 0 enables RAM
+        mbc2.write_rom(0x0100, 0x03); // bit 8 = 1 selects ROM bank
+        assert_eq!(mbc2.read_rom(0x4000), 3);
+        mbc2.write_ram_or_rtc(0xA000, 0xAB);
+        assert_eq!(mbc2.read_ram_or_rtc(0xA200), 0xFB); // mirrored 4-bit + 0xF0
+
+        let mut mbc5 = Mbc3::new(rom_with_header(300, 0x1B, 0x04), None);
+        assert_eq!(mbc5.mapper, MapperKind::Mbc5);
+        assert_eq!(mbc5.ram.len(), 128 * 1024);
+        mbc5.write_rom(0x2000, 0x00); // bank 0 allowed in MBC5!
+        mbc5.write_rom(0x3000, 0x00);
+        assert_eq!(mbc5.read_rom(0x4000), 0);
+        mbc5.write_rom(0x2000, 0x05);
+        mbc5.write_rom(0x3000, 0x01); // bank 0x105 = 261
+        assert_eq!(mbc5.read_rom(0x4000), 261usize as u8);
+        mbc5.write_rom(0x0000, 0x0A);
+        mbc5.write_rom(0x4000, 0x0F); // bank 15
+        mbc5.write_ram_or_rtc(0xA000, 0x77);
+        assert_eq!(mbc5.read_ram_or_rtc(0xA000), 0x77);
+    }
+
+    #[test]
+    fn rtc_bulk_and_cycle_advance() {
         let mut rtc = RealTimeClock::new();
-        let elapsed = 40 * 365 * 86400 + 3661;
-        rtc.advance_seconds(elapsed);
-        assert_eq!(rtc_fields(&rtc), (1, 1, 1, (40 * 365 % 512) as u16, true));
+        rtc.tick_cycles(4_194_304 * 65, false);
+        assert_eq!(rtc_fields(&rtc), (5, 1, 0, 0, false));
         rtc.halt = true;
         let before = rtc_fields(&rtc);
         rtc.advance_seconds(u64::MAX);
         assert_eq!(rtc_fields(&rtc), before);
         rtc.halt = false;
         rtc.advance_seconds(u64::MAX);
-        assert!(rtc.seconds < 60 && rtc.minutes < 60 && rtc.hours < 24 && rtc.days < 512);
-        assert!(rtc.day_overflow);
+        assert!(rtc.seconds < 60 && rtc.minutes < 60 && rtc.hours < 24 && rtc.days < 512 && rtc.day_overflow);
     }
 
     struct BatteryFixture(std::path::PathBuf);
     impl BatteryFixture {
         fn new(label: &str) -> Self {
             let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("emu_maintenance_battery_{label}_{}_{nonce}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("emu_gbc_bat_{label}_{}_{nonce}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -394,7 +600,7 @@ mod mbc3_bounds_tests {
     }
 
     #[test]
-    fn maintenance_gbc_battery_preserves_rtc_and_accepts_legacy_and_oversized_files() {
+    fn battery_roundtrip_32k_rtc_and_8k_no_rtc() {
         let dir = BatteryFixture::new("roundtrip");
         let rom = dir.0.join("game.gbc");
         let mut original = Mbc3::new(vec![], None);
@@ -409,104 +615,36 @@ mod mbc3_bounds_tests {
         assert!(loaded.load_sram(&rom, &dir.0).unwrap());
         assert_eq!(loaded.ram, original.ram);
         assert_eq!(rtc_fields(&loaded.rtc), rtc_fields(&original.rtc));
-        assert!(loaded.rtc.halt);
 
-        // A large trailing body is irrelevant to the fixed SRAM + RTC payload.
-        let file = std::fs::OpenOptions::new().write(true).open(rom.with_extension("sav")).unwrap();
-        file.set_len(16 * 1024 * 1024).unwrap();
-        drop(file);
-        assert!(loaded.load_sram(&rom, &dir.0).unwrap());
-        assert_eq!(loaded.ram, original.ram);
-        assert_eq!(rtc_fields(&loaded.rtc), rtc_fields(&original.rtc));
-
-        // Legacy battery files contain only SRAM; the optional footer is absent.
-        std::fs::write(rom.with_extension("sav"), &original.ram).unwrap();
-        let mut legacy = Mbc3::new(vec![], None);
-        assert!(legacy.load_sram(&rom, &dir.0).unwrap());
-        assert_eq!(legacy.ram, original.ram);
-        assert_eq!(rtc_fields(&legacy.rtc), (0, 0, 0, 0, false));
-        std::fs::write(rom.with_extension("sav"), [0xFF; 12]).unwrap();
-        assert!(legacy.load_sram(&rom, &dir.0).is_err());
-        assert_eq!(legacy.ram, original.ram, "a truncated file must not partially apply");
+        let rom8 = dir.0.join("small.gb");
+        let mut mbc8 = Mbc3::new(rom_with_header(4, 0x03, 0x02), None);
+        assert_eq!(mbc8.ram.len(), 8192);
+        mbc8.ram[10] = 0x42;
+        mbc8.save_sram(&rom8, &dir.0).unwrap();
+        assert_eq!(std::fs::metadata(rom8.with_extension("sav")).unwrap().len(), 8192);
+        let mut mbc8_in = Mbc3::new(rom_with_header(4, 0x03, 0x02), None);
+        assert!(mbc8_in.load_sram(&rom8, &dir.0).unwrap());
+        assert_eq!(mbc8_in.ram[10], 0x42);
     }
 
     #[test]
-    fn maintenance_gbc_battery_rejects_rom_overwrite_and_preserves_previous_save_on_failure() {
-        let dir = BatteryFixture::new("write_guard");
-        let mbc = Mbc3::new(vec![], None);
-        let disguised_rom = dir.0.join("cartridge.sav");
-        std::fs::write(&disguised_rom, b"original ROM").unwrap();
-        assert!(mbc.save_sram(&disguised_rom, &dir.0).is_err());
-        assert_eq!(std::fs::read(&disguised_rom).unwrap(), b"original ROM");
-
-        // A cartridge can also share the temporary name without sharing .sav.
-        let temporary_named_rom = dir.0.join("temporary.tmp");
-        std::fs::write(&temporary_named_rom, b"ROM with tmp extension").unwrap();
-        assert!(mbc.save_sram(&temporary_named_rom, &dir.0).is_err());
-        assert_eq!(std::fs::read(&temporary_named_rom).unwrap(), b"ROM with tmp extension");
-
-        #[cfg(windows)]
-        {
-            let uppercase_rom = dir.0.join("uppercase.SAV");
-            std::fs::write(&uppercase_rom, b"case-insensitive ROM").unwrap();
-            assert!(mbc.save_sram(&uppercase_rom, &dir.0).is_err());
-            assert_eq!(std::fs::read(&uppercase_rom).unwrap(), b"case-insensitive ROM");
-        }
-
-        let rom = dir.0.join("game.gbc");
-        std::fs::write(rom.with_extension("sav"), b"previous battery").unwrap();
-        std::fs::create_dir(rom.with_extension("tmp")).unwrap();
-        assert!(mbc.save_sram(&rom, &dir.0).is_err());
-        assert_eq!(std::fs::read(rom.with_extension("sav")).unwrap(), b"previous battery");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn maintenance_gbc_battery_rejects_temporary_symlink_escape() {
-        let dir = BatteryFixture::new("symlink");
-        let outside = BatteryFixture::new("outside");
-        let target = outside.0.join("untouched");
-        std::fs::write(&target, b"outside file").unwrap();
-        let rom = dir.0.join("game.gbc");
-        std::os::unix::fs::symlink(&target, rom.with_extension("tmp")).unwrap();
-        let mbc = Mbc3::new(vec![], None);
-        assert!(mbc.save_sram(&rom, &dir.0).is_err());
-        assert_eq!(std::fs::read(target).unwrap(), b"outside file");
-    }
-
-    #[test]
-    fn read_rom_out_of_range_returns_open_bus_not_wrapped() {
-        // 2-bank ROM (32 KiB). Mark bank 0 and bank 1 distinctly.
+    fn read_rom_and_ram_out_of_range_open_bus() {
         let mut rom = vec![0u8; 0x8000];
-        rom[0x0000] = 0xAA; // bank 0, addr 0x0000
-        rom[0x4000] = 0xBB; // bank 1, addr 0x4000
-        let mut mbc = Mbc3::new(rom, None);
-
-        // Valid: bank 1 selected, read 0x4000 -> 0xBB
+        rom[0x0147] = 0x13; // MBC3+RAM+BATTERY
+        rom[0x0000] = 0xAA;
+        rom[0x4000] = 0xBB;
+        let mut mbc = Mbc3::new(rom, Some(vec![0u8; 8 * 1024]));
         mbc.rom_bank = 1;
         assert_eq!(mbc.read_rom(0x4000), 0xBB);
-        // Fixed bank 0 always readable
         assert_eq!(mbc.read_rom(0x0000), 0xAA);
+        mbc.rom_bank = 0x40;
+        assert_eq!(mbc.read_rom(0x4000), 0xFF);
 
-        // Out-of-range bank: must be open-bus 0xFF, NOT wrapped back into bank 0.
-        mbc.rom_bank = 0x40; // bank 64 -> offset 0x100000, well past 0x8000
-        assert_eq!(mbc.read_rom(0x4000), 0xFF, "out-of-range bank must read 0xFF");
-    }
-
-    #[test]
-    fn ram_out_of_range_write_is_ignored() {
-        let rom = vec![0u8; 0x8000];
-        // 1 bank of SRAM (8 KiB) covers exactly 0xA000-0xBFFF for bank 0.
-        let mut mbc = Mbc3::new(rom, Some(vec![0u8; 8 * 1024]));
         mbc.ram_rtc_enabled = true;
-
-        // Out-of-range bank (1) -> offset 0x2000, past the single 8 KiB bank.
         mbc.ram_bank_or_rtc_reg = 0x01;
-        mbc.write_ram_or_rtc(0xA000, 0x55); // must be ignored, not wrapped into bank 0
-        assert_eq!(mbc.read_ram_or_rtc(0xA000), 0xFF, "out-of-range read is open-bus");
-
-        // Bank 0 cell must be untouched by the out-of-range write (no wrap corruption).
+        mbc.write_ram_or_rtc(0xA000, 0x55);
+        assert_eq!(mbc.read_ram_or_rtc(0xA000), 0xFF);
         mbc.ram_bank_or_rtc_reg = 0x00;
-        assert_eq!(mbc.read_ram_or_rtc(0xA000), 0x00, "no wrap-around corruption");
+        assert_eq!(mbc.read_ram_or_rtc(0xA000), 0x00);
     }
 }

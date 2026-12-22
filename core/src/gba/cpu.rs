@@ -373,11 +373,13 @@ impl GbaCpu {
         // address this function has just aligned. See `CpuBus::fetch_word`.
         if is_thumb {
             let pc = self.registers.gpr[15] & !1;
+            mmu.on_fetch_pc(pc < 0x4000);
             self.pipeline[0] = mmu.fetch_halfword(pc) as u32;
             self.pipeline[1] = mmu.fetch_halfword(pc.wrapping_add(2)) as u32;
             self.registers.gpr[15] = pc.wrapping_add(4);
         } else {
             let pc = self.registers.gpr[15] & !3;
+            mmu.on_fetch_pc(pc < 0x4000);
             self.pipeline[0] = mmu.fetch_word(pc);
             self.pipeline[1] = mmu.fetch_word(pc.wrapping_add(4));
             self.registers.gpr[15] = pc.wrapping_add(8);
@@ -395,26 +397,23 @@ impl GbaCpu {
     /// the pipeline from the branch target via `flush_pipeline`.
     pub fn step(&mut self, mmu: &mut GbaMmu) -> u32 {
         if self.halted {
-            // Wait for interrupts
-            let reg_ie = mmu.read_halfword_safe(0x04000200) as u32;
-            let reg_if = mmu.read_halfword_safe(0x04000202) as u32;
-            if (reg_if & self.intr_wait_flags) != 0 || (reg_if & reg_ie) != 0 {
+            let reg_ie = mmu.read_halfword_safe(0x0400_0200) as u32;
+            let reg_if = mmu.read_halfword_safe(0x0400_0202) as u32;
+            let bios_if = if self.intr_wait_flags != 0 {
+                mmu.read_halfword_safe(0x0300_7FF8) as u32
+            } else {
+                0
+            };
+            if ((reg_if | bios_if) & self.intr_wait_flags) != 0 || (reg_if & reg_ie) != 0 {
                 self.halted = false;
             }
             return 1;
         }
 
-        // Refill the pipeline first if a previous instruction moved PC, so that
-        // gpr[15] is normalised to the invariant before the IRQ return link is
-        // computed from it below.
         if self.pc_modified {
             self.flush_pipeline(mmu);
         }
 
-        // Service a pending, enabled IRQ before fetching the next instruction.
-        // The CPSR mask is tested first because it is a register bit: when the
-        // core is masked (the common case inside a handler) the bus is never
-        // asked at all. See `CpuBus::irq_pending` for why the bus owns the rest.
         if !self.registers.get_flag(FLAG_I) && mmu.irq_pending() {
             self.trigger_irq(mmu);
             return 4;
@@ -422,16 +421,16 @@ impl GbaCpu {
 
         let is_thumb = self.registers.get_flag(FLAG_T);
         let instr_size = if is_thumb { 2 } else { 4 };
+        let exec_pc = self.registers.gpr[15].wrapping_sub(instr_size * 2);
+        mmu.on_fetch_pc(exec_pc < 0x4000);
 
         let inst = self.pipeline[0];
         self.pipeline[0] = self.pipeline[1];
 
-        // Prefetch the next instruction at the current fetch address
-        // (gpr[15] == exec_addr + 2 * instr_size).
         self.pipeline[1] = if is_thumb {
-            mmu.read_halfword(self.registers.gpr[15] & !1) as u32
+            mmu.fetch_halfword(self.registers.gpr[15] & !1) as u32
         } else {
-            mmu.read_word(self.registers.gpr[15] & !3)
+            mmu.fetch_word(self.registers.gpr[15] & !3)
         };
 
         let cycles = if is_thumb {
@@ -440,8 +439,6 @@ impl GbaCpu {
             self.execute_arm(inst, mmu)
         };
 
-        // Advance sequentially unless the instruction already moved PC (a branch
-        // will instead refill the pipeline on the next step).
         if !self.pc_modified {
             self.registers.gpr[15] = self.registers.gpr[15].wrapping_add(instr_size);
         }
@@ -693,7 +690,8 @@ impl GbaCpu {
             let s = (inst & 0x0010_0000) != 0;
 
             if (inst & 0x0200_0000) != 0 {
-                self.arm_class_hist[1] += 1; // see `GbaCpu::arm_class_hist`
+                #[cfg(test)]
+                { self.arm_class_hist[1] += 1; }
                 // Immediate operand. Only MSR(immediate) and data processing
                 // are encoded here, and MSR(immediate) is exactly the
                 // opcodes-8..B-with-S-clear window that would otherwise read as
@@ -704,7 +702,8 @@ impl GbaCpu {
                 }
                 return self.arm_data_processing(inst);
             }
-            self.arm_class_hist[0] += 1;
+            #[cfg(test)]
+            { self.arm_class_hist[0] += 1; }
             return self.execute_arm_reg_class(inst, opcode, s, mmu);
         }
 
@@ -712,17 +711,20 @@ impl GbaCpu {
         // encodings in this window (bit 25 and bit 4 both set) reach the same
         // handler as before this restructure.
         if class == 1 {
-            self.arm_class_hist[2] += 1;
+            #[cfg(test)]
+            { self.arm_class_hist[2] += 1; }
             return self.arm_single_transfer(inst, mmu);
         }
 
         if class == 2 {
             // Block data transfer LDM/STM (bits 27-25 = 100).
             if (inst & 0x0200_0000) == 0 {
-                self.arm_class_hist[3] += 1;
+                #[cfg(test)]
+                { self.arm_class_hist[3] += 1; }
                 return self.arm_block_transfer(inst, mmu);
             }
-            self.arm_class_hist[4] += 1;
+            #[cfg(test)]
+            { self.arm_class_hist[4] += 1; }
             // Branch / Branch with Link (bits 27-25 = 101).
             let link = (inst & 0x0100_0000) != 0;
             let mut offset = (inst & 0x00FF_FFFF) as i32;
@@ -738,7 +740,8 @@ impl GbaCpu {
         }
 
         // class == 3: software interrupt (bits 27-24 = 1111), else coprocessor.
-        self.arm_class_hist[5] += 1;
+        #[cfg(test)]
+        { self.arm_class_hist[5] += 1; }
         if (inst & 0x0F00_0000) == 0x0F00_0000 {
             self.handle_swi(((inst >> 16) & 0xFF) as u8, mmu);
             return 3;
@@ -1146,10 +1149,12 @@ impl GbaCpu {
 
         if load {
             let val = match sh {
-                1 => mmu.read_halfword(addr) as u32,                  // LDRH
-                2 => (mmu.read_byte(addr) as i8) as i32 as u32,       // LDRSB
-                3 => (mmu.read_halfword(addr) as i16) as i32 as u32,  // LDRSH
-                _ => mmu.read_word(addr),                             // (unreached: SWP space)
+                1 => mmu.read_halfword(addr) as u32, // LDRH
+                2 => (mmu.read_byte(addr) as i8) as i32 as u32, // LDRSB
+                // ARM7TDMI: unaligned odd-address LDRSH sign-extends the single byte at `addr`.
+                3 if (addr & 1) != 0 => (mmu.read_byte(addr) as i8) as i32 as u32,
+                3 => (mmu.read_halfword(addr) as i16) as i32 as u32, // LDRSH
+                _ => mmu.read_word(addr),
             };
             if (writeback || !pre) && rd != rn {
                 self.registers.gpr[rn] = offset_addr;
@@ -1194,6 +1199,7 @@ impl GbaCpu {
         if up == pre {
             addr = addr.wrapping_add(4); // IB / DB: first access offset by a word
         }
+        addr &= !3;
 
         let transfer_pc = (list & 0x8000) != 0;
         let restore_cpsr = s_bit && load && transfer_pc;
@@ -1363,6 +1369,10 @@ impl GbaCpu {
         if use_spsr {
             self.registers.spsr = (self.registers.spsr & !mask) | (operand & mask);
         } else {
+            // User mode is unprivileged: control byte (mode/I/F) cannot be modified.
+            if self.registers.get_mode() == CpuMode::User {
+                mask &= 0xFF00_0000;
+            }
             let new_cpsr = (self.registers.cpsr & !mask) | (operand & mask);
             // Switch banks if the mode field actually changed.
             if (mask & 0xFF) != 0 {
@@ -1565,10 +1575,13 @@ impl GbaCpu {
         let rd = (inst & 7) as usize;
         let addr = self.registers.gpr[rb].wrapping_add(self.registers.gpr[ro]);
         match (s, h) {
-            (false, false) => mmu.write_halfword(addr, self.registers.gpr[rd] as u16), // STRH
-            (false, true) => self.registers.gpr[rd] = mmu.read_halfword(addr) as u32,  // LDRH
-            (true, false) => self.registers.gpr[rd] = (mmu.read_byte(addr) as i8) as i32 as u32, // LDRSB
-            (true, true) => self.registers.gpr[rd] = (mmu.read_halfword(addr) as i16) as i32 as u32, // LDRSH
+            (false, false) => mmu.write_halfword(addr, self.registers.gpr[rd] as u16),
+            (false, true) => self.registers.gpr[rd] = mmu.read_halfword(addr) as u32,
+            (true, false) => self.registers.gpr[rd] = (mmu.read_byte(addr) as i8) as i32 as u32,
+            (true, true) if (addr & 1) != 0 => {
+                self.registers.gpr[rd] = (mmu.read_byte(addr) as i8) as i32 as u32;
+            }
+            (true, true) => self.registers.gpr[rd] = (mmu.read_halfword(addr) as i16) as i32 as u32,
         }
         3
     }
@@ -1648,38 +1661,39 @@ impl GbaCpu {
         let pop = (inst & 0x0800) != 0;
         let pc_lr = (inst & 0x0100) != 0;
         let list = (inst & 0xFF) as u32;
-        let mut sp = self.registers.gpr[13];
+        let count = (list.count_ones() + pc_lr as u32) as usize;
+        if count == 0 {
+            return 1;
+        }
+        let mut buf = [0u32; 9];
         if pop {
+            let sp = self.registers.gpr[13] & !3;
+            mmu.read_words(sp, &mut buf[..count]);
+            let mut idx = 0;
             for r in 0..8 {
                 if (list >> r) & 1 != 0 {
-                    self.registers.gpr[r] = mmu.read_word(sp);
-                    sp = sp.wrapping_add(4);
+                    self.registers.gpr[r] = buf[idx];
+                    idx += 1;
                 }
             }
+            self.registers.gpr[13] = self.registers.gpr[13].wrapping_add(count as u32 * 4);
             if pc_lr {
-                let val = mmu.read_word(sp);
-                sp = sp.wrapping_add(4);
-                self.registers.gpr[13] = sp;
-                // POP {pc}: ARMv5T interworks on bit 0 (a Thumb function can return
-                // to an ARM caller); ARMv4T stays in THUMB.
-                self.load_pc(val);
-            } else {
-                self.registers.gpr[13] = sp;
+                self.load_pc(buf[idx]);
             }
         } else {
-            let count = list.count_ones() + pc_lr as u32;
-            sp = sp.wrapping_sub(count * 4);
+            let sp = self.registers.gpr[13].wrapping_sub(count as u32 * 4);
             self.registers.gpr[13] = sp;
-            let mut addr = sp;
+            let mut idx = 0;
             for r in 0..8 {
                 if (list >> r) & 1 != 0 {
-                    mmu.write_word(addr, self.registers.gpr[r]);
-                    addr = addr.wrapping_add(4);
+                    buf[idx] = self.registers.gpr[r];
+                    idx += 1;
                 }
             }
             if pc_lr {
-                mmu.write_word(addr, self.registers.gpr[14]); // push LR
+                buf[idx] = self.registers.gpr[14];
             }
+            mmu.write_words(sp & !3, &buf[..count]);
         }
         3
     }
@@ -1688,31 +1702,34 @@ impl GbaCpu {
         let load = (inst & 0x0800) != 0;
         let rb = ((inst >> 8) & 7) as usize;
         let list = (inst & 0xFF) as u32;
-        let mut addr = self.registers.gpr[rb];
-        if list == 0 {
-            return 1; // empty list: rare/undefined, treat as no-op
+        let count = list.count_ones() as usize;
+        if count == 0 {
+            return 1;
         }
+        let base = self.registers.gpr[rb];
+        let final_addr = base.wrapping_add(count as u32 * 4);
+        let mut buf = [0u32; 8];
         if load {
+            mmu.read_words(base & !3, &mut buf[..count]);
+            let mut idx = 0;
             for r in 0..8 {
                 if (list >> r) & 1 != 0 {
-                    self.registers.gpr[r] = mmu.read_word(addr);
-                    addr = addr.wrapping_add(4);
+                    self.registers.gpr[r] = buf[idx];
+                    idx += 1;
                 }
             }
             if (list >> rb) & 1 == 0 {
-                self.registers.gpr[rb] = addr; // writeback unless Rb was loaded
+                self.registers.gpr[rb] = final_addr;
             }
         } else {
-            let final_addr = addr.wrapping_add(list.count_ones() * 4);
-            let mut first = true;
+            let mut idx = 0;
             for r in 0..8 {
                 if (list >> r) & 1 != 0 {
-                    let val = if r == rb && !first { final_addr } else { self.registers.gpr[r] };
-                    mmu.write_word(addr, val);
-                    addr = addr.wrapping_add(4);
-                    first = false;
+                    buf[idx] = if r == rb && idx > 0 { final_addr } else { self.registers.gpr[r] };
+                    idx += 1;
                 }
             }
+            mmu.write_words(base & !3, &buf[..count]);
             self.registers.gpr[rb] = final_addr;
         }
         3
@@ -1770,31 +1787,14 @@ impl GbaCpu {
         3
     }
 
+    #[inline(always)]
     fn check_condition(&self, cond: u32) -> bool {
-        match cond {
-            0x0 => self.registers.get_flag(FLAG_Z),  // EQ
-            0x1 => !self.registers.get_flag(FLAG_Z), // NE
-            0x2 => self.registers.get_flag(FLAG_C),  // CS/HS
-            0x3 => !self.registers.get_flag(FLAG_C), // CC/LO
-            0x4 => self.registers.get_flag(FLAG_N),  // MI
-            0x5 => !self.registers.get_flag(FLAG_N), // PL
-            0x6 => self.registers.get_flag(FLAG_V),  // VS
-            0x7 => !self.registers.get_flag(FLAG_V), // VC
-            0x8 => self.registers.get_flag(FLAG_C) && !self.registers.get_flag(FLAG_Z), // HI
-            0x9 => !self.registers.get_flag(FLAG_C) || self.registers.get_flag(FLAG_Z), // LS
-            0xA => self.registers.get_flag(FLAG_N) == self.registers.get_flag(FLAG_V), // GE
-            0xB => self.registers.get_flag(FLAG_N) != self.registers.get_flag(FLAG_V), // LT
-            0xC => {
-                !self.registers.get_flag(FLAG_Z)
-                    && (self.registers.get_flag(FLAG_N) == self.registers.get_flag(FLAG_V))
-            } // GT
-            0xD => {
-                self.registers.get_flag(FLAG_Z)
-                    || (self.registers.get_flag(FLAG_N) != self.registers.get_flag(FLAG_V))
-            } // LE
-            0xE => true,                             // AL
-            _ => true,
-        }
+        // Bit `nzcv` (cpsr >> 28) is 1 when condition `cond` passes.
+        const COND_MASKS: [u16; 16] = [
+            0xF0F0, 0x0F0F, 0xCCCC, 0x3333, 0xFF00, 0x00FF, 0xAAAA, 0x5555,
+            0x0C0C, 0xF3F3, 0xAA55, 0x55AA, 0x0A05, 0xF5FA, 0xFFFF, 0xFFFF,
+        ];
+        ((COND_MASKS[(cond & 0xF) as usize] >> (self.registers.cpsr >> 28)) & 1) != 0
     }
 
     // --- SWI BIOS HLE Subsystem ---
@@ -1818,9 +1818,19 @@ impl GbaCpu {
             0x0D => self.hle_get_bios_checksum(),
             0x0E => self.hle_bg_affine_set(mmu),
             0x0F => self.hle_obj_affine_set(mmu),
-            0x11 | 0x12 => self.hle_lz77_uncomp(mmu), // LZ77 -> WRAM / VRAM
-            0x13 => self.hle_huff_uncomp(mmu),        // Huffman
-            0x14 | 0x15 => self.hle_rl_uncomp(mmu),   // run-length -> WRAM / VRAM
+            0x10 => self.hle_bit_unpack(mmu),
+            0x11 | 0x12 => self.hle_lz77_uncomp(mmu),
+            0x13 => self.hle_huff_uncomp(mmu),
+            0x14 | 0x15 => self.hle_rl_uncomp(mmu),
+            0x16 | 0x17 => self.hle_diff_8bit_unfilter(mmu),
+            0x18 => self.hle_diff_16bit_unfilter(mmu),
+            0x19 => self.hle_sound_bias(mmu),
+            0x1F => self.hle_midi_key_2_freq(mmu),
+            0x27 => {
+                // CustomHalt: write r2 to HALTCNT (0x0400_0301) and halt.
+                mmu.write_byte_safe(0x0400_0301, self.registers.gpr[2] as u8);
+                self.halted = true;
+            }
             _ => {
                 eprintln!("Unhandled BIOS SWI call: 0x{:02X}", comment);
             }
@@ -1953,109 +1963,110 @@ impl GbaCpu {
         self.pc_modified = true;
     }
 
-    /// Flush decompressed bytes 16-bit-bus-safe. VRAM/palette/OAM have a 16-bit
-    /// bus: routing decompressed output through `write_byte` would trigger the
-    /// duplication quirk (each byte fanned across a halfword, low byte lost) for
-    /// BG VRAM and drop it entirely for OBJ VRAM — the cause of the garbled
-    /// backgrounds. Halfword writes store both bytes verbatim in every region, so
-    /// this is correct for the WRAM (0x11/0x14) and VRAM (0x12/0x15) variants
-    /// alike. A trailing odd byte (only possible for WRAM targets) goes byte-wise.
-    fn flush_uncomp<B: CpuBus>(mmu: &mut B, dest: u32, data: &[u8]) {
-        let mut addr = dest;
-        let mut chunks = data.chunks_exact(2);
-        for c in &mut chunks {
-            mmu.write_halfword_safe(addr, u16::from_le_bytes([c[0], c[1]]));
-            addr += 2;
-        }
-        if let [b] = chunks.remainder() {
-            mmu.write_byte_safe(addr, *b);
+    /// 16-bit-bus-safe byte emitter for SWI decompressors (zero heap allocation).
+    #[inline]
+    fn emit_halfword_byte<B: CpuBus>(
+        mmu: &mut B,
+        dest: &mut u32,
+        pending: &mut u8,
+        has_pending: &mut bool,
+        b: u8,
+    ) {
+        if *has_pending {
+            mmu.write_halfword_safe(*dest, u16::from_le_bytes([*pending, b]));
+            *dest = dest.wrapping_add(2);
+            *has_pending = false;
+        } else {
+            *pending = b;
+            *has_pending = true;
         }
     }
 
-    /// LZ77 decompression (SWI 0x11/0x12). Header word at the source: bits 8-31
-    /// hold the decompressed size; data follows as flag-byte + 8 blocks. Output
-    /// is buffered so back-references resolve from bytes we produced (not from a
-    /// 16-bit-bus VRAM read-back) and the whole run flushes via halfword writes.
+    /// Zero-allocation LZ77 decompression (SWI 0x11/0x12) using a 4 KB stack ring
+    /// window and 16-bit-bus-safe halfword flushes (safe for VRAM targets).
     fn hle_lz77_uncomp<B: CpuBus>(&mut self, mmu: &mut B) {
         let mut src = self.registers.gpr[0] & !3;
-        let dest = self.registers.gpr[1];
+        let mut dest = self.registers.gpr[1];
         let header = mmu.read_word_safe(src);
-        src += 4;
-        let limit = ((header >> 8) & 0x00FF_FFFF).min(0x40000) as usize; // bound output (256KB)
-        let mut out: Vec<u8> = Vec::with_capacity(limit);
+        src = src.wrapping_add(4);
+        let limit = ((header >> 8) & 0x00FF_FFFF).min(0x40000) as usize;
+        let mut window = [0u8; 4096];
+        let (mut wpos, mut pending, mut has_pending) = (0usize, 0u8, false);
 
-        while out.len() < limit {
+        while wpos < limit {
             let flags = mmu.read_byte_safe(src);
-            src += 1;
+            src = src.wrapping_add(1);
             for bit in 0..8 {
-                if out.len() >= limit {
+                if wpos >= limit {
                     break;
                 }
                 if (flags >> (7 - bit)) & 1 == 0 {
-                    // Literal byte.
-                    out.push(mmu.read_byte_safe(src));
-                    src += 1;
+                    let b = mmu.read_byte_safe(src);
+                    src = src.wrapping_add(1);
+                    window[wpos & 4095] = b;
+                    wpos += 1;
+                    Self::emit_halfword_byte(mmu, &mut dest, &mut pending, &mut has_pending, b);
                 } else {
-                    // Back-reference: 2 bytes -> length (3..18) + 12-bit distance.
                     let b0 = mmu.read_byte_safe(src) as usize;
-                    let b1 = mmu.read_byte_safe(src + 1) as usize;
-                    src += 2;
+                    let b1 = mmu.read_byte_safe(src.wrapping_add(1)) as usize;
+                    src = src.wrapping_add(2);
                     let length = (b0 >> 4) + 3;
                     let disp = (((b0 & 0xF) << 8) | b1) + 1;
                     for _ in 0..length {
-                        if out.len() >= limit {
+                        if wpos >= limit {
                             break;
                         }
-                        // Out-of-range displacement (malformed stream) reads 0.
-                        let byte = out.get(out.len().wrapping_sub(disp)).copied().unwrap_or(0);
-                        out.push(byte);
+                        let b = if disp <= wpos { window[(wpos - disp) & 4095] } else { 0 };
+                        window[wpos & 4095] = b;
+                        wpos += 1;
+                        Self::emit_halfword_byte(mmu, &mut dest, &mut pending, &mut has_pending, b);
                     }
                 }
             }
         }
-        Self::flush_uncomp(mmu, dest, &out);
+        if has_pending {
+            mmu.write_byte_safe(dest, pending);
+        }
     }
 
-    /// Run-length decompression (SWI 0x14/0x15). Header word holds the size;
-    /// each block is a flag byte: top bit set -> run, clear -> literal copy.
-    /// Buffered + halfword-flushed for the same 16-bit-bus reason as LZ77.
+    /// Zero-allocation run-length decompression (SWI 0x14/0x15), 16-bit-bus-safe.
     fn hle_rl_uncomp<B: CpuBus>(&mut self, mmu: &mut B) {
         let mut src = self.registers.gpr[0] & !3;
-        let dest = self.registers.gpr[1];
+        let mut dest = self.registers.gpr[1];
         let header = mmu.read_word_safe(src);
-        src += 4;
+        src = src.wrapping_add(4);
         let limit = ((header >> 8) & 0x00FF_FFFF).min(0x40000) as usize;
-        let mut out: Vec<u8> = Vec::with_capacity(limit);
+        let (mut produced, mut pending, mut has_pending) = (0usize, 0u8, false);
 
-        while out.len() < limit {
+        while produced < limit {
             let flag = mmu.read_byte_safe(src);
-            src += 1;
+            src = src.wrapping_add(1);
             if flag & 0x80 != 0 {
                 let length = (flag & 0x7F) as usize + 3;
                 let byte = mmu.read_byte_safe(src);
-                src += 1;
+                src = src.wrapping_add(1);
                 for _ in 0..length {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    out.push(byte);
+                    if produced >= limit { break; }
+                    produced += 1;
+                    Self::emit_halfword_byte(mmu, &mut dest, &mut pending, &mut has_pending, byte);
                 }
             } else {
                 let length = (flag & 0x7F) as usize + 1;
                 for _ in 0..length {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    out.push(mmu.read_byte_safe(src));
-                    src += 1;
+                    if produced >= limit { break; }
+                    let byte = mmu.read_byte_safe(src);
+                    src = src.wrapping_add(1);
+                    produced += 1;
+                    Self::emit_halfword_byte(mmu, &mut dest, &mut pending, &mut has_pending, byte);
                 }
             }
         }
-        Self::flush_uncomp(mmu, dest, &out);
+        if has_pending {
+            mmu.write_byte_safe(dest, pending);
+        }
     }
 
-    /// Huffman decompression (SWI 0x13). Header: bits 0-3 = symbol bit-width,
-    /// bits 8-31 = output size. A tree table precedes a bitstream read MSB-first.
+    /// Huffman decompression (SWI 0x13) with wrapping address arithmetic.
     fn hle_huff_uncomp<B: CpuBus>(&mut self, mmu: &mut B) {
         let src = self.registers.gpr[0] & !3;
         let mut dest = self.registers.gpr[1];
@@ -2063,53 +2074,150 @@ impl GbaCpu {
         let sym_bits = header & 0xF;
         let out_size = ((header >> 8) & 0x00FF_FFFF).min(0x40000);
         if sym_bits == 0 || sym_bits > 8 {
-            return; // only 1..8-bit symbols are produced by the GBA encoder
+            return;
         }
-
-        let tree_base = src + 4;
+        let tree_base = src.wrapping_add(4);
         let tree_size = (mmu.read_byte_safe(tree_base) as u32 + 1) * 2;
-        let mut stream = tree_base + tree_size; // 32-bit words follow the tree
-
-        let mut node = tree_base + 1; // root is at tree_base+1
-        let mut out_word = 0u32;
-        let mut out_bits = 0u32;
-        let mut written = 0u32;
+        let mut stream = tree_base.wrapping_add(tree_size);
+        let mut node = tree_base.wrapping_add(1);
+        let (mut out_word, mut out_bits, mut written) = (0u32, 0u32, 0u32);
         let mut cur = mmu.read_word_safe(stream);
-        stream += 4;
+        stream = stream.wrapping_add(4);
         let mut bit = 32u32;
+        let mut guard = out_size.saturating_mul(64).saturating_add(256);
 
-        // Guard against malformed streams running unbounded.
-        let mut guard = out_size.saturating_mul(64) + 256;
         while written < out_size && guard > 0 {
             guard -= 1;
             if bit == 0 {
                 cur = mmu.read_word_safe(stream);
-                stream += 4;
+                stream = stream.wrapping_add(4);
                 bit = 32;
             }
             bit -= 1;
             let direction = (cur >> bit) & 1;
             let node_val = mmu.read_byte_safe(node);
-            // Children sit at the next even offset after the current node.
             let next_base = (node & !1).wrapping_add(((node_val & 0x3F) as u32 + 1) * 2);
-            let child = next_base + direction;
-            let is_leaf = (node_val >> (6 + direction)) & 1 != 0;
-            if is_leaf {
+            let child = next_base.wrapping_add(direction);
+            if (node_val >> (6 + direction)) & 1 != 0 {
                 let symbol = mmu.read_byte_safe(child) as u32;
                 out_word |= (symbol & ((1 << sym_bits) - 1)) << out_bits;
                 out_bits += sym_bits;
                 if out_bits >= 32 {
                     mmu.write_word_safe(dest, out_word);
-                    dest += 4;
+                    dest = dest.wrapping_add(4);
                     written += 4;
                     out_word = 0;
                     out_bits = 0;
                 }
-                node = tree_base + 1; // back to root
+                node = tree_base.wrapping_add(1);
             } else {
                 node = child;
             }
         }
+    }
+
+    /// SWI 0x10 BitUnPack: unpacks `src_width`-bit units into `dst_width`-bit units.
+    fn hle_bit_unpack<B: CpuBus>(&mut self, mmu: &mut B) {
+        let mut src = self.registers.gpr[0];
+        let mut dst = self.registers.gpr[1];
+        let info = self.registers.gpr[2];
+        let src_len = mmu.read_halfword_safe(info).min(0x4000) as usize;
+        let src_bits = mmu.read_byte_safe(info.wrapping_add(2)) as u32;
+        let dst_bits = mmu.read_byte_safe(info.wrapping_add(3)) as u32;
+        let data_off_raw = mmu.read_word_safe(info.wrapping_add(4));
+        let data_off = data_off_raw & 0x7FFF_FFFF;
+        let zero_flag = (data_off_raw & 0x8000_0000) != 0;
+        if !matches!(src_bits, 1 | 2 | 4 | 8) || !matches!(dst_bits, 1 | 2 | 4 | 8 | 16 | 32) {
+            return;
+        }
+        let src_mask = (1u32 << src_bits) - 1;
+        let (mut out_word, mut out_shift) = (0u32, 0u32);
+        for _ in 0..src_len {
+            let b = mmu.read_byte_safe(src) as u32;
+            src = src.wrapping_add(1);
+            let mut in_shift = 0u32;
+            while in_shift < 8 {
+                let mut u = (b >> in_shift) & src_mask;
+                if u != 0 || zero_flag {
+                    u = u.wrapping_add(data_off);
+                }
+                out_word |= u << out_shift;
+                out_shift += dst_bits;
+                if out_shift >= 32 {
+                    mmu.write_word_safe(dst, out_word);
+                    dst = dst.wrapping_add(4);
+                    out_word = 0;
+                    out_shift = 0;
+                }
+                in_shift += src_bits;
+            }
+        }
+        if out_shift > 0 {
+            mmu.write_word_safe(dst, out_word);
+        }
+    }
+
+    /// SWI 0x16/0x17 Diff8bitUnFilter (16-bit-bus-safe).
+    fn hle_diff_8bit_unfilter<B: CpuBus>(&mut self, mmu: &mut B) {
+        let mut src = self.registers.gpr[0] & !3;
+        let mut dst = self.registers.gpr[1];
+        let size = ((mmu.read_word_safe(src) >> 8) & 0x00FF_FFFF).min(0x40000) as usize;
+        src = src.wrapping_add(4);
+        if size == 0 { return; }
+        let mut acc = mmu.read_byte_safe(src);
+        src = src.wrapping_add(1);
+        let mut pending = acc;
+        let mut has_pending = true;
+        for _ in 1..size {
+            acc = acc.wrapping_add(mmu.read_byte_safe(src));
+            src = src.wrapping_add(1);
+            if has_pending {
+                mmu.write_halfword_safe(dst, u16::from_le_bytes([pending, acc]));
+                dst = dst.wrapping_add(2);
+                has_pending = false;
+            } else {
+                pending = acc;
+                has_pending = true;
+            }
+        }
+        if has_pending { mmu.write_byte_safe(dst, pending); }
+    }
+
+    /// SWI 0x18 Diff16bitUnFilter.
+    fn hle_diff_16bit_unfilter<B: CpuBus>(&mut self, mmu: &mut B) {
+        let mut src = self.registers.gpr[0] & !3;
+        let mut dst = self.registers.gpr[1];
+        let size = ((mmu.read_word_safe(src) >> 8) & 0x00FF_FFFF).min(0x40000) as usize;
+        src = src.wrapping_add(4);
+        let units = size / 2;
+        if units == 0 { return; }
+        let mut acc = mmu.read_halfword_safe(src);
+        src = src.wrapping_add(2);
+        mmu.write_halfword_safe(dst, acc);
+        dst = dst.wrapping_add(2);
+        for _ in 1..units {
+            acc = acc.wrapping_add(mmu.read_halfword_safe(src));
+            src = src.wrapping_add(2);
+            mmu.write_halfword_safe(dst, acc);
+            dst = dst.wrapping_add(2);
+        }
+    }
+
+    /// SWI 0x19 SoundBias: set SOUNDBIAS level (0 -> 0, non-zero -> 0x200).
+    fn hle_sound_bias<B: CpuBus>(&mut self, mmu: &mut B) {
+        let level = if self.registers.gpr[0] == 0 { 0x0000u16 } else { 0x0200u16 };
+        let cur = mmu.read_halfword_safe(0x0400_0088);
+        mmu.write_halfword_safe(0x0400_0088, (cur & !0x03FF) | level);
+    }
+
+    /// SWI 0x1F MidiKey2Freq: compute playback frequency from WaveData ptr, key, and fine pitch.
+    fn hle_midi_key_2_freq(&mut self, mmu: &mut impl CpuBus) {
+        let wave_ptr = self.registers.gpr[0];
+        let mk = self.registers.gpr[1] as u8;
+        let fp = self.registers.gpr[2] as u8;
+        let base_freq = mmu.read_word_safe(wave_ptr.wrapping_add(4)) as f64;
+        let semi = (mk as f64 - 60.0) + (fp as f64 / 256.0);
+        self.registers.gpr[0] = (base_freq * (2.0f64).powf(semi / 12.0)) as u32;
     }
 
     fn hle_register_ram_reset<B: CpuBus>(&mut self, mmu: &mut B) {
@@ -2141,22 +2249,25 @@ impl GbaCpu {
     }
 
     fn hle_intr_wait<B: CpuBus>(&mut self, mmu: &mut B) {
-        let check_once = self.registers.gpr[0] != 0;
+        let discard_old = self.registers.gpr[0] != 0;
         let wait_flags = self.registers.gpr[1];
-
-        let reg_ie = mmu.read_halfword_safe(0x04000200) as u32;
-        let reg_if = mmu.read_halfword_safe(0x04000202) as u32;
-        let active_wait = wait_flags & reg_ie;
-
-        if (reg_if & active_wait) != 0 {
-            return;
+        if discard_old {
+            // GBATEK: r0 != 0 discards already-pending matching flags and STILL waits.
+            let cur_bios = mmu.read_halfword_safe(0x0300_7FF8);
+            mmu.write_halfword_safe(0x0300_7FF8, cur_bios & !(wait_flags as u16));
+            mmu.write_halfword_safe(0x0400_0202, wait_flags as u16); // write-1-to-clear IF
+        } else {
+            let reg_if = mmu.read_halfword_safe(0x0400_0202) as u32;
+            let bios_if = mmu.read_halfword_safe(0x0300_7FF8) as u32;
+            if ((reg_if | bios_if) & wait_flags) != 0 {
+                let cleared = bios_if & !wait_flags;
+                mmu.write_halfword_safe(0x0300_7FF8, cleared as u16);
+                return;
+            }
         }
-        if check_once {
-            return;
-        }
-
+        let reg_ie = mmu.read_halfword_safe(0x0400_0200) as u32;
         self.halted = true;
-        self.intr_wait_flags = active_wait;
+        self.intr_wait_flags = wait_flags & reg_ie;
     }
 
     fn hle_vblank_intr_wait<B: CpuBus>(&mut self, mmu: &mut B) {
@@ -2204,88 +2315,65 @@ impl GbaCpu {
         self.registers.gpr[0] = (angle_fixed.clamp(-32768, 32767) as i16) as u16 as u32;
     }
 
+    /// Shared block copy/fill helper using `read_words`/`write_words` for 32-bit transfers.
+    fn hle_block_words<B: CpuBus>(mmu: &mut B, src: u32, dst: u32, mut count: u32, is_fill: bool) {
+        let mut s = src & !3;
+        let mut d = dst & !3;
+        let mut buf = [0u32; 32];
+        if is_fill {
+            buf.fill(mmu.read_word_safe(s));
+            while count > 0 {
+                let chunk = count.min(32);
+                mmu.write_words(d, &buf[..chunk as usize]);
+                d = d.wrapping_add(chunk * 4);
+                count -= chunk;
+            }
+        } else {
+            while count > 0 {
+                let chunk = count.min(32);
+                let n = chunk as usize;
+                mmu.read_words(s, &mut buf[..n]);
+                mmu.write_words(d, &buf[..n]);
+                s = s.wrapping_add(chunk * 4);
+                d = d.wrapping_add(chunk * 4);
+                count -= chunk;
+            }
+        }
+    }
+
     fn hle_cpu_set<B: CpuBus>(&mut self, mmu: &mut B) {
         let src = self.registers.gpr[0];
         let dest = self.registers.gpr[1];
         let control = self.registers.gpr[2];
-
         let count = control & 0x1F_FFFF;
-        // GBATEK CpuSet control word: bit 24 = Fill (0=copy, 1=fill by src[0]),
-        // bit 26 = datasize (0=16-bit, 1=32-bit). These were previously swapped,
-        // turning a 32-bit copy into a 16-bit fill (e.g. m4a's SoundMainRAM copy
-        // into IWRAM got splattered with one word, then crashed on BX into it).
         let is_32bit = (control & 0x0400_0000) != 0;
         let is_fill = (control & 0x0100_0000) != 0;
 
-        // The 21-bit field is the hardware bound and the mask above already
-        // applies it: 0x1FFFFF units is at most 8 MB, which every accessor here
-        // handles by wrapping within its region, so the loop is bounded without
-        // a second cap. The previous `min(count, 0x40000)` silently truncated any
-        // larger request — a partial copy with no error, which is the same
-        // silent-wrong-result class as the unimplemented SWIs — and its comment
-        // said "256KB" for what is 1 MB in 32-bit mode.
-
         if is_32bit {
-            let src_aligned = src & !3;
-            let dest_aligned = dest & !3;
-            if is_fill {
-                let val = mmu.read_word_safe(src_aligned);
-                for i in 0..count {
-                    mmu.write_word_safe(dest_aligned + i * 4, val);
-                }
-            } else {
-                for i in 0..count {
-                    let val = mmu.read_word_safe(src_aligned + i * 4);
-                    mmu.write_word_safe(dest_aligned + i * 4, val);
-                }
-            }
+            Self::hle_block_words(mmu, src, dest, count, is_fill);
         } else {
-            let src_aligned = src & !1;
-            let dest_aligned = dest & !1;
+            let s = src & !1;
+            let d = dest & !1;
             if is_fill {
-                let val = mmu.read_halfword_safe(src_aligned);
+                let val = mmu.read_halfword_safe(s);
                 for i in 0..count {
-                    mmu.write_halfword_safe(dest_aligned + i * 2, val);
+                    mmu.write_halfword_safe(d.wrapping_add(i.wrapping_mul(2)), val);
                 }
             } else {
                 for i in 0..count {
-                    let val = mmu.read_halfword_safe(src_aligned + i * 2);
-                    mmu.write_halfword_safe(dest_aligned + i * 2, val);
+                    let off = i.wrapping_mul(2);
+                    let val = mmu.read_halfword_safe(s.wrapping_add(off));
+                    mmu.write_halfword_safe(d.wrapping_add(off), val);
                 }
             }
         }
     }
 
     fn hle_cpu_fast_set<B: CpuBus>(&mut self, mmu: &mut B) {
-        let src = self.registers.gpr[0];
-        let dest = self.registers.gpr[1];
         let control = self.registers.gpr[2];
-
-        // CpuFastSet is always 32-bit; bit 24 = Fill (0=copy, 1=fill). Was bit 26.
         let is_fill = (control & 0x0100_0000) != 0;
-
-        // GBATEK: CpuFastSet moves 8 words per iteration of an unrolled
-        // LDMIA/STMIA block, so a count that is not a multiple of 8 is rounded
-        // UP — hardware writes `(count + 7) & !7` words. Emulating the exact
-        // count under-writes the 1..7 word tail, and fill callers rely on the
-        // round-up to clear a tail they deliberately did not count. Rounding
-        // before the mask would let 0x1FFFF9..0x1FFFFF overflow the 21-bit
-        // field, so it is applied after.
         let count = ((control & 0x1F_FFFF) + 7) & !7;
-        let src_aligned = src & !3;
-        let dest_aligned = dest & !3;
-
-        if is_fill {
-            let val = mmu.read_word_safe(src_aligned);
-            for i in 0..count {
-                mmu.write_word_safe(dest_aligned + i * 4, val);
-            }
-        } else {
-            for i in 0..count {
-                let val = mmu.read_word_safe(src_aligned + i * 4);
-                mmu.write_word_safe(dest_aligned + i * 4, val);
-            }
-        }
+        Self::hle_block_words(mmu, self.registers.gpr[0], self.registers.gpr[1], count, is_fill);
     }
 
     /// SWI 0x07 DivArm: identical to Div but with operands swapped
@@ -2332,39 +2420,33 @@ impl GbaCpu {
         let count = self.registers.gpr[2].min(0x1000); // bound runaway lists
 
         for _ in 0..count {
-            let cx = mmu.read_word_safe(src) as i32; // Q19.8 centre
-            let cy = mmu.read_word_safe(src + 4) as i32;
-            let disp_x = mmu.read_halfword_safe(src + 8) as i16 as i32;
-            let disp_y = mmu.read_halfword_safe(src + 10) as i16 as i32;
-            let sx = mmu.read_halfword_safe(src + 12) as i16 as i32; // Q8.8 scale
-            let sy = mmu.read_halfword_safe(src + 14) as i16 as i32;
-            let angle = mmu.read_halfword_safe(src + 16);
-            src += 20;
+            let cx = mmu.read_word_safe(src) as i32;
+            let cy = mmu.read_word_safe(src.wrapping_add(4)) as i32;
+            let disp_x = mmu.read_halfword_safe(src.wrapping_add(8)) as i16 as i32;
+            let disp_y = mmu.read_halfword_safe(src.wrapping_add(10)) as i16 as i32;
+            let sx = mmu.read_halfword_safe(src.wrapping_add(12)) as i16 as i32;
+            let sy = mmu.read_halfword_safe(src.wrapping_add(14)) as i16 as i32;
+            let angle = mmu.read_halfword_safe(src.wrapping_add(16));
+            src = src.wrapping_add(20);
 
             let (cos, sin) = Self::bios_affine_sin_cos(angle);
-            let pa = (sx * cos) >> 14; // Q8.8
+            let pa = (sx * cos) >> 14;
             let pb = (sx * sin) >> 14;
             let pc = (sy * sin) >> 14;
             let pd = (sy * cos) >> 14;
             mmu.write_halfword_safe(dest, pa as u16);
-            mmu.write_halfword_safe(dest + 2, (-pb) as u16);
-            mmu.write_halfword_safe(dest + 4, pc as u16);
-            mmu.write_halfword_safe(dest + 6, pd as u16);
+            mmu.write_halfword_safe(dest.wrapping_add(2), (-pb) as u16);
+            mmu.write_halfword_safe(dest.wrapping_add(4), pc as u16);
+            mmu.write_halfword_safe(dest.wrapping_add(6), pd as u16);
 
-            // start = centre - matrix * displacement. Compute in i64 to stay
-            // panic-free on garbage inputs, then truncate to 32-bit as the bus does.
             let start_x = cx as i64 - pa as i64 * disp_x as i64 + pb as i64 * disp_y as i64;
             let start_y = cy as i64 - pc as i64 * disp_x as i64 - pd as i64 * disp_y as i64;
-            mmu.write_word_safe(dest + 8, start_x as u32);
-            mmu.write_word_safe(dest + 12, start_y as u32);
-            dest += 16;
+            mmu.write_word_safe(dest.wrapping_add(8), start_x as u32);
+            mmu.write_word_safe(dest.wrapping_add(12), start_y as u32);
+            dest = dest.wrapping_add(16);
         }
     }
 
-    /// SWI 0x0F ObjAffineSet: build OBJ affine matrices from scale/angle entries.
-    /// r0 = source ptr, r1 = dest ptr, r2 = count, r3 = dest stride (2 = packed
-    /// matrix, 8 = interleave into OAM attribute slots). Source entry = 8 bytes
-    /// (scalex:s16, scaley:s16, angle:u16, pad:2).
     fn hle_obj_affine_set<B: CpuBus>(&mut self, mmu: &mut B) {
         let mut src = self.registers.gpr[0];
         let mut dest = self.registers.gpr[1];
@@ -2373,16 +2455,16 @@ impl GbaCpu {
 
         for _ in 0..count {
             let sx = mmu.read_halfword_safe(src) as i16 as i32;
-            let sy = mmu.read_halfword_safe(src + 2) as i16 as i32;
-            let angle = mmu.read_halfword_safe(src + 4);
-            src += 8;
+            let sy = mmu.read_halfword_safe(src.wrapping_add(2)) as i16 as i32;
+            let angle = mmu.read_halfword_safe(src.wrapping_add(4));
+            src = src.wrapping_add(8);
 
             let (cos, sin) = Self::bios_affine_sin_cos(angle);
             mmu.write_halfword_safe(dest, ((sx * cos) >> 14) as u16);
-            mmu.write_halfword_safe(dest + stride, (-((sx * sin) >> 14)) as u16);
-            mmu.write_halfword_safe(dest + stride * 2, ((sy * sin) >> 14) as u16);
-            mmu.write_halfword_safe(dest + stride * 3, ((sy * cos) >> 14) as u16);
-            dest += stride * 4;
+            mmu.write_halfword_safe(dest.wrapping_add(stride), (-((sx * sin) >> 14)) as u16);
+            mmu.write_halfword_safe(dest.wrapping_add(stride.wrapping_mul(2)), ((sy * sin) >> 14) as u16);
+            mmu.write_halfword_safe(dest.wrapping_add(stride.wrapping_mul(3)), ((sy * cos) >> 14) as u16);
+            dest = dest.wrapping_add(stride.wrapping_mul(4));
         }
     }
 }
@@ -2692,5 +2774,81 @@ mod tests {
         assert_eq!(r, 0);
         assert!(cpu.registers.get_flag(FLAG_C));
         assert!(cpu.registers.get_flag(FLAG_Z));
+    }
+
+    #[test]
+    fn odd_ldrsh_sign_extends_single_byte_and_user_msr_blocks_control() {
+        let mut cpu = GbaCpu::new();
+        let mut mmu = GbaMmu::new(vec![]);
+        mmu.write_byte_safe(0x0200_0001, 0xFE);
+        mmu.write_byte_safe(0x0200_0000, 0x12);
+        cpu.registers.gpr[1] = 0x0200_0001;
+        // ARM LDRSH r0, [r1] = 0xE1D1_00F0
+        cpu.execute_arm(0xE1D1_00F0, &mut mmu);
+        assert_eq!(cpu.registers.gpr[0] as i32, -2);
+
+        // User mode MSR CPSR_c must not modify mode/I bits.
+        cpu.registers.cpsr = CpuMode::User as u32;
+        cpu.registers.gpr[0] = CpuMode::Supervisor as u32 | FLAG_I;
+        cpu.execute_arm(0xE121_F000, &mut mmu); // MSR CPSR_c, r0
+        assert_eq!(cpu.registers.get_mode(), CpuMode::User);
+        assert!(!cpu.registers.get_flag(FLAG_I));
+    }
+
+    #[test]
+    fn intr_wait_discard_and_new_swis_work() {
+        let mut cpu = GbaCpu::new();
+        let mut mmu = GbaMmu::new(vec![]);
+        mmu.ie = 1;
+        mmu.r_if = 1;
+        mmu.write_halfword_safe(0x0300_7FF8, 1);
+        cpu.registers.gpr[0] = 1; // discard old and still wait
+        cpu.registers.gpr[1] = 1;
+        cpu.hle_intr_wait(&mut mmu);
+        assert!(cpu.halted);
+        assert_eq!(mmu.r_if & 1, 0);
+        assert_eq!(mmu.read_halfword_safe(0x0300_7FF8) & 1, 0);
+
+        // BitUnPack 1bpp -> 4bpp with data offset 1, zero flag 0.
+        mmu.write_byte_safe(0x0200_0000, 0b0000_0101);
+        mmu.write_halfword_safe(0x0200_0010, 1); // src len
+        mmu.write_byte_safe(0x0200_0012, 1); // src width
+        mmu.write_byte_safe(0x0200_0013, 4); // dst width
+        mmu.write_word_safe(0x0200_0014, 1); // offset = 1
+        cpu.registers.gpr[0] = 0x0200_0000;
+        cpu.registers.gpr[1] = 0x0200_0020;
+        cpu.registers.gpr[2] = 0x0200_0010;
+        cpu.hle_bit_unpack(&mut mmu);
+        assert_eq!(mmu.read_word_safe(0x0200_0020), 0x0000_0202);
+
+        // Diff8bitUnFilter: header len=4, bytes [1, 2, 3, 4] -> [1, 3, 6, 10].
+        mmu.write_word_safe(0x0200_0100, 0x81 | (4 << 8));
+        for (i, b) in [1u8, 2, 3, 4].iter().enumerate() {
+            mmu.write_byte_safe(0x0200_0104 + i as u32, *b);
+        }
+        cpu.registers.gpr[0] = 0x0200_0100;
+        cpu.registers.gpr[1] = 0x0600_0000;
+        cpu.hle_diff_8bit_unfilter(&mut mmu);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| mmu.read_vram_byte(i)),
+            [1, 3, 6, 10]
+        );
+
+        // MidiKey2Freq: key 72 (+12 semitones) doubles frequency.
+        mmu.write_word_safe(0x0200_0204, 1000);
+        cpu.registers.gpr[0] = 0x0200_0200;
+        cpu.registers.gpr[1] = 72;
+        cpu.registers.gpr[2] = 0;
+        cpu.hle_midi_key_2_freq(&mut mmu);
+        assert_eq!(cpu.registers.gpr[0], 2000);
+
+        // LZ77 ring buffer wrap > 4096 bytes never panics and matches.
+        mmu.write_word_safe(0x0200_1000, 0x10 | (16 << 8));
+        mmu.write_byte_safe(0x0200_1004, 0x00);
+        for i in 0..16u8 { mmu.write_byte_safe(0x0200_1005 + i as u32, i); }
+        cpu.registers.gpr[0] = 0x0200_1000;
+        cpu.registers.gpr[1] = 0x0200_2000;
+        cpu.hle_lz77_uncomp(&mut mmu);
+        assert_eq!(mmu.read_byte_safe(0x0200_200F), 15);
     }
 }

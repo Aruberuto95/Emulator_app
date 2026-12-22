@@ -12,7 +12,6 @@ pub struct Mmu {
     pub ie: u8,          // Interrupt Enable register
     pub buttons: ButtonState,
 
-    // GBC Sound Unit
     pub apu: Apu,
 
     // GBC Color Palette memory
@@ -21,29 +20,41 @@ pub struct Mmu {
     pub bcps: u8,
     pub ocps: u8,
 
-    // H-Blank DMA (HDMA, FF51-FF55). Transient mid-transfer state.
-    // Serialized by savestate.rs so in-flight HBlank transfers resume at their
-    // saved source/destination addresses and remaining block count.
-    pub hdma_active: bool, // an H-Blank DMA is in progress
-    pub hdma_src: u16,     // next source address (already masked)
-    pub hdma_dst: u16,     // next dest address in VRAM (0x8000-0x9FF0)
-    pub hdma_blocks: u8,   // remaining 16-byte blocks
+    // H-Blank DMA (HDMA, FF51-FF55)
+    pub hdma_active: bool,
+    pub hdma_src: u16,
+    pub hdma_dst: u16,
+    pub hdma_blocks: u8,
+
+    /// True for DMG-only cartridges (header `0x0143` bit 7 clear).
+    pub is_dmg: bool,
+    /// Signals `Cpu::update_timers` that software wrote `0xFF04` (DIV).
+    pub div_reset_pending: bool,
+    /// Previous TAC value when software wrote `0xFF07` (falling-edge glitch check).
+    pub pending_tac_change: Option<u8>,
+    /// Internal serial transfer state (`FF02` bit 7 + bit 0).
+    pub serial_active: bool,
+    pub serial_cycles: u32,
+    /// CPU stall cycles accrued by GDMA/HDMA transfers.
+    pub dma_stall_cycles: u32,
+    /// Cached distance to the next PPU boundary for HALT fast-jumping.
+    pub next_ppu_cycles: u32,
+    /// Previous low nibble of JOYP for falling-edge joypad IRQ detection.
+    pub prev_joyp_nibble: u8,
 }
 
 impl Mmu {
     pub fn new(rom: Vec<u8>, initial_ram: Option<Vec<u8>>) -> Self {
+        let is_dmg = rom.len() >= 0x144 && (rom[0x0143] & 0x80) == 0;
         let mbc = Mbc3::new(rom, initial_ram);
         let mut io = [0u8; 128];
-        // Initialize I/O registers to standard default values
         io[0x00] = 0xFF; // Joypad
-        io[0x44] = 0x90; // LY: typical V-blank line
-        io[0x41] = 0x85; // STAT
-        io[0x40] = 0x91; // LCDC
-        io[0x05] = 0x00; // TIMA
-        io[0x06] = 0x00; // TMA
-        io[0x07] = 0x00; // TAC
         io[0x0F] = 0xE1; // IF
-        io[0x26] = 0xF1; // NR52 (Sound status/enable)
+        io[0x26] = 0xF1; // NR52
+        io[0x40] = 0x91; // LCDC
+        io[0x41] = 0x85; // STAT
+        io[0x44] = 0x90; // LY
+        io[0x47] = 0xFC; // BGP default DMG palette
 
         Self {
             mbc,
@@ -71,7 +82,7 @@ impl Mmu {
                 nds_touch_pressed: false,
             },
             apu: Apu::new(),
-            bg_palette_ram: [0xFF; 64], // Default to all white
+            bg_palette_ram: [0xFF; 64],
             obj_palette_ram: [0xFF; 64],
             bcps: 0,
             ocps: 0,
@@ -79,88 +90,124 @@ impl Mmu {
             hdma_src: 0,
             hdma_dst: 0,
             hdma_blocks: 0,
+            is_dmg,
+            div_reset_pending: false,
+            pending_tac_change: None,
+            serial_active: false,
+            serial_cycles: 0,
+            dma_stall_cycles: 0,
+            next_ppu_cycles: 80,
+            prev_joyp_nibble: 0x0F,
         }
     }
 
+    #[inline]
     pub fn read_io(&self, offset: u8) -> u8 {
         self.io[offset as usize]
     }
 
+    #[inline]
     pub fn write_io(&mut self, offset: u8, value: u8) {
         self.io[offset as usize] = value;
     }
 
+    /// Compute the active-low JOYP nibble for the current select bits.
+    #[inline]
+    pub fn joyp_nibble(&self, joyp: u8) -> u8 {
+        let mut nibble = 0x0F;
+        if (joyp & 0x20) == 0 {
+            nibble &= !(self.buttons.a as u8
+                | ((self.buttons.b as u8) << 1)
+                | ((self.buttons.select as u8) << 2)
+                | ((self.buttons.start as u8) << 3));
+        }
+        if (joyp & 0x10) == 0 {
+            nibble &= !(self.buttons.right as u8
+                | ((self.buttons.left as u8) << 1)
+                | ((self.buttons.up as u8) << 2)
+                | ((self.buttons.down as u8) << 3));
+        }
+        nibble
+    }
+
+    /// Raise IF bit 4 when any selected joypad line transitions high -> low.
+    #[inline]
+    pub fn poll_joypad_irq(&mut self) {
+        let nibble = self.joyp_nibble(self.io[0x00]);
+        if (self.prev_joyp_nibble & !nibble) != 0 {
+            self.io[0x0F] |= 0x10;
+        }
+        self.prev_joyp_nibble = nibble;
+    }
+
+    #[inline]
+    fn vram_bank(&self) -> usize {
+        if self.is_dmg { 0 } else { (self.io[0x4F] & 0x01) as usize }
+    }
+
+    #[inline]
+    fn wram_bank(&self) -> usize {
+        if self.is_dmg {
+            1
+        } else {
+            (self.io[0x70] & 0x07).max(1) as usize
+        }
+    }
+
+    /// Copy `len` bytes from `src` into VRAM at `dst` (stopping cleanly at `0xA000`).
+    fn dma_copy_to_vram(&mut self, src: u16, dst: u16, len: usize) {
+        let vram_off = (dst as usize).saturating_sub(0x8000);
+        if vram_off >= 0x2000 {
+            return;
+        }
+        let copy_len = len.min(0x2000 - vram_off);
+        let base = self.vram_bank() * 0x2000 + vram_off;
+        let wram_bank = self.wram_bank();
+        let src_slice = match src {
+            0x0000..=0x7FFF => self.mbc.rom_slice(src, copy_len),
+            0xC000..=0xCFFF => {
+                let off = src as usize - 0xC000;
+                if off + copy_len <= 0x1000 { self.wram.get(off..off + copy_len) } else { None }
+            }
+            0xD000..=0xDFFF => {
+                let off = src as usize - 0xD000;
+                let wb = wram_bank * 0x1000;
+                if off + copy_len <= 0x1000 { self.wram.get(wb + off..wb + off + copy_len) } else { None }
+            }
+            _ => None,
+        };
+        if let Some(s) = src_slice {
+            self.vram[base..base + copy_len].copy_from_slice(s);
+            return;
+        }
+        for i in 0..copy_len {
+            let b = self.read_byte(src.wrapping_add(i as u16));
+            self.vram[base + i] = b;
+        }
+    }
+
+    #[inline]
     pub fn read_byte(&self, address: u16) -> u8 {
         match address {
             0x0000..=0x7FFF => self.mbc.read_rom(address),
-            0x8000..=0x9FFF => {
-                let bank = (self.io[0x4F] & 0x01) as usize;
-                let offset = bank * 8192 + (address as usize - 0x8000);
-                self.vram[offset]
-            }
+            0x8000..=0x9FFF => self.vram[self.vram_bank() * 0x2000 + (address as usize - 0x8000)],
             0xA000..=0xBFFF => self.mbc.read_ram_or_rtc(address),
             0xC000..=0xCFFF => self.wram[address as usize - 0xC000],
-            0xD000..=0xDFFF => {
-                let bank = match self.io[0x70] & 0x07 {
-                    0 => 1,
-                    b => b,
-                } as usize;
-                let offset = bank * 4096 + (address as usize - 0xD000);
-                self.wram[offset]
-            }
+            0xD000..=0xDFFF => self.wram[self.wram_bank() * 0x1000 + (address as usize - 0xD000)],
             0xE000..=0xFDFF => self.read_byte(address - 0x2000),
             0xFE00..=0xFE9F => self.oam[address as usize - 0xFE00],
-            0xFEA0..=0xFEFF => 0x00,
+            0xFEA0..=0xFEFF => 0xFF,
             0xFF00..=0xFF7F => {
                 let offset = (address - 0xFF00) as usize;
-                if offset == 0x00 {
-                    let joyp = self.io[0];
-                    // P1/JOYP (FF00): bit5 (0x20)=0 selects the Action buttons,
-                    // bit4 (0x10)=0 selects the Direction buttons. A pressed key reads as 0.
-                    // When both lines are selected (both bits clear) hardware ANDs both
-                    // nibbles, so start from all-released and AND-in each selected nibble.
-                    let mut nibble = 0x0F;
-                    if (joyp & 0x20) == 0 {
-                        if self.buttons.a {
-                            nibble &= !0x01;
-                        }
-                        if self.buttons.b {
-                            nibble &= !0x02;
-                        }
-                        if self.buttons.select {
-                            nibble &= !0x04;
-                        }
-                        if self.buttons.start {
-                            nibble &= !0x08;
-                        }
-                    }
-                    if (joyp & 0x10) == 0 {
-                        if self.buttons.right {
-                            nibble &= !0x01;
-                        }
-                        if self.buttons.left {
-                            nibble &= !0x02;
-                        }
-                        if self.buttons.up {
-                            nibble &= !0x04;
-                        }
-                        if self.buttons.down {
-                            nibble &= !0x08;
-                        }
-                    }
-                    ((joyp | 0xC0) & 0xF0) | nibble
-                } else if offset == 0x04 {
-                    self.io[0x04]
-                } else if offset == 0x68 {
-                    self.bcps
-                } else if offset == 0x69 {
-                    self.bg_palette_ram[(self.bcps & 0x3F) as usize]
-                } else if offset == 0x6A {
-                    self.ocps
-                } else if offset == 0x6B {
-                    self.obj_palette_ram[(self.ocps & 0x3F) as usize]
-                } else {
-                    self.io[offset]
+                match offset {
+                    0x00 => ((self.io[0] | 0xC0) & 0xF0) | self.joyp_nibble(self.io[0]),
+                    0x0F => self.io[0x0F] | 0xE0,
+                    0x4D => if self.is_dmg { 0xFF } else { self.io[0x4D] | 0x7E },
+                    0x68 => self.bcps,
+                    0x69 => self.bg_palette_ram[(self.bcps & 0x3F) as usize],
+                    0x6A => self.ocps,
+                    0x6B => self.obj_palette_ram[(self.ocps & 0x3F) as usize],
+                    _ => self.io[offset],
                 }
             }
             0xFF80..=0xFFFE => self.hram[address as usize - 0xFF80],
@@ -172,94 +219,141 @@ impl Mmu {
         match address {
             0x0000..=0x7FFF => self.mbc.write_rom(address, value),
             0x8000..=0x9FFF => {
-                let bank = (self.io[0x4F] & 0x01) as usize;
-                let offset = bank * 8192 + (address as usize - 0x8000);
-                self.vram[offset] = value;
+                let idx = self.vram_bank() * 0x2000 + (address as usize - 0x8000);
+                self.vram[idx] = value;
             }
             0xA000..=0xBFFF => self.mbc.write_ram_or_rtc(address, value),
-            0xC000..=0xCFFF => {
-                self.wram[address as usize - 0xC000] = value;
-            }
+            0xC000..=0xCFFF => self.wram[address as usize - 0xC000] = value,
             0xD000..=0xDFFF => {
-                let bank = match self.io[0x70] & 0x07 {
-                    0 => 1,
-                    b => b,
-                } as usize;
-                let offset = bank * 4096 + (address as usize - 0xD000);
-                self.wram[offset] = value;
+                let idx = self.wram_bank() * 0x1000 + (address as usize - 0xD000);
+                self.wram[idx] = value;
             }
-            0xE000..=0xFDFF => {
-                self.write_byte(address - 0x2000, value);
-            }
+            0xE000..=0xFDFF => self.write_byte(address - 0x2000, value),
             0xFE00..=0xFE9F => self.oam[address as usize - 0xFE00] = value,
             0xFEA0..=0xFEFF => {}
             0xFF00..=0xFF7F => {
                 let offset = (address - 0xFF00) as usize;
-                if offset == 0x46 {
-                    let source_base = (value as u16) << 8;
-                    for i in 0..160 {
-                        let val = self.read_byte(source_base + i);
-                        self.oam[i as usize] = val;
-                    }
-                    self.io[0x46] = value;
-                } else if offset == 0x55 {
-                    // FF55: bit7 selects the DMA mode. bit7=0 => General-Purpose DMA
-                    // (whole block copied immediately, CPU "stalled"); bit7=1 => H-Blank DMA
-                    // (16 bytes per H-Blank, driven from the PPU). Writing bit7=0 while an
-                    // HDMA is in flight cancels it.
-                    let src = ((self.io[0x51] as u16) << 8) | (self.io[0x52] & 0xF0) as u16;
-                    let dst = 0x8000
-                        | (((self.io[0x53] & 0x1F) as u16) << 8)
-                        | (self.io[0x54] & 0xF0) as u16;
-                    if (value & 0x80) == 0 {
-                        if self.hdma_active {
-                            // Cancel the running HDMA. bit7=1 marks it stopped; low 7 bits
-                            // report blocks-remaining minus 1.
-                            self.hdma_active = false;
-                            self.io[0x55] = self.hdma_blocks.wrapping_sub(1) | 0x80;
-                        } else {
-                            // General-Purpose DMA: copy everything now.
-                            let length = ((value & 0x7F) as u32 + 1) * 16;
-                            let bank = (self.io[0x4F] & 0x01) as usize;
-                            for i in 0..length {
-                                let val = self.read_byte(src.wrapping_add(i as u16));
-                                let dst_addr = dst.wrapping_add(i as u16);
-                                if (0x8000..=0x9FFF).contains(&dst_addr) {
-                                    let off = bank * 8192 + (dst_addr as usize - 0x8000);
-                                    self.vram[off] = val;
-                                }
-                            }
-                            self.io[0x55] = 0xFF;
+                match offset {
+                    0x02 => {
+                        self.io[0x02] = value;
+                        // Internal-clock serial transfer completes in 8 * 512 = 4096 T-cycles.
+                        if (value & 0x81) == 0x81 {
+                            self.serial_active = true;
+                            self.serial_cycles = 4096;
                         }
-                    } else {
-                        // Start an H-Blank DMA.
-                        self.hdma_src = src;
-                        self.hdma_dst = dst;
-                        self.hdma_blocks = (value & 0x7F) + 1;
-                        self.hdma_active = true;
-                        self.io[0x55] = value & 0x7F; // bit7=0 => active
                     }
-                } else if offset == 0x68 {
-                    self.bcps = value;
-                } else if offset == 0x69 {
-                    self.bg_palette_ram[(self.bcps & 0x3F) as usize] = value;
-                    if (self.bcps & 0x80) != 0 {
-                        self.bcps =
-                            (self.bcps & 0x80) | ((self.bcps & 0x3F).wrapping_add(1) & 0x3F);
+                    0x04 => {
+                        self.io[0x04] = 0;
+                        self.div_reset_pending = true;
                     }
-                } else if offset == 0x6A {
-                    self.ocps = value;
-                } else if offset == 0x6B {
-                    self.obj_palette_ram[(self.ocps & 0x3F) as usize] = value;
-                    if (self.ocps & 0x80) != 0 {
-                        self.ocps =
-                            (self.ocps & 0x80) | ((self.ocps & 0x3F).wrapping_add(1) & 0x3F);
+                    0x07 => {
+                        let old = self.io[0x07];
+                        self.io[0x07] = value & 0x07;
+                        if old != self.io[0x07] {
+                            self.pending_tac_change = Some(old);
+                        }
                     }
-                } else if (0x10..=0x26).contains(&offset) || (0x30..=0x3F).contains(&offset) {
-                    self.apu.write_register(offset as u8, value, &mut self.io);
-                    self.io[offset] = value;
-                } else {
-                    self.io[offset] = value;
+                    0x0F => self.io[0x0F] = (value & 0x1F) | 0xE0,
+                    0x10..=0x25 | 0x30..=0x3F => {
+                        if (self.io[0x26] & 0x80) != 0 || (0x30..=0x3F).contains(&offset) {
+                            self.apu.write_register(offset as u8, value, &mut self.io);
+                            self.io[offset] = value;
+                        }
+                    }
+                    0x26 => {
+                        let was_on = (self.io[0x26] & 0x80) != 0;
+                        let now_on = (value & 0x80) != 0;
+                        if was_on && !now_on {
+                            crate::psg::power_off_channels(
+                                &mut self.apu.ch1,
+                                &mut self.apu.ch2,
+                                &mut self.apu.ch3,
+                                &mut self.apu.ch4,
+                            );
+                            self.io[0x10..=0x25].fill(0);
+                            self.io[0x26] = 0x70;
+                        } else {
+                            self.io[0x26] = (value & 0x80) | (self.io[0x26] & 0x0F) | 0x70;
+                        }
+                    }
+                    0x46 => {
+                        let src = (value as u16) << 8;
+                        let wram_bank = self.wram_bank();
+                        let src_slice = match src {
+                            0x0000..=0x7FFF => self.mbc.rom_slice(src, 160),
+                            0xC000..=0xCFFF => {
+                                let off = src as usize - 0xC000;
+                                if off + 160 <= 0x1000 { self.wram.get(off..off + 160) } else { None }
+                            }
+                            0xD000..=0xDFFF => {
+                                let off = src as usize - 0xD000;
+                                let wb = wram_bank * 0x1000;
+                                if off + 160 <= 0x1000 { self.wram.get(wb + off..wb + off + 160) } else { None }
+                            }
+                            _ => None,
+                        };
+                        if let Some(s) = src_slice {
+                            self.oam.copy_from_slice(s);
+                        } else {
+                            for i in 0..160u16 {
+                                let b = self.read_byte(src.wrapping_add(i));
+                                self.oam[i as usize] = b;
+                            }
+                        }
+                        self.io[0x46] = value;
+                    }
+                    0x4D => {
+                        if !self.is_dmg {
+                            self.io[0x4D] = (self.io[0x4D] & 0x80) | (value & 0x01);
+                        }
+                    }
+                    0x55 => {
+                        if self.is_dmg {
+                            self.io[0x55] = value;
+                            return;
+                        }
+                        let src = ((self.io[0x51] as u16) << 8) | (self.io[0x52] & 0xF0) as u16;
+                        let dst = 0x8000
+                            | (((self.io[0x53] & 0x1F) as u16) << 8)
+                            | (self.io[0x54] & 0xF0) as u16;
+                        if (value & 0x80) == 0 {
+                            if self.hdma_active {
+                                self.hdma_active = false;
+                                self.io[0x55] = self.hdma_blocks.wrapping_sub(1) | 0x80;
+                            } else {
+                                let blocks = (value & 0x7F) as usize + 1;
+                                self.dma_copy_to_vram(src, dst, blocks * 16);
+                                self.dma_stall_cycles =
+                                    self.dma_stall_cycles.saturating_add(blocks as u32 * 32);
+                                self.io[0x55] = 0xFF;
+                            }
+                        } else {
+                            self.hdma_src = src;
+                            self.hdma_dst = dst;
+                            self.hdma_blocks = (value & 0x7F) + 1;
+                            self.hdma_active = true;
+                            self.io[0x55] = value & 0x7F;
+                            // CGB transfers one 16-byte block immediately if LCD is off.
+                            if (self.io[0x40] & 0x80) == 0 {
+                                self.hdma_step();
+                            }
+                        }
+                    }
+                    0x68 => self.bcps = value,
+                    0x69 => {
+                        self.bg_palette_ram[(self.bcps & 0x3F) as usize] = value;
+                        if (self.bcps & 0x80) != 0 {
+                            self.bcps = 0x80 | ((self.bcps + 1) & 0x3F);
+                        }
+                    }
+                    0x6A => self.ocps = value,
+                    0x6B => {
+                        self.obj_palette_ram[(self.ocps & 0x3F) as usize] = value;
+                        if (self.ocps & 0x80) != 0 {
+                            self.ocps = 0x80 | ((self.ocps + 1) & 0x3F);
+                        }
+                    }
+                    _ => self.io[offset] = value,
                 }
             }
             0xFF80..=0xFFFE => self.hram[address as usize - 0xFF80] = value,
@@ -267,28 +361,21 @@ impl Mmu {
         }
     }
 
-    /// Transfer one 16-byte HDMA block. Call once per H-Blank of a visible scanline.
-    /// No-op when no H-Blank DMA is active.
+    /// Transfer one 16-byte HDMA block (once per visible H-Blank, or immediately on LCD-off start).
     pub fn hdma_step(&mut self) {
         if !self.hdma_active {
             return;
         }
-        let bank = (self.io[0x4F] & 0x01) as usize;
-        for i in 0..16 {
-            let val = self.read_byte(self.hdma_src.wrapping_add(i));
-            let dst = self.hdma_dst.wrapping_add(i);
-            if (0x8000..=0x9FFF).contains(&dst) {
-                self.vram[bank * 8192 + (dst as usize - 0x8000)] = val;
-            }
-        }
+        self.dma_copy_to_vram(self.hdma_src, self.hdma_dst, 16);
+        self.dma_stall_cycles = self.dma_stall_cycles.saturating_add(32);
         self.hdma_src = self.hdma_src.wrapping_add(16);
         self.hdma_dst = self.hdma_dst.wrapping_add(16);
-        self.hdma_blocks -= 1;
-        if self.hdma_blocks == 0 {
+        self.hdma_blocks = self.hdma_blocks.saturating_sub(1);
+        if self.hdma_blocks == 0 || self.hdma_dst >= 0xA000 {
             self.hdma_active = false;
-            self.io[0x55] = 0xFF; // done
+            self.io[0x55] = 0xFF;
         } else {
-            self.io[0x55] = self.hdma_blocks - 1; // remaining-1, bit7=0
+            self.io[0x55] = self.hdma_blocks - 1;
         }
     }
 }
@@ -299,34 +386,47 @@ mod tests {
 
     #[test]
     fn hdma_streams_blocks_per_hblank() {
-        let mut mmu = Mmu::new(vec![0u8; 0x8000], None);
-        // Source = WRAM 0xC000.., 32 distinct bytes.
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x0143] = 0x80; // CGB-compatible cartridge
+        let mut mmu = Mmu::new(rom, None);
         for i in 0..32u16 {
             mmu.write_byte(0xC000 + i, (i + 1) as u8);
         }
-        // Program HDMA: src 0xC000, dst 0x8000 (VRAM bank 0), 2 blocks (length byte = 1).
         mmu.write_byte(0xFF51, 0xC0);
         mmu.write_byte(0xFF52, 0x00);
-        mmu.write_byte(0xFF53, 0x00); // dst high 5 bits -> 0x8000
+        mmu.write_byte(0xFF53, 0x00);
         mmu.write_byte(0xFF54, 0x00);
-        mmu.write_byte(0xFF55, 0x81); // bit7=1 (HDMA), 1 => 2 blocks
-
+        mmu.write_byte(0xFF55, 0x81);
         assert!(mmu.hdma_active);
-        assert_eq!(mmu.read_byte(0xFF55), 0x01); // active, 1 = blocks-1
+        assert_eq!(mmu.read_byte(0xFF55), 0x01);
 
-        mmu.hdma_step(); // first 16 bytes
+        mmu.hdma_step();
         assert!(mmu.hdma_active);
-        assert_eq!(mmu.read_byte(0xFF55), 0x00); // 1 block left -> remaining-1 = 0
+        assert_eq!(mmu.read_byte(0xFF55), 0x00);
 
-        mmu.hdma_step(); // last 16 bytes
+        mmu.hdma_step();
         assert!(!mmu.hdma_active);
-        assert_eq!(mmu.read_byte(0xFF55), 0xFF); // done
-
+        assert_eq!(mmu.read_byte(0xFF55), 0xFF);
         for i in 0..32usize {
             assert_eq!(mmu.vram[i], (i + 1) as u8);
         }
-        // A further step must be a no-op.
         mmu.hdma_step();
         assert_eq!(mmu.read_byte(0xFF55), 0xFF);
+    }
+
+    #[test]
+    fn div_write_sets_reset_flag_and_nr52_power_off_clears_regs() {
+        let mut mmu = Mmu::new(vec![0u8; 0x8000], None);
+        mmu.io[0x04] = 0x55;
+        mmu.write_byte(0xFF04, 0x99);
+        assert_eq!(mmu.io[0x04], 0);
+        assert!(mmu.div_reset_pending);
+
+        mmu.write_byte(0xFF26, 0x80);
+        mmu.write_byte(0xFF12, 0xF0);
+        mmu.write_byte(0xFF14, 0x87);
+        mmu.write_byte(0xFF26, 0x00);
+        assert_eq!(mmu.io[0x12], 0);
+        assert!(!mmu.apu.ch1.enabled);
     }
 }
