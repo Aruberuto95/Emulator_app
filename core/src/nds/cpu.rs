@@ -95,26 +95,14 @@ pub struct Arm9Bus<'a>(pub &'a mut NdsMmu);
 impl CpuBus for Arm9Bus<'_> {
     #[inline(always)]
     fn read_byte(&mut self, addr: u32) -> u8 {
-        #[cfg(test)]
-        if self.0.tp_read_watch_on {
-            self.0.tp_note_read(addr);
-        }
         self.0.read_byte_arm9(addr)
     }
     #[inline(always)]
     fn read_halfword(&mut self, addr: u32) -> u16 {
-        #[cfg(test)]
-        if self.0.tp_read_watch_on {
-            self.0.tp_note_read(addr);
-        }
         self.0.read_halfword_arm9(addr)
     }
     #[inline(always)]
     fn read_word(&mut self, addr: u32) -> u32 {
-        #[cfg(test)]
-        if self.0.tp_read_watch_on {
-            self.0.tp_note_read(addr);
-        }
         match addr {
             0x0410_0000 => self.0.read_ipc_fifo_rx_arm9(),
             0x0410_0010 => self.0.gamecard_read_data(true),
@@ -232,7 +220,7 @@ impl CpuBus for Arm7Bus<'_> {
 pub struct Arm9Cpu {
     pub cpu: GbaCpu,
     pub cp15: Cp15Registers,
-    /// Kept on all targets so `jit::runner` compiles cleanly; only instantiated on Win64 x86-64.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) jit: Option<Box<crate::jit::runner::Arm9Jit>>,
 }
 
@@ -248,7 +236,12 @@ impl Arm9Cpu {
         cpu.swi_mode = SwiMode::Nds;
         cpu.armv5 = true;
         #[allow(unused_mut)]
-        let mut me = Self { cpu, cp15: Cp15Registers::default(), jit: None };
+        let mut me = Self {
+            cpu,
+            cp15: Cp15Registers::default(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            jit: None,
+        };
         #[cfg(all(windows, target_arch = "x86_64"))]
         if crate::jit::runner::env_flag("EMU_ARM9_JIT", true) {
             me.set_jit_enabled(true);
@@ -316,8 +309,6 @@ impl Arm9Cpu {
             && !self.cpu.registers.get_flag(FLAG_I)
             && (mmu.arm9_ie & mmu.arm9_if) != 0
         {
-            #[cfg(test)]
-            { mmu.arm9_irqs_taken = mmu.arm9_irqs_taken.wrapping_add(1); }
             let vector = if (self.cp15.control & (1 << 13)) != 0 { 0xFFFF_0018 } else { 0x0000_0018 };
             enter_irq(&mut self.cpu, vector);
             return 4;
@@ -444,7 +435,7 @@ impl Arm9Cpu {
 
 pub struct Arm7Cpu {
     pub cpu: GbaCpu,
-    /// Kept on all targets so `jit::runner` compiles cleanly; only instantiated on Win64 x86-64.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) jit: Option<Box<crate::jit::runner::Arm7Jit>>,
 }
 
@@ -459,7 +450,11 @@ impl Arm7Cpu {
         let mut cpu = GbaCpu::new();
         cpu.swi_mode = SwiMode::Nds;
         #[allow(unused_mut)]
-        let mut me = Self { cpu, jit: None };
+        let mut me = Self {
+            cpu,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            jit: None,
+        };
         #[cfg(all(windows, target_arch = "x86_64"))]
         if crate::jit::runner::env_flag("EMU_ARM7_JIT", true) {
             me.set_jit_enabled(true);
@@ -512,8 +507,6 @@ impl Arm7Cpu {
             if (mmu.arm7_ie & mmu.arm7_if) != 0 {
                 self.cpu.halted = false;
             }
-            #[cfg(test)]
-            { mmu.arm7_halt_cycles = mmu.arm7_halt_cycles.wrapping_add(1); }
             return 1;
         }
         if self.cpu.pc_modified {
@@ -523,8 +516,6 @@ impl Arm7Cpu {
             && !self.cpu.registers.get_flag(FLAG_I)
             && (mmu.arm7_ie & mmu.arm7_if) != 0
         {
-            #[cfg(test)]
-            { mmu.arm7_irqs_taken = mmu.arm7_irqs_taken.wrapping_add(1); }
             enter_irq(&mut self.cpu, 0x0000_0018);
             return 4;
         }
@@ -563,8 +554,6 @@ impl Arm7Cpu {
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             { used += self.step(mmu); }
             if was_halted && self.cpu.halted {
-                #[cfg(test)]
-                { mmu.arm7_halt_cycles = mmu.arm7_halt_cycles.wrapping_add(u64::from(budget.saturating_sub(used))); }
                 return budget;
             }
             if mmu.ipc_yield {

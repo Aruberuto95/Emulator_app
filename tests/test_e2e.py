@@ -313,6 +313,8 @@ def create_mock_rom(console_type: str, path: str, corrupt_logo: bool = False, co
             data[0x134 : 0x134 + len(title)] = title
         
         if len(data) >= 0x14E:
+            data[0x147] = 0x10  # MBC3 + Timer + RAM + Battery
+            data[0x149] = 0x03  # 32 KB external RAM
             checksum = 0
             for i in range(0x134, 0x14D):
                 checksum = (checksum - data[i] - 1) & 0xFF

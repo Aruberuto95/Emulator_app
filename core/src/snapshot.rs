@@ -48,7 +48,9 @@ pub const MAGIC: [u8; 8] = *b"EMUSNAP\0";
 /// * 3 — NDS CPU clock credits and pending 3D frame/geometry state. Version 2
 ///   loads with zero credits and no unpublished 3D work.
 /// * 4 — full ROM fingerprint in the container header; v2/v3 still load.
-pub const VERSION: u32 = 4;
+/// * 5 — compact NDS MMU/GX/APU/backup/RTC layouts (`arm9_io`/`arm7_io` 8 KB,
+///   `shared_wram` 32 KB, internal DMA addresses, 3D/APU/backup/RTC fields).
+pub const VERSION: u32 = 5;
 
 /// Hard ceiling on a snapshot file, applied before it is read into memory. The
 /// NDS payload is ~5.3 MB; 64 MB leaves room for future consoles while keeping

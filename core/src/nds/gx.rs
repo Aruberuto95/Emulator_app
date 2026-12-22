@@ -128,20 +128,6 @@ fn quant5(v: f32) -> u16 {
     v.round().clamp(0.0, 31.0) as u16
 }
 
-#[cfg(test)]
-#[inline(always)]
-fn matrix_is_degenerate(m: &Mtx) -> bool {
-    m[0][0] == 0.0
-        && m[0][1] == 0.0
-        && m[0][2] == 0.0
-        && m[1][0] == 0.0
-        && m[1][1] == 0.0
-        && m[1][2] == 0.0
-        && m[2][0] == 0.0
-        && m[2][1] == 0.0
-        && m[2][2] == 0.0
-}
-
 #[derive(Clone, Copy)]
 struct ClipV {
     pos: [f32; 4],
@@ -239,7 +225,6 @@ struct RasterState {
     clear: u16,
     clear_alpha: u8,
     wbuffer: bool,
-    swap_id: u32,
 }
 
 /// Compact snapshot of only the active texture VRAM banks (A-G with MST == 3).
@@ -575,54 +560,6 @@ pub struct Gx3d {
     pub prof_raster_ns: u64,
     pub prof_deferred_ns: u64,
     pub last_culled: u32,
-    #[cfg(test)]
-    pub last_near_rejected: usize,
-    #[cfg(test)]
-    pub last_zero_px: usize,
-    #[cfg(test)]
-    pub last_tex_degenerate: usize,
-    #[cfg(test)]
-    pub last_tex_zero_px: usize,
-    #[cfg(test)]
-    pub tex_pairs: Vec<(u32, u32)>,
-    #[cfg(test)]
-    pub tex_stats_on: bool,
-    #[cfg(test)]
-    pub tex_stats: Vec<(u32, u32, u32, u32)>,
-    #[cfg(test)]
-    pub attr_mode: [u32; 4],
-    #[cfg(test)]
-    pub attr_cull: [u32; 4],
-    #[cfg(test)]
-    pub fmt_tris: [u32; 8],
-    #[cfg(test)]
-    pub attr_alpha_histo: [u32; 32],
-    #[cfg(test)]
-    pub probe_px: Option<(usize, usize)>,
-    #[cfg(test)]
-    pub tex_focus: Option<u32>,
-    #[cfg(test)]
-    pub focus_submitted: u32,
-    #[cfg(test)]
-    pub focus_culled: u32,
-    #[cfg(test)]
-    pub focus_pushed: u32,
-    #[cfg(test)]
-    pub focus_dropped_cap: u32,
-    #[cfg(test)]
-    pub zero_mtx_loads: u32,
-    #[cfg(test)]
-    pub last_mtx_cmd: u8,
-    #[cfg(test)]
-    pub last_mtx_params: u8,
-    #[cfg(test)]
-    pub last_mtx_words: [u32; 3],
-    #[cfg(test)]
-    pub zeroing_cmd: u8,
-    #[cfg(test)]
-    pub zeroing_words: [u32; 3],
-    #[cfg(test)]
-    pub zeroing_mode: u8,
     pub zero_scale_count: u32,
 }
 
@@ -690,59 +627,6 @@ impl Default for Gx3d {
             prof_raster_ns: 0,
             prof_deferred_ns: 0,
             last_culled: 0,
-            #[cfg(test)]
-            last_near_rejected: 0,
-            #[cfg(test)]
-            last_zero_px: 0,
-            #[cfg(test)]
-            last_tex_degenerate: 0,
-            #[cfg(test)]
-            last_tex_zero_px: 0,
-            #[cfg(test)]
-            tex_pairs: Vec::new(),
-            #[cfg(test)]
-            tex_stats_on: false,
-            #[cfg(test)]
-            tex_stats: Vec::new(),
-            #[cfg(test)]
-            attr_mode: [0; 4],
-            #[cfg(test)]
-            attr_cull: [0; 4],
-            #[cfg(test)]
-            fmt_tris: [0; 8],
-            #[cfg(test)]
-            attr_alpha_histo: [0; 32],
-            #[cfg(test)]
-            probe_px: std::env::var("GX_PROBE_PX").ok().and_then(|s| {
-                let (a, b) = s.split_once(',')?;
-                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-            }),
-            #[cfg(test)]
-            tex_focus: std::env::var("GX_TEX_FOCUS")
-                .ok()
-                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
-            #[cfg(test)]
-            focus_submitted: 0,
-            #[cfg(test)]
-            focus_culled: 0,
-            #[cfg(test)]
-            focus_pushed: 0,
-            #[cfg(test)]
-            focus_dropped_cap: 0,
-            #[cfg(test)]
-            zero_mtx_loads: 0,
-            #[cfg(test)]
-            last_mtx_cmd: 0,
-            #[cfg(test)]
-            last_mtx_params: 0,
-            #[cfg(test)]
-            last_mtx_words: [0; 3],
-            #[cfg(test)]
-            zeroing_cmd: 0,
-            #[cfg(test)]
-            zeroing_words: [0; 3],
-            #[cfg(test)]
-            zeroing_mode: 0,
             zero_scale_count: 0,
         }
     }
@@ -843,18 +727,6 @@ impl Gx3d {
     }
 
     fn exec(&mut self, cmd: u8, p: &[u32]) {
-        #[cfg(test)]
-        let is_mtx = (0x11..=0x1C).contains(&cmd);
-        #[cfg(test)]
-        let dead_before = is_mtx && matrix_is_degenerate(&self.pos);
-        #[cfg(test)]
-        if is_mtx {
-            self.last_mtx_cmd = cmd;
-            self.last_mtx_params = p.len() as u8;
-            for (i, slot) in self.last_mtx_words.iter_mut().enumerate() {
-                *slot = p.get(i).copied().unwrap_or(0);
-            }
-        }
         match cmd {
             0x10 => self.mtx_mode = p.first().copied().unwrap_or(0) & 3,
             0x11 => match self.mtx_mode {
@@ -926,10 +798,6 @@ impl Gx3d {
                 let mut m = IDENTITY;
                 for (i, &w) in p.iter().take(12).enumerate() {
                     m[i / 3][i % 3] = fx32(w);
-                }
-                #[cfg(test)]
-                if p.len() >= 12 && p[..12].iter().all(|&w| w == 0) {
-                    self.zero_mtx_loads = self.zero_mtx_loads.wrapping_add(1);
                 }
                 if cmd == 0x17 {
                     *self.cur() = m;
@@ -1082,13 +950,6 @@ impl Gx3d {
             0x40 => {
                 self.prim = p.first().copied().unwrap_or(0) & 3;
                 self.poly_attr_active = self.poly_attr;
-                #[cfg(test)]
-                if self.teximage != 0
-                    && self.tex_pairs.len() < 64
-                    && !self.tex_pairs.contains(&(self.teximage, self.pltt_base))
-                {
-                    self.tex_pairs.push((self.teximage, self.pltt_base));
-                }
                 self.verts.clear();
                 self.strip_odd = false;
             }
@@ -1117,12 +978,6 @@ impl Gx3d {
                 ];
             }
             _ => {}
-        }
-        #[cfg(test)]
-        if is_mtx && !dead_before && self.zeroing_cmd == 0 && matrix_is_degenerate(&self.pos) {
-            self.zeroing_cmd = cmd;
-            self.zeroing_words = self.last_mtx_words;
-            self.zeroing_mode = self.mtx_mode as u8;
         }
     }
 
@@ -1186,26 +1041,9 @@ impl Gx3d {
     }
 
     fn emit(&mut self, idx: [usize; 3]) {
-        #[cfg(test)]
-        let focused = self.tex_focus.is_some_and(|w| self.teximage & 0xFFFF == w & 0xFFFF);
-        #[cfg(test)]
-        if focused {
-            self.focus_submitted += 1;
-        }
         if self.tris.len() >= TRI_CAP {
             self.tris_dropped += 1;
-            #[cfg(test)]
-            if focused {
-                self.focus_dropped_cap += 1;
-            }
             return;
-        }
-        #[cfg(test)]
-        {
-            self.attr_mode[((self.poly_attr_active >> 4) & 3) as usize] += 1;
-            self.attr_cull[((self.poly_attr_active >> 6) & 3) as usize] += 1;
-            self.fmt_tris[((self.teximage >> 26) & 7) as usize] += 1;
-            self.attr_alpha_histo[((self.poly_attr_active >> 16) & 0x1F) as usize] += 1;
         }
         let cull = (self.poly_attr_active >> 6) & 3;
         if !self.cull_off {
@@ -1226,16 +1064,8 @@ impl Gx3d {
             };
             if !draw {
                 self.last_culled += 1;
-                #[cfg(test)]
-                if focused {
-                    self.focus_culled += 1;
-                }
                 return;
             }
-        }
-        #[cfg(test)]
-        if focused {
-            self.focus_pushed += 1;
         }
         let [a, b, c] = idx.map(|i| &self.verts[i]);
         let raw_alpha = ((self.poly_attr_active >> 16) & 0x1F) as u16;
@@ -1269,7 +1099,6 @@ impl Gx3d {
             clear: self.clear_px,
             clear_alpha: self.clear_alpha,
             wbuffer: self.wbuffer,
-            swap_id: self.swap_count,
         };
         if let Some(old) = self.back_job.take() {
             self.snap_pool = Some(old.tex_snap);
@@ -1315,11 +1144,6 @@ impl Gx3d {
         let wbuf = state.wbuffer;
         let no_ztest = self.no_ztest;
         let zeropx_log = self.zeropx_log;
-        #[cfg(test)]
-        let probe_px = self.probe_px;
-        #[cfg(test)]
-        let stats_on = self.tex_stats_on;
-        let _swap_id = state.swap_id;
 
         let (fb, fb_alpha) = if front {
             (&mut self.fb, &mut self.fb_alpha)
@@ -1352,8 +1176,6 @@ impl Gx3d {
         }
 
         let total_draws = self.opaque_order.len() + self.trans_order.len();
-        #[cfg(test)]
-        let (mut near_rejected, mut tex_degenerate, mut tex_zero_px, mut zero_px) = (0usize, 0usize, 0usize, 0usize);
         let mut poly_a_buf = [ClipV { pos: [0.0; 4], col: [0.0; 3], uv: [0.0; 2] }; 8];
         let mut poly_b_buf = [ClipV { pos: [0.0; 4], col: [0.0; 3], uv: [0.0; 2] }; 8];
 
@@ -1375,10 +1197,6 @@ impl Gx3d {
             let need_w_clip = t.v[0][3] < W_NEAR || t.v[1][3] < W_NEAR || t.v[2][3] < W_NEAR;
             let need_z_clip = (t.v[0][2] < -t.v[0][3] || t.v[1][2] < -t.v[1][3] || t.v[2][2] < -t.v[2][3])
                 && (t.v[0][2] != t.v[0][3] || t.v[1][2] != t.v[1][3] || t.v[2][2] != t.v[2][3]);
-            #[cfg(test)]
-            if need_w_clip {
-                near_rejected += 1;
-            }
 
             let base = [0usize, 1, 2].map(|i| ClipV {
                 pos: t.v[i],
@@ -1416,10 +1234,6 @@ impl Gx3d {
                 let area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1])
                     - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
                 if area.abs() < 1e-6 {
-                    #[cfg(test)]
-                    if textured {
-                        tex_degenerate += 1;
-                    }
                     continue;
                 }
                 let inv_area = 1.0 / area;
@@ -1429,13 +1243,6 @@ impl Gx3d {
                 let min_y = s[0][1].min(s[1][1]).min(s[2][1]).max(0.0) as usize;
                 let max_y = s[0][1].max(s[1][1]).max(s[2][1]).min(191.0) as usize;
                 if min_x > max_x || min_y > max_y {
-                    #[cfg(test)]
-                    {
-                        zero_px += 1;
-                        if textured {
-                            tex_zero_px += 1;
-                        }
-                    }
                     continue;
                 }
 
@@ -1529,29 +1336,14 @@ impl Gx3d {
                                                 b = tc5[2] * b * (1.0 / 31.0);
                                                 alpha = alpha * ta as f32 * (1.0 / 31.0);
                                             }
-                                            #[cfg(test)]
-                                            if stats_on {
-                                                bump_tex_stat(&mut self.tex_stats, t.tex, t.pal, true);
-                                            }
                                         }
                                         None => {
-                                            #[cfg(test)]
-                                            if stats_on {
-                                                bump_tex_stat(&mut self.tex_stats, t.tex, t.pal, false);
-                                            }
                                             clear_texel += 1;
                                             skip = true;
                                         }
                                     }
                                 }
                                 if !skip {
-                                    #[cfg(test)]
-                                    if probe_px == Some((px, py)) {
-                                        eprintln!(
-                                            "    GXPX swap={_swap_id} ({px},{py}) tri={ti} fmt={} z={z:.4} alpha={alpha:.1}",
-                                            tex_spec.fmt
-                                        );
-                                    }
                                     wrote_px = true;
                                     if alpha >= 30.5 {
                                         self.zbuf[o] = z;
@@ -1586,29 +1378,13 @@ impl Gx3d {
                     b1_row += db1_dy;
                     b2_row += db2_dy;
                 }
-                if !wrote_px {
-                    #[cfg(test)]
-                    {
-                        zero_px += 1;
-                        if textured {
-                            tex_zero_px += 1;
-                        }
-                    }
-                    if textured && zeropx_log {
-                        eprintln!(
-                            "    ZEROPX tri={ti} fmt={} addr={:#07x} covered={covered} zfail={zfail} clear={clear_texel}",
-                            tex_spec.fmt, tex_spec.base
-                        );
-                    }
+                if !wrote_px && textured && zeropx_log {
+                    eprintln!(
+                        "    ZEROPX tri={ti} fmt={} addr={:#07x} covered={covered} zfail={zfail} clear={clear_texel}",
+                        tex_spec.fmt, tex_spec.base
+                    );
                 }
             }
-        }
-        #[cfg(test)]
-        {
-            self.last_near_rejected = near_rejected;
-            self.last_tex_degenerate = tex_degenerate;
-            self.last_tex_zero_px = tex_zero_px;
-            self.last_zero_px = zero_px;
         }
         self.prof_raster_ns = self.prof_raster_ns.wrapping_add(prof_t0.elapsed().as_nanos() as u64);
     }
@@ -1620,15 +1396,6 @@ impl Gx3d {
             self.front_job = self.back_job.take();
             self.fb_ready = false;
         }
-    }
-}
-
-#[cfg(test)]
-fn bump_tex_stat(stats: &mut Vec<(u32, u32, u32, u32)>, tex: u32, pal: u32, opaque: bool) {
-    if let Some(e) = stats.iter_mut().find(|e| e.0 == tex && e.1 == pal) {
-        if opaque { e.2 += 1; } else { e.3 += 1; }
-    } else if stats.len() < 32 {
-        stats.push((tex, pal, opaque as u32, !opaque as u32));
     }
 }
 
@@ -1656,10 +1423,6 @@ pub struct GxDecoder {
     pub trace: Vec<(u8, Vec<u32>)>,
     #[cfg(test)]
     pub trace_on: bool,
-    #[cfg(test)]
-    pub trace_trigger: Option<u8>,
-    #[cfg(test)]
-    pub boxtest_total: u32,
 }
 
 impl Default for GxDecoder {
@@ -1684,10 +1447,6 @@ impl Default for GxDecoder {
             trace: Vec::new(),
             #[cfg(test)]
             trace_on: false,
-            #[cfg(test)]
-            trace_trigger: None,
-            #[cfg(test)]
-            boxtest_total: 0,
         }
     }
 }
@@ -1716,20 +1475,8 @@ impl GxDecoder {
             _ => {}
         }
         #[cfg(test)]
-        {
-            if cmd == 0x70 {
-                self.boxtest_total = self.boxtest_total.wrapping_add(1);
-            }
-            if self.trace_on && self.trace.len() < TRACE_CAP {
-                match self.trace_trigger {
-                    Some(want) if cmd == want => {
-                        self.trace_trigger = None;
-                        self.trace.push((cmd, params.to_vec()));
-                    }
-                    Some(_) => {}
-                    None => self.trace.push((cmd, params.to_vec())),
-                }
-            }
+        if self.trace_on && self.trace.len() < TRACE_CAP {
+            self.trace.push((cmd, params.to_vec()));
         }
         self.engine.exec(cmd, params);
     }

@@ -117,18 +117,6 @@ pub struct NdsApu {
     pub cap_dad: [u32; 2],
     pub cap_len: [u16; 2],
     pub resampler: BoxResampler,
-    #[cfg(test)]
-    pub cap_write_log: Vec<(u32, u8)>,
-    #[cfg(test)]
-    pub key_ons: [u32; 16],
-    #[cfg(test)]
-    pub dbg_peak: f64,
-    #[cfg(test)]
-    pub dbg_clip: u64,
-    #[cfg(test)]
-    pub dbg_samples: u64,
-    #[cfg(test)]
-    pub dbg_soundcnt_seen: u16,
 }
 
 impl Default for NdsApu {
@@ -147,18 +135,6 @@ impl NdsApu {
             cap_dad: [0; 2],
             cap_len: [0; 2],
             resampler: BoxResampler::new(),
-            #[cfg(test)]
-            cap_write_log: Vec::new(),
-            #[cfg(test)]
-            key_ons: [0; 16],
-            #[cfg(test)]
-            dbg_peak: 0.0,
-            #[cfg(test)]
-            dbg_clip: 0,
-            #[cfg(test)]
-            dbg_samples: 0,
-            #[cfg(test)]
-            dbg_soundcnt_seen: 0,
         }
     }
 

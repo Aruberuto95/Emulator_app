@@ -535,9 +535,19 @@ impl Emulator {
             let audio_off = self.audio_offset;
             let video_len = 160 * 144;
             let double_speed = self.gbc_cpu.double_speed;
-            // Batch APU ticks up to ~1 output sample (96/192 cycles) to cut resampler overhead
-            // without drifting past the frame sequencer rate or missing NR50/51/52 edits.
-            let apu_chunk = if double_speed { 192u32 } else { 96u32 };
+            // Batch APU ticks up to ~1 output sample (96/192 cycles at 1x, scaled by
+            // speed during fast-forward and capped at the frame sequencer period) to cut
+            // resampler overhead without drifting past the frame sequencer rate or missing
+            // NR50/51/52 edits.
+            let base_apu_chunk = if double_speed { 192u32 } else { 96u32 };
+            let frame_seq_rate = if double_speed { 16384u32 } else { 8192u32 };
+            let apu_chunk = if self.speed > 1.0 {
+                (base_apu_chunk as f32 * self.speed)
+                    .round()
+                    .clamp(base_apu_chunk as f32, frame_seq_rate as f32) as u32
+            } else {
+                base_apu_chunk
+            };
 
             while cycles_run < cycle_budget {
                 if instructions_run >= cycle_budget {

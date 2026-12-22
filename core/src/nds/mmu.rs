@@ -103,10 +103,6 @@ const LCDC_BANKS: [(usize, usize); 9] = [
 #[derive(Clone, Debug)]
 pub struct VramManager {
     pub banks: [VramBank; 9],
-    #[cfg(test)]
-    pub dropped_writes: u64,
-    #[cfg(test)]
-    pub dropped_by_target: [u64; 8],
 }
 
 impl Default for VramManager {
@@ -119,10 +115,6 @@ impl VramManager {
     pub fn new() -> Self {
         Self {
             banks: LCDC_BANKS.map(|(_, size)| VramBank { data: vec![0; size], control: 0 }),
-            #[cfg(test)]
-            dropped_writes: 0,
-            #[cfg(test)]
-            dropped_by_target: [0; 8],
         }
     }
 
@@ -643,101 +635,7 @@ pub struct NdsMmu {
     pub tp_read_watch_on: bool,
 
     #[cfg(test)]
-    pub tp_watch_on: bool,
-    #[cfg(test)]
-    pub tp_watch_log: Vec<(u32, u32)>,
-    #[cfg(test)]
-    pub fifo_log_on: bool,
-    #[cfg(test)]
-    pub fifo_log: Vec<(u8, u32)>,
-    #[cfg(test)]
-    pub tag7_sent: u32,
-    #[cfg(test)]
-    pub tag7_rx7: u32,
-    #[cfg(test)]
-    pub tag7_dropped_full: u32,
-    #[cfg(test)]
-    pub last_tag7_data: u32,
-    #[cfg(test)]
-    pub tp_slot_reads: [u32; 6],
-    #[cfg(test)]
-    pub calib_watch_on: bool,
-    #[cfg(test)]
-    pub calib_write_log: Vec<(u32, u32)>,
-    #[cfg(test)]
-    pub aux_log: Vec<(u8, u8)>,
-    #[cfg(test)]
-    pub settings_read_log: Vec<u32>,
-    #[cfg(test)]
-    pub aux_bus_log: Vec<(u8, u8)>,
-    #[cfg(test)]
-    pub aux_io_log: Vec<(u8, u8)>,
-    #[cfg(test)]
-    pub aux_bus_dropped: u32,
-    #[cfg(test)]
-    pub aux_cross_deselects: u32,
-    #[cfg(test)]
-    pub aux7_card_writes: u32,
-    #[cfg(test)]
-    pub aux7_block_starts: u32,
-    #[cfg(test)]
-    pub vram_writes: u64,
-    #[cfg(test)]
-    pub oam_writes: u64,
-    #[cfg(test)]
-    pub arm9_irqs_taken: u64,
-    #[cfg(test)]
-    pub arm7_irqs_taken: u64,
-    #[cfg(test)]
     pub arm9_halt_cycles: u64,
-    #[cfg(test)]
-    pub arm7_halt_cycles: u64,
-    #[cfg(test)]
-    pub gx_swap_vcount: u16,
-    #[cfg(test)]
-    pub gx_swaps_total: u32,
-    #[cfg(test)]
-    pub gx_swaps_in_visible: u32,
-    #[cfg(test)]
-    pub dma_gxfifo_transfers: u64,
-    #[cfg(test)]
-    pub dma_gxfifo_words: u64,
-    #[cfg(test)]
-    pub gx_tex_watch: Option<u32>,
-    #[cfg(test)]
-    pub gx_tex_watch_all: bool,
-    #[cfg(test)]
-    pub gx_tex_watch_pcs: Vec<(u32, u32, u32)>,
-    #[cfg(test)]
-    pub gx_zero_scale_pcs: Vec<(u32, u32)>,
-    #[cfg(test)]
-    gx_zero_scale_seen: u32,
-    #[cfg(test)]
-    pub ram_write_watch: Option<(u32, u32)>,
-    #[cfg(test)]
-    pub ram_write_pcs: Vec<(u32, u8, u32, u32)>,
-    #[cfg(test)]
-    pub dma_armed: [[u32; 8]; 2],
-    #[cfg(test)]
-    pub dma_fired: [[u32; 8]; 2],
-    #[cfg(test)]
-    pub dma_units: [[u64; 8]; 2],
-    #[cfg(test)]
-    pub dma_max_count: [u32; 2],
-    #[cfg(test)]
-    pub tag11_9to7: [u32; 16],
-    #[cfg(test)]
-    pub tag11_9to7_wide: u32,
-    #[cfg(test)]
-    pub tag11_7to9: u32,
-    #[cfg(test)]
-    pub tag11_head: Vec<(u8, u32)>,
-    #[cfg(test)]
-    pub tag11_argptr: u32,
-    #[cfg(test)]
-    pub(crate) tag11_expect_ptr: bool,
-    #[cfg(test)]
-    pub tag11_args: Vec<(u32, [u8; 0x60])>,
 }
 
 impl Default for NdsMmu {
@@ -834,54 +732,7 @@ impl NdsMmu {
             arm7_cycles_run: 0,
             gx_raster_enabled: true,
             tp_read_watch_on: false,
-            #[cfg(test)] tp_watch_on: false,
-            #[cfg(test)] tp_watch_log: Vec::new(),
-            #[cfg(test)] fifo_log_on: false,
-            #[cfg(test)] fifo_log: Vec::new(),
-            #[cfg(test)] tag7_sent: 0,
-            #[cfg(test)] tag7_rx7: 0,
-            #[cfg(test)] tag7_dropped_full: 0,
-            #[cfg(test)] last_tag7_data: 0,
-            #[cfg(test)] tp_slot_reads: [0; 6],
-            #[cfg(test)] calib_watch_on: false,
-            #[cfg(test)] calib_write_log: Vec::new(),
-            #[cfg(test)] aux_log: Vec::new(),
-            #[cfg(test)] settings_read_log: Vec::new(),
-            #[cfg(test)] aux_bus_log: Vec::new(),
-            #[cfg(test)] aux_io_log: Vec::new(),
-            #[cfg(test)] aux_bus_dropped: 0,
-            #[cfg(test)] aux_cross_deselects: 0,
-            #[cfg(test)] aux7_card_writes: 0,
-            #[cfg(test)] aux7_block_starts: 0,
-            #[cfg(test)] vram_writes: 0,
-            #[cfg(test)] oam_writes: 0,
-            #[cfg(test)] arm9_irqs_taken: 0,
-            #[cfg(test)] arm7_irqs_taken: 0,
             #[cfg(test)] arm9_halt_cycles: 0,
-            #[cfg(test)] arm7_halt_cycles: 0,
-            #[cfg(test)] gx_swap_vcount: 0,
-            #[cfg(test)] gx_swaps_total: 0,
-            #[cfg(test)] gx_swaps_in_visible: 0,
-            #[cfg(test)] dma_gxfifo_transfers: 0,
-            #[cfg(test)] dma_gxfifo_words: 0,
-            #[cfg(test)] gx_tex_watch: None,
-            #[cfg(test)] gx_tex_watch_all: false,
-            #[cfg(test)] gx_tex_watch_pcs: Vec::new(),
-            #[cfg(test)] gx_zero_scale_pcs: Vec::new(),
-            #[cfg(test)] gx_zero_scale_seen: 0,
-            #[cfg(test)] ram_write_watch: None,
-            #[cfg(test)] ram_write_pcs: Vec::new(),
-            #[cfg(test)] dma_armed: [[0; 8]; 2],
-            #[cfg(test)] dma_fired: [[0; 8]; 2],
-            #[cfg(test)] dma_units: [[0; 8]; 2],
-            #[cfg(test)] dma_max_count: [0; 2],
-            #[cfg(test)] tag11_9to7: [0; 16],
-            #[cfg(test)] tag11_9to7_wide: 0,
-            #[cfg(test)] tag11_7to9: 0,
-            #[cfg(test)] tag11_head: Vec::new(),
-            #[cfg(test)] tag11_argptr: 0,
-            #[cfg(test)] tag11_expect_ptr: false,
-            #[cfg(test)] tag11_args: Vec::new(),
         }
     }
 
@@ -1178,26 +1029,6 @@ impl NdsMmu {
     }
 
     // --- AUXSPI (Cartridge Backup) ---
-    #[cfg(test)]
-    pub(crate) fn slot_owned_by_arm7(&self) -> bool {
-        self.arm9_io[0x205] & 0x08 != 0
-    }
-
-    #[cfg(test)]
-    pub(crate) const AUX_BUS_LOG_MAX: usize = 8192;
-
-    #[cfg(test)]
-    pub(crate) fn note_aux_write(&mut self, arm9: bool, offset: u32, val: u8) {
-        let tag = (offset.wrapping_sub(0x0001A0) as u8 & 0x03)
-            | if self.slot_owned_by_arm7() { 0x40 } else { 0 }
-            | if arm9 { 0x80 } else { 0 };
-        if self.aux_bus_log.len() < Self::AUX_BUS_LOG_MAX {
-            self.aux_bus_log.push((tag, val));
-        } else {
-            self.aux_bus_dropped = self.aux_bus_dropped.saturating_add(1);
-        }
-    }
-
     fn read_auxspi_byte(&self, arm9: bool, offset: u32) -> u8 {
         let io = if arm9 { &self.arm9_io } else { &self.arm7_io };
         match offset {
@@ -1224,11 +1055,7 @@ impl NdsMmu {
                     return;
                 }
                 self.aux_txn_core = Some(arm9);
-                let _out = self.backup.transfer(val);
-                #[cfg(test)]
-                if self.aux_io_log.len() < Self::AUX_BUS_LOG_MAX {
-                    self.aux_io_log.push((val, _out));
-                }
+                self.backup.transfer(val);
                 if cnt & 0x0040 == 0 {
                     self.aux_end_transaction(arm9);
                 }
@@ -1237,12 +1064,7 @@ impl NdsMmu {
         }
     }
 
-    fn aux_end_transaction(&mut self, arm9: bool) {
-        #[cfg(test)]
-        if self.aux_txn_core.is_some_and(|c| c != arm9) {
-            self.aux_cross_deselects = self.aux_cross_deselects.saturating_add(1);
-        }
-        let _ = arm9;
+    fn aux_end_transaction(&mut self, _arm9: bool) {
         self.aux_txn_core = None;
         self.backup.deselect();
     }
@@ -1253,8 +1075,6 @@ impl NdsMmu {
         }
         for (i, &b) in val.to_le_bytes().iter().take(2).enumerate() {
             let off = 0x0001A0 + i as u32;
-            #[cfg(test)]
-            self.note_aux_write(arm9, off, b);
             self.write_auxspi_byte(arm9, off, b);
         }
         true
@@ -1264,11 +1084,7 @@ impl NdsMmu {
     pub(crate) fn apu_write_byte(&mut self, offset: u32, val: u8) {
         self.apu_mix_dirty = true;
         match offset {
-            0x500 | 0x501 => {
-                set_byte_u16(&mut self.apu.soundcnt, offset - 0x500, val);
-                #[cfg(test)]
-                { self.apu.dbg_soundcnt_seen |= self.apu.soundcnt; }
-            }
+            0x500 | 0x501 => set_byte_u16(&mut self.apu.soundcnt, offset - 0x500, val),
             0x504 | 0x505 => set_byte_u16(&mut self.apu.soundbias, offset - 0x504, val),
             o if (0x400..0x500).contains(&o) => {
                 let i = ((o - 0x400) / 16) as usize;
@@ -1281,8 +1097,6 @@ impl NdsMmu {
                         set_byte_u32(&mut ch.cnt, 3, val);
                         if val & 0x80 != 0 {
                             if !was_started {
-                                #[cfg(test)]
-                                { self.apu.key_ons[i] = self.apu.key_ons[i].saturating_add(1); }
                                 self.apu_key_on(i);
                             }
                         } else {
@@ -1304,27 +1118,15 @@ impl NdsMmu {
             }
             0x508 | 0x509 => {
                 self.apu.cap_cnt[(offset - 0x508) as usize] = val;
-                #[cfg(test)]
-                if self.apu.cap_write_log.len() < 256 {
-                    self.apu.cap_write_log.push((offset, val));
-                }
             }
             0x510..=0x513 | 0x518..=0x51B => {
                 let u = usize::from(offset >= 0x518);
                 set_byte_u32(&mut self.apu.cap_dad[u], offset & 3, val);
                 self.apu.cap_dad[u] &= 0x07FF_FFFF;
-                #[cfg(test)]
-                if self.apu.cap_write_log.len() < 256 {
-                    self.apu.cap_write_log.push((offset, val));
-                }
             }
             0x514 | 0x515 | 0x51C | 0x51D => {
                 let u = usize::from(offset >= 0x518);
                 set_byte_u16(&mut self.apu.cap_len[u], offset & 1, val);
-                #[cfg(test)]
-                if self.apu.cap_write_log.len() < 256 {
-                    self.apu.cap_write_log.push((offset, val));
-                }
             }
             _ => {}
         }
@@ -1372,13 +1174,6 @@ impl NdsMmu {
         while remaining > 0 {
             let span = self.apu_cycles_to_next_edge().clamp(1, remaining);
             let (l, r) = self.apu.mix();
-            #[cfg(test)]
-            {
-                let amp = l.abs().max(r.abs());
-                if amp > self.apu.dbg_peak { self.apu.dbg_peak = amp; }
-                if amp >= 0.999 { self.apu.dbg_clip += 1; }
-                self.apu.dbg_samples += 1;
-            }
             self.apu.resampler.tick(span, l, r, cycles_per_sample, audio_buffer, audio_offset);
             self.apu_advance_channels(span);
             remaining -= span;
@@ -1566,18 +1361,6 @@ impl NdsMmu {
             }
         }
 
-        #[cfg(test)]
-        {
-            let core = usize::from(!arm9);
-            self.dma_fired[core][timing as usize] += 1;
-            self.dma_units[core][timing as usize] += u64::from(count);
-            if (0x0400_0400..0x0400_0440).contains(&dst) {
-                self.dma_gxfifo_transfers = self.dma_gxfifo_transfers.wrapping_add(1);
-                self.dma_gxfifo_words = self.dma_gxfifo_words.wrapping_add(u64::from(count));
-            }
-        }
-        let _ = timing;
-
         let repeat = (cnt & (1 << 25)) != 0 && timing != 0;
         if !repeat {
             let base = 0xB0 + ch * 0x0C;
@@ -1607,13 +1390,6 @@ impl NdsMmu {
             self.dma7_internal_dst[ch] = dad;
         }
         let timing = (cnt >> 27) & 0x7;
-        #[cfg(test)]
-        {
-            let core = usize::from(!arm9);
-            let mask = if arm9 { 0x001F_FFFF } else if ch == 3 { 0xFFFF } else { 0x3FFF };
-            self.dma_armed[core][timing as usize] += 1;
-            self.dma_max_count[core] = self.dma_max_count[core].max(cnt & mask);
-        }
         if timing == 0 || (arm9 && timing == 7) {
             self.run_dma_transfer(arm9, ch, cnt, timing);
         } else if arm9 && timing == 5 {
@@ -1667,11 +1443,6 @@ impl NdsMmu {
                 dst = match dst_ctl { 1 => dst.wrapping_sub(4), 2 => dst, _ => dst.wrapping_add(4) };
             }
             self.dma9_internal_dst[ch] = dst;
-            #[cfg(test)]
-            {
-                self.dma_fired[0][5] += 1;
-                self.dma_units[0][5] += u64::from(0x4000u32 - guard);
-            }
             if cnt & (1 << 25) == 0 {
                 write_io_u32(&mut self.arm9_io, base + 8, cnt & !0x8000_0000);
                 if cnt & 0x4000_0000 != 0 {
@@ -1812,17 +1583,6 @@ impl NdsMmu {
     }
 
     fn write_ipc_fifo_tx(&mut self, arm9: bool, val: u32) {
-        #[cfg(test)]
-        {
-            if self.fifo_log_on && self.fifo_log.len() < 512 {
-                self.fifo_log.push((if arm9 { 9 } else { 7 }, val));
-            }
-            if arm9 && val & 0x1F == 7 {
-                self.tag7_sent = self.tag7_sent.wrapping_add(1);
-                self.last_tag7_data = val >> 6;
-            }
-            self.note_tag11(if arm9 { 9 } else { 7 }, val);
-        }
         let (tx_ctrl, rx_ctrl, tx) = if arm9 {
             (&mut self.ipc.fifo_control_arm9, self.ipc.fifo_control_arm7, &mut self.ipc.fifo_9to7)
         } else {
@@ -1833,10 +1593,6 @@ impl NdsMmu {
         }
         if tx.len() >= 16 {
             *tx_ctrl |= 1 << 14;
-            #[cfg(test)]
-            if arm9 && val & 0x1F == 7 {
-                self.tag7_dropped_full = self.tag7_dropped_full.wrapping_add(1);
-            }
             return;
         }
         let was_empty = tx.is_empty();
@@ -1862,15 +1618,6 @@ impl NdsMmu {
         }
         let val = rx.remove(0);
         let now_empty = rx.is_empty();
-        #[cfg(test)]
-        {
-            if !arm9 && val & 0x1F == 7 {
-                self.tag7_rx7 = self.tag7_rx7.wrapping_add(1);
-            }
-            if self.fifo_log_on && self.fifo_log.len() < 512 {
-                self.fifo_log.push((if arm9 { 3 } else { 1 }, val));
-            }
-        }
         if now_empty && (tx_ctrl & (1 << 2)) != 0 {
             if arm9 { self.trigger_interrupt_arm7(1 << 17); }
             else { self.trigger_interrupt_arm9(1 << 17); }
@@ -1890,83 +1637,6 @@ impl NdsMmu {
     pub fn read_ipc_fifo_rx_arm9(&mut self) -> u32 { self.read_ipc_fifo_rx(true) }
     pub fn write_ipc_fifo_tx_arm7(&mut self, val: u32) { self.write_ipc_fifo_tx(false, val); }
     pub fn read_ipc_fifo_rx_arm7(&mut self) -> u32 { self.read_ipc_fifo_rx(false) }
-
-    #[cfg(test)]
-    fn note_tag11(&mut self, dir: u8, val: u32) {
-        if val & 0x1F != 0x0B {
-            return;
-        }
-        let data = val >> 6;
-        if dir == 9 {
-            if data < 16 {
-                self.tag11_9to7[data as usize] += 1;
-                if data == 0 {
-                    self.tag11_expect_ptr = true;
-                } else if self.tag11_argptr != 0 && self.tag11_args.len() < 12 {
-                    let mut buf = [0u8; 0x60];
-                    for (i, b) in buf.iter_mut().enumerate() {
-                        *b = self.read_byte_arm9(self.tag11_argptr.wrapping_add(i as u32));
-                    }
-                    self.tag11_args.push((data, buf));
-                }
-            } else {
-                self.tag11_9to7_wide += 1;
-                if self.tag11_expect_ptr {
-                    self.tag11_argptr = data;
-                    self.tag11_expect_ptr = false;
-                }
-            }
-        } else {
-            self.tag11_7to9 = self.tag11_7to9.saturating_add(1);
-        }
-        if self.tag11_head.len() < 64 {
-            self.tag11_head.push((dir, val));
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tp_note_read(&mut self, addr: u32) {
-        if (0x027F_FC80..0x027F_FCE8).contains(&addr) && self.settings_read_log.len() < 16 {
-            self.settings_read_log.push(addr);
-        }
-        if addr == 0x0400_01A2 && self.aux_log.len() < 64 {
-            self.aux_log.push((1, 0xFF));
-        }
-        match addr & !3 {
-            0x021E_36B8 => self.tp_slot_reads[0] = self.tp_slot_reads[0].wrapping_add(1),
-            0x021E_36BC => self.tp_slot_reads[1] = self.tp_slot_reads[1].wrapping_add(1),
-            0x027F_FFA8 => self.tp_slot_reads[2] = self.tp_slot_reads[2].wrapping_add(1),
-            0x027F_FFAC => self.tp_slot_reads[3] = self.tp_slot_reads[3].wrapping_add(1),
-            0x021D_D460 => self.tp_slot_reads[4] = self.tp_slot_reads[4].wrapping_add(1),
-            0x021D_E640 => self.tp_slot_reads[5] = self.tp_slot_reads[5].wrapping_add(1),
-            _ => {}
-        }
-    }
-
-    #[cfg(test)]
-    fn note_gx_tex_watch(&mut self) {
-        let zeros = self.gx.engine.zero_scale_count;
-        if zeros != self.gx_zero_scale_seen {
-            self.gx_zero_scale_seen = zeros;
-            let entry = (self.arm9_exec_pc, self.arm9_exec_lr);
-            if self.gx_zero_scale_pcs.len() < 64 && !self.gx_zero_scale_pcs.contains(&entry) {
-                self.gx_zero_scale_pcs.push(entry);
-            }
-        }
-        if !self.gx_tex_watch_all && self.gx_tex_watch.is_none() {
-            return;
-        }
-        let tex = self.gx.engine.teximage;
-        if let Some(want) = self.gx_tex_watch {
-            if tex & 0xFFFF != want & 0xFFFF { return; }
-        }
-        if self.gx_tex_watch_pcs.len() >= 64 { return; }
-        let (pc, lr) = (self.arm9_exec_pc, self.arm9_exec_lr);
-        if self.gx_tex_watch_all && self.gx_tex_watch_pcs.iter().any(|(_, l, t)| *l == lr && *t == tex) {
-            return;
-        }
-        self.gx_tex_watch_pcs.push((pc, lr, tex));
-    }
 
     // --- Byte Memory Accessors ---
     pub fn read_byte_arm9(&self, addr: u32) -> u8 {
@@ -2049,17 +1719,6 @@ impl NdsMmu {
     }
 
     pub fn write_byte_arm9(&mut self, addr: u32, val: u8) {
-        #[cfg(test)]
-        {
-            if self.calib_watch_on && (0x027F_FCD8..0x027F_FCE4).contains(&addr) && self.calib_write_log.len() < 256 {
-                self.calib_write_log.push((addr, u32::from(val)));
-            }
-            if let Some((lo, hi)) = self.ram_write_watch {
-                if (lo..hi).contains(&addr) && self.ram_write_pcs.len() < 64 {
-                    self.ram_write_pcs.push((addr, val, self.arm9_exec_pc, self.arm9_exec_lr));
-                }
-            }
-        }
         if self.in_itcm_arm9(addr) {
             let idx = (addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES;
             self.itcm[idx] = val;
@@ -2081,8 +1740,6 @@ impl NdsMmu {
             0x04 => self.write_io_byte_arm9(addr & 0x00FF_FFFF, val),
             0x05 => self.palette_ram[(addr as usize) & 0xFFF] = val,
             0x06 => {
-                #[cfg(test)]
-                { self.vram_writes = self.vram_writes.wrapping_add(1); }
                 let off = addr & 0x00FF_FFFF;
                 if (0x800000..=0x8A3FFF).contains(&off) { self.vram.write_lcdc(off - 0x800000, val); }
                 else if off < 0x200000 { self.vram.write_bg_a(off, val); }
@@ -2091,8 +1748,6 @@ impl NdsMmu {
                 else if off < 0x800000 { self.vram.write_obj_b(off - 0x600000, val); }
             }
             0x07 => {
-                #[cfg(test)]
-                { self.oam_writes = self.oam_writes.wrapping_add(1); }
                 self.oam[(addr as usize) & 0x7FF] = val;
             }
             _ => {}
@@ -2122,13 +1777,6 @@ impl NdsMmu {
                 self.write_ipc_fifo_cnt(true, cur);
             }
             0x0001A0..=0x0001A3 => {
-                #[cfg(test)]
-                {
-                    if offset == 0x1A2 && self.calib_watch_on && self.aux_log.len() < 64 {
-                        self.aux_log.push((0, val));
-                    }
-                    self.note_aux_write(true, offset, val);
-                }
                 self.write_auxspi_byte(true, offset, val);
             }
             0x0001A4..=0x0001A7 => {
@@ -2229,10 +1877,6 @@ impl NdsMmu {
     }
 
     pub fn write_byte_arm7(&mut self, addr: u32, val: u8) {
-        #[cfg(test)]
-        if self.calib_watch_on && (0x027F_FCD8..0x027F_FCE4).contains(&addr) && self.calib_write_log.len() < 256 {
-            self.calib_write_log.push((addr | 0x8000_0000, u32::from(val)));
-        }
         match addr >> 24 {
             0x02 => {
                 let idx = (addr as usize) & (MAIN_RAM_BYTES - 1);
@@ -2287,18 +1931,9 @@ impl NdsMmu {
                 self.write_ipc_fifo_cnt(false, cur);
             }
             0x0001A0..=0x0001A3 => {
-                #[cfg(test)]
-                self.note_aux_write(false, offset, val);
                 self.write_auxspi_byte(false, offset, val);
             }
             0x0001A4..=0x0001AF => {
-                #[cfg(test)]
-                {
-                    self.aux7_card_writes = self.aux7_card_writes.saturating_add(1);
-                    if offset == 0x1A7 && (val & 0x80) != 0 {
-                        self.aux7_block_starts = self.aux7_block_starts.saturating_add(1);
-                    }
-                }
                 self.arm7_io[offset as usize] = val;
                 if offset == 0x1A7 && (val & 0x80) != 0 {
                     self.start_gamecard_block(false);
@@ -2364,19 +1999,8 @@ impl NdsMmu {
         }
     }
 
-    #[inline(always)]
-    fn write_watch_armed(&self) -> bool {
-        #[cfg(test)]
-        { self.calib_watch_on || self.tp_watch_on || self.ram_write_watch.is_some() }
-        #[cfg(not(test))]
-        { false }
-    }
-
     #[inline]
     pub(crate) fn contiguous_arm9_mut(&mut self, addr: u32, n: u32) -> Option<&mut [u8]> {
-        if self.write_watch_armed() {
-            return None;
-        }
         let len = n as usize;
         if self.in_itcm_arm9(addr) {
             let off = (addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES;
@@ -2402,9 +2026,6 @@ impl NdsMmu {
 
     #[inline]
     pub(crate) fn contiguous_arm7_mut(&mut self, addr: u32, n: u32) -> Option<&mut [u8]> {
-        if self.write_watch_armed() {
-            return None;
-        }
         let len = n as usize;
         match addr >> 24 {
             0x02 => {
@@ -2428,9 +2049,6 @@ impl NdsMmu {
     /// Fast-path aligned halfword/word stores to Palette, VRAM, and OAM without byte splitting.
     #[inline]
     fn fast_write_gfx_arm9(&mut self, addr: u32, bytes: &[u8]) -> bool {
-        if self.write_watch_armed() {
-            return false;
-        }
         match addr >> 24 {
             0x05 => {
                 let off = (addr as usize) & 0xFFF;
@@ -2440,16 +2058,12 @@ impl NdsMmu {
                 }
             }
             0x06 => {
-                #[cfg(test)]
-                { self.vram_writes = self.vram_writes.wrapping_add(bytes.len() as u64); }
                 if let Some(dst) = self.vram.write_slice_mut(addr & 0x00FF_FFFF, bytes.len()) {
                     dst.copy_from_slice(bytes);
                     return true;
                 }
             }
             0x07 => {
-                #[cfg(test)]
-                { self.oam_writes = self.oam_writes.wrapping_add(bytes.len() as u64); }
                 let off = (addr as usize) & 0x7FF;
                 if let Some(dst) = off.checked_add(bytes.len()).and_then(|e| self.oam.get_mut(off..e)) {
                     dst.copy_from_slice(bytes);
@@ -2476,10 +2090,6 @@ impl NdsMmu {
     }
 
     pub fn write_halfword_arm9(&mut self, addr: u32, val: u16) {
-        #[cfg(test)]
-        if self.calib_watch_on && (0x021E_36CC..0x021E_36E8).contains(&addr) && self.calib_write_log.len() < 256 {
-            self.calib_write_log.push((addr, u32::from(val)));
-        }
         let b = val.to_le_bytes();
         if let Some(dst) = self.contiguous_arm9_mut(addr, 2) {
             dst.copy_from_slice(&b);
@@ -2512,28 +2122,14 @@ impl NdsMmu {
 
     fn flush_gx_swap(&mut self) {
         if self.gx.engine.swap_pending {
-            #[cfg(test)]
-            {
-                self.gx_swap_vcount = u16::from(self.arm9_io[6]) | (u16::from(self.arm9_io[7]) << 8);
-                self.gx_swaps_total = self.gx_swaps_total.wrapping_add(1);
-                if self.gx_swap_vcount < 192 {
-                    self.gx_swaps_in_visible = self.gx_swaps_in_visible.wrapping_add(1);
-                }
-            }
             let NdsMmu { gx, vram, gx_raster_enabled, .. } = self;
             gx.engine.swap_buffers(vram, *gx_raster_enabled);
         }
     }
 
     pub fn write_word_arm9(&mut self, addr: u32, val: u32) {
-        #[cfg(test)]
-        if self.calib_watch_on && (0x021E_36CC..0x021E_36E8).contains(&addr) && self.calib_write_log.len() < 256 {
-            self.calib_write_log.push((addr, val));
-        }
         if (0x0400_0400..0x0400_0440).contains(&addr) {
             self.gx.push_fifo_word(val);
-            #[cfg(test)]
-            self.note_gx_tex_watch();
             self.flush_gx_swap();
             self.has_3d_activity = true;
             self.maybe_raise_gxfifo_irq();
@@ -2541,8 +2137,6 @@ impl NdsMmu {
         }
         if (0x0400_0440..=0x0400_05C8).contains(&addr) {
             self.gx.push_port_word(((addr - 0x0400_0400) >> 2) as u8, val);
-            #[cfg(test)]
-            self.note_gx_tex_watch();
             self.flush_gx_swap();
             self.has_3d_activity = true;
             self.maybe_raise_gxfifo_irq();
@@ -2585,10 +2179,6 @@ impl NdsMmu {
     }
 
     pub fn write_halfword_arm7(&mut self, addr: u32, val: u16) {
-        #[cfg(test)]
-        if self.tp_watch_on && matches!(addr >> 24, 0x02 | 0x03) && matches!(val, 2032 | 3322 | 0x0FFF) && self.tp_watch_log.len() < 512 {
-            self.tp_watch_log.push((addr, u32::from(val)));
-        }
         if addr == 0x0400_01C0 {
             self.spi.write_spicnt(val);
             return;
@@ -2628,13 +2218,6 @@ impl NdsMmu {
     }
 
     pub fn write_word_arm7(&mut self, addr: u32, val: u32) {
-        #[cfg(test)]
-        if self.tp_watch_on && matches!(addr >> 24, 0x02 | 0x03)
-            && (matches!(val as u16, 2032 | 3322 | 0x0FFF) || matches!((val >> 16) as u16, 2032 | 3322 | 0x0FFF))
-            && self.tp_watch_log.len() < 512
-        {
-            self.tp_watch_log.push((addr, val));
-        }
         if self.write_word_auxspicnt(false, addr, val) {
             return;
         }

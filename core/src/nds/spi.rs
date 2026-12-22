@@ -21,12 +21,6 @@ pub struct TouchScreenController {
     pub mode_8bit: bool,
     pub result: u16,
     pub byte_count: usize,
-    #[cfg(test)]
-    pub conv_counts: [u32; 8],
-    #[cfg(test)]
-    pub io_log: Vec<(u8, u8)>,
-    #[cfg(test)]
-    pub io_log_on: bool,
 }
 
 impl TouchScreenController {
@@ -35,21 +29,11 @@ impl TouchScreenController {
     }
 
     pub fn process_byte(&mut self, val: u8) -> u8 {
-        let out = self.process_byte_inner(val);
-        #[cfg(test)]
-        if self.io_log_on && self.io_log.len() < 4096 {
-            self.io_log.push((val, out));
-        }
-        out
+        self.process_byte_inner(val)
     }
 
     fn latch_control(&mut self, val: u8) {
         self.current_channel = (val >> 4) & 0x7;
-        #[cfg(test)]
-        {
-            let idx = self.current_channel as usize;
-            self.conv_counts[idx] = self.conv_counts[idx].wrapping_add(1);
-        }
         self.mode_8bit = (val & 0x08) != 0;
         self.byte_count = 0;
         self.state = TscState::ExpectData;
@@ -167,10 +151,6 @@ pub struct FirmwareState {
     wel: bool,
     data: Vec<u8>,
     wip_reads: u8,
-    #[cfg(test)]
-    pub log_on: bool,
-    #[cfg(test)]
-    pub read_log: Vec<(u32, u8)>,
 }
 
 impl Default for FirmwareState {
@@ -182,10 +162,6 @@ impl Default for FirmwareState {
             wel: false,
             data: Self::initial_image(),
             wip_reads: 0,
-            #[cfg(test)]
-            log_on: false,
-            #[cfg(test)]
-            read_log: Vec::new(),
         }
     }
 }
@@ -245,10 +221,6 @@ impl FirmwareState {
                     0x00
                 } else {
                     let b = self.data[(self.addr as usize) & 0x3FFFF];
-                    #[cfg(test)]
-                    if self.idx == 4 && self.log_on && self.read_log.len() < 48 {
-                        self.read_log.push((self.addr, b));
-                    }
                     self.addr = self.addr.wrapping_add(1);
                     b
                 }
