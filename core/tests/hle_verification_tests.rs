@@ -86,80 +86,61 @@ fn test_cp15_tcm_mapping() {
 fn test_shared_wram_modes() {
     let mut mmu = NdsMmu::new();
 
-    // Exercise WRAMCNT's ownership table through its register write path.
-    // Source: https://problemkaputt.de/gbatek.htm#dsmemorycontrolwram
-    // Addresses and sizes below describe this emulator's existing expanded
-    // WRAM layout (256 KB); they do not assert the hardware's physical size.
-    // --- MODE 0: All 256KB to ARM9 ---
-    mmu.write_byte_arm9(0x04000247, 0);
-    mmu.write_byte_arm9(0x02400000, 0x11);
-    mmu.write_byte_arm9(0x02420000, 0x22); // offset 128KB
-    assert_eq!(mmu.shared_wram[0], 0x11);
-    assert_eq!(mmu.shared_wram[128 * 1024], 0x22);
-    assert_eq!(mmu.read_byte_arm9(0x02400000), 0x11);
-    assert_eq!(mmu.read_byte_arm9(0x02420000), 0x22);
+    // GBATEK DS Memory Control - WRAM (32 KB shared WRAM, two 16 KB halves):
+    // ARM9 maps shared WRAM at 0x03xxxxxx; 0x02400000 is a plain 4 MB Main RAM mirror.
+    mmu.write_byte_arm9(0x02000010, 0xA5);
+    assert_eq!(mmu.read_byte_arm9(0x02400010), 0xA5, "0x02400000 mirrors Main RAM");
 
-    // Mode 0 gives ARM7 no shared WRAM at all, so its 0x03000000 window falls
-    // through to its own 64 KB ARM7-WRAM (the 0x03800000 mirror) — the write
-    // must miss shared WRAM but still be readable back from ARM7.
+    // --- MODE 0: All 32 KB to ARM9; ARM7 0x03000000 mirrors private 64 KB ARM7-WRAM ---
+    mmu.write_byte_arm9(0x04000247, 0);
+    mmu.write_byte_arm9(0x03000000, 0x11);
+    mmu.write_byte_arm9(0x03004000, 0x22);
+    assert_eq!(mmu.shared_wram[0], 0x11);
+    assert_eq!(mmu.shared_wram[16 * 1024], 0x22);
+    assert_eq!(mmu.read_byte_arm9(0x03000000), 0x11);
+    assert_eq!(mmu.read_byte_arm9(0x03008000), 0x11, "32 KB mirror on ARM9");
+
     mmu.write_byte_arm7(0x03000000, 0x99);
     assert_eq!(mmu.shared_wram[0], 0x11, "shared WRAM must be untouched in mode 0");
     assert_eq!(mmu.arm7_wram[0], 0x99, "the write lands in ARM7-WRAM instead");
     assert_eq!(mmu.read_byte_arm7(0x03000000), 0x99);
     assert_eq!(mmu.read_byte_arm7(0x03800000), 0x99, "same byte through the direct window");
 
-    // --- MODE 3: All 256KB to ARM7 ---
+    // --- MODE 3: All 32 KB to ARM7; ARM9 unmapped ---
     mmu.write_byte_arm9(0x04000247, 3);
     mmu.shared_wram.fill(0);
     mmu.write_byte_arm7(0x03000000, 0x33);
-    mmu.write_byte_arm7(0x03020000, 0x44); // offset 128KB
+    mmu.write_byte_arm7(0x03004000, 0x44);
     assert_eq!(mmu.shared_wram[0], 0x33);
-    assert_eq!(mmu.shared_wram[128 * 1024], 0x44);
+    assert_eq!(mmu.shared_wram[16 * 1024], 0x44);
     assert_eq!(mmu.read_byte_arm7(0x03000000), 0x33);
-    assert_eq!(mmu.read_byte_arm7(0x03020000), 0x44);
+    assert_eq!(mmu.read_byte_arm7(0x03008000), 0x33, "32 KB mirror on ARM7");
 
-    // ARM9 should not access it in Mode 3
-    mmu.write_byte_arm9(0x02400000, 0x99);
-    assert_eq!(mmu.shared_wram[0], 0x33); // Unchanged
-    assert_eq!(mmu.read_byte_arm9(0x02400000), 0);
+    mmu.write_byte_arm9(0x03000000, 0x99);
+    assert_eq!(mmu.shared_wram[0], 0x33);
+    assert_eq!(mmu.read_byte_arm9(0x03000000), 0);
 
-    // --- MODE 2: Split, Block 0 to ARM9, Block 1 to ARM7 ---
+    // --- MODE 2: Block 0 (16 KB) to ARM9, Block 1 (16 KB) to ARM7 ---
     mmu.write_byte_arm9(0x04000247, 2);
     mmu.shared_wram.fill(0);
-
-    // ARM9 writes to Block 0 (offset < 128KB)
-    mmu.write_byte_arm9(0x02400005, 0x55);
+    mmu.write_byte_arm9(0x03000005, 0x55);
     assert_eq!(mmu.shared_wram[5], 0x55);
-    assert_eq!(mmu.read_byte_arm9(0x02400005), 0x55);
-    // ARM9 trying to access Block 1 range (offset >= 128KB) should be ignored/return 0
-    mmu.write_byte_arm9(0x02420005, 0x99);
-    assert_eq!(mmu.shared_wram[128 * 1024 + 5], 0);
-    assert_eq!(mmu.read_byte_arm9(0x02420005), 0);
+    assert_eq!(mmu.read_byte_arm9(0x03004005), 0x55, "16 KB mirror on ARM9");
 
-    // ARM7 writes to Block 1 (should mirror inside Block 1 range: shared_wram[128KB..256KB])
-    mmu.write_byte_arm7(0x03000005, 0x66); // offset 5 % 128KB = 5 -> shared_wram[128KB + 5]
-    assert_eq!(mmu.shared_wram[128 * 1024 + 5], 0x66);
-    assert_eq!(mmu.read_byte_arm7(0x03000005), 0x66);
-    assert_eq!(mmu.read_byte_arm7(0x03020005), 0x66); // Mirroring check
+    mmu.write_byte_arm7(0x03000005, 0x66);
+    assert_eq!(mmu.shared_wram[16 * 1024 + 5], 0x66);
+    assert_eq!(mmu.read_byte_arm7(0x03004005), 0x66, "16 KB mirror on ARM7");
 
-    // --- MODE 1: Split, Block 1 to ARM9, Block 0 to ARM7 ---
+    // --- MODE 1: Block 1 (16 KB) to ARM9, Block 0 (16 KB) to ARM7 ---
     mmu.write_byte_arm9(0x04000247, 1);
     mmu.shared_wram.fill(0);
+    mmu.write_byte_arm9(0x03000005, 0x77);
+    assert_eq!(mmu.shared_wram[16 * 1024 + 5], 0x77);
+    assert_eq!(mmu.read_byte_arm9(0x03004005), 0x77, "16 KB mirror on ARM9");
 
-    // ARM9 writes to Block 1 (offset 256KB..384KB maps to Block 1)
-    mmu.write_byte_arm9(0x02440005, 0x77); // 0x440005 - 0x400000 = 256KB + 5
-    assert_eq!(mmu.shared_wram[128 * 1024 + 5], 0x77);
-    assert_eq!(mmu.read_byte_arm9(0x02440005), 0x77);
-    // ARM9 trying to access Block 0 range (offset < 256KB) should return 0/ignored
-    mmu.write_byte_arm9(0x02400005, 0x99);
-    assert_eq!(mmu.shared_wram[5], 0);
-    assert_eq!(mmu.read_byte_arm9(0x02400005), 0);
-
-    // ARM7 writes to Block 0
     mmu.write_byte_arm7(0x03000005, 0x88);
     assert_eq!(mmu.shared_wram[5], 0x88);
-    assert_eq!(mmu.read_byte_arm7(0x03000005), 0x88);
-    assert_eq!(mmu.read_byte_arm7(0x03020005), 0x88); // Mirroring check
+    assert_eq!(mmu.read_byte_arm7(0x03004005), 0x88, "16 KB mirror on ARM7");
 }
 
 #[test]
