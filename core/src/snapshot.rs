@@ -179,10 +179,14 @@ impl Visitor for Reader<'_> {
         if self.err.is_some() {
             return;
         }
-        match self.buf.get(self.pos..self.pos + bytes.len()) {
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+            self.err = Some("stream ended early");
+            return;
+        };
+        match self.buf.get(self.pos..end) {
             Some(src) => {
                 bytes.copy_from_slice(src);
-                self.pos += bytes.len();
+                self.pos = end;
             }
             None => self.err = Some("stream ended early"),
         }
@@ -422,31 +426,50 @@ impl Header {
         if file.len() < HEADER_BYTES || file[..8] != MAGIC {
             return Err(SnapError::Magic);
         }
-        let u32_at = |o: usize| u32::from_le_bytes([file[o], file[o + 1], file[o + 2], file[o + 3]]);
-        let version = u32_at(8);
+        let read_array = |o: usize, len: usize| file.get(o..o + len);
+        let u32_at = |o: usize| -> Result<u32, SnapError> {
+            let b: [u8; 4] = read_array(o, 4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(SnapError::Magic)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let u64_at = |o: usize| -> Result<u64, SnapError> {
+            let b: [u8; 8] = read_array(o, 8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(SnapError::Magic)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let version = u32_at(8)?;
         if !(2..=VERSION).contains(&version) {
             return Err(SnapError::Version(version));
         }
         let console = file[12];
-        let gamecode: [u8; 4] = file[13..17].try_into().expect("4 bytes");
-        let rom_len = u64::from_le_bytes(file[17..25].try_into().expect("8 bytes"));
+        let gamecode: [u8; 4] = read_array(13, 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(SnapError::Magic)?;
+        let rom_len = u64_at(17)?;
         if console != expect.console || gamecode != expect.gamecode || rom_len != expect.rom_len {
             return Err(SnapError::WrongRom);
         }
-        let payload_len = u32_at(25) as usize;
-        let hash = u64::from_le_bytes(file[29..37].try_into().expect("8 bytes"));
+        let payload_len = u32_at(25)? as usize;
+        let hash = u64_at(29)?;
         let start = if version >= 4 {
-            let fingerprint = file.get(HEADER_BYTES..HEADER_BYTES + 8)
-                .ok_or(SnapError::Malformed("missing ROM fingerprint"))?;
-            if u64::from_le_bytes(fingerprint.try_into().unwrap()) != expect.rom_hash {
+            let fingerprint = u64_at(HEADER_BYTES)
+                .map_err(|_| SnapError::Malformed("missing ROM fingerprint"))?;
+            if fingerprint != expect.rom_hash {
                 return Err(SnapError::WrongRom);
             }
             HEADER_BYTES + 8
-        } else { HEADER_BYTES };
+        } else {
+            HEADER_BYTES
+        };
+        let end = start
+            .checked_add(payload_len)
+            .ok_or(SnapError::Malformed("payload length overflow"))?;
         let payload = file
-            .get(start..start + payload_len)
+            .get(start..end)
             .ok_or(SnapError::Malformed("payload shorter than its header claims"))?;
-        if file.len() != start + payload_len {
+        if file.len() != end {
             return Err(SnapError::Malformed("trailing bytes after payload"));
         }
         if content_hash(payload) != hash {

@@ -48,8 +48,7 @@ const PAGE_SIZE: usize = 4096;
 /// Why an executable allocation could not be produced.
 ///
 /// Every variant is a host or caller condition the recompiler must survive by
-/// falling back to the interpreter — none of them is a reason to abort, which
-/// matters because the release profile is `panic = "abort"`.
+/// falling back to the interpreter — none of them is a reason to unwind or abort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecMemError {
     /// `VirtualAlloc` refused the reservation (out of address space or memory).
@@ -350,10 +349,11 @@ impl Drop for Region {
 ///
 /// # Panics
 ///
-/// The release profile is `panic = "abort"`, so a panic inside one of these
-/// terminates the process rather than unwinding through a generated frame that
-/// has no unwind tables. That is the intended behaviour: unwinding through
-/// generated code would be undefined, and aborting is the safe failure.
+/// The workspace release profile uses `panic = "unwind"` (so the N64 boundary
+/// can catch guest faults before crossing C++). Unwinding through generated
+/// Win64 code that has no unwind tables would be undefined behavior, so every
+/// inbound thunk wraps its body in [`std::panic::catch_unwind`] and aborts on
+/// panic.
 ///
 /// [`Arm9Bus`]: crate::nds::cpu::Arm9Bus
 /// [`NdsMmu`]: crate::nds::mmu::NdsMmu
@@ -453,12 +453,24 @@ pub mod thunks {
     /// `MRS Rd, SPSR`: the banked field only the CPU owns, read through the
     /// same `ctx.cpu` contract as `msr_cpsr`. Core-agnostic — both wrappers
     /// expose the shared `GbaCpu` — so one function serves both tables.
+    /// Execute a thunk body without allowing a Rust panic to unwind across
+    /// generated Win64 machine code (which has no unwind tables).
+    #[inline]
+    fn trap_unwind<R>(f: impl FnOnce() -> R) -> R {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => v,
+            Err(_) => std::process::abort(),
+        }
+    }
+
     pub extern "C" fn mrs_spsr(ctx: *mut JitContext) -> u32 {
-        // SAFETY: the `bus_thunks!` contract (`ctx`, then `ctx.cpu`).
-        let ctx = unsafe { &mut *ctx };
-        // SAFETY: `ctx.cpu` is the live `*mut GbaCpu` `try_step` armed.
-        let gba = unsafe { &*ctx.cpu.cast::<crate::gba::cpu::GbaCpu>() };
-        gba.registers.spsr
+        trap_unwind(|| {
+            // SAFETY: the `bus_thunks!` contract (`ctx`, then `ctx.cpu`).
+            let ctx = unsafe { &mut *ctx };
+            // SAFETY: `ctx.cpu` is the live `*mut GbaCpu` `try_step` armed.
+            let gba = unsafe { &*ctx.cpu.cast::<crate::gba::cpu::GbaCpu>() };
+            gba.registers.spsr
+        })
     }
 
     /// Longest register list an ARM block transfer can name.
@@ -546,67 +558,77 @@ pub mod thunks {
                     mask: u32,
                     cpsr: u32,
                 ) -> u32 {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`).
-                    let ctx = unsafe { &mut *ctx };
-                    // SAFETY: the `bus_thunks!` contract (`ctx.cpu`): a live
-                    // `*mut GbaCpu`, the shared core both wrappers expose.
-                    let gba =
-                        unsafe { &mut *ctx.cpu.cast::<crate::gba::cpu::GbaCpu>() };
-                    let new = (cpsr & !mask) | (operand & mask);
-                    if mask & 0xFF != 0 {
-                        let old_mode = crate::gba::cpu::CpuRegisters::mode_of(cpsr);
-                        let new_mode = crate::gba::cpu::CpuRegisters::mode_of(new);
-                        if old_mode != new_mode {
-                            gba.registers.swap_mode(old_mode, new_mode);
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`).
+                        let ctx = unsafe { &mut *ctx };
+                        // SAFETY: the `bus_thunks!` contract (`ctx.cpu`): a live
+                        // `*mut GbaCpu`, the shared core both wrappers expose.
+                        let gba =
+                            unsafe { &mut *ctx.cpu.cast::<crate::gba::cpu::GbaCpu>() };
+                        let new = (cpsr & !mask) | (operand & mask);
+                        if mask & 0xFF != 0 {
+                            let old_mode = crate::gba::cpu::CpuRegisters::mode_of(cpsr);
+                            let new_mode = crate::gba::cpu::CpuRegisters::mode_of(new);
+                            if old_mode != new_mode {
+                                gba.registers.swap_mode(old_mode, new_mode);
+                            }
                         }
-                    }
-                    let committed = (new & !0x20) | (cpsr & 0x20); // MSR never toggles T
-                    let mmu = ctx.mmu.cast::<NdsMmu>();
-                    // SAFETY: the `bus_thunks!` contract (`ctx.mmu`); no bus
-                    // borrow is live.
-                    $note(ctx, unsafe { &*mmu });
-                    committed
+                        let committed = (new & !0x20) | (cpsr & 0x20); // MSR never toggles T
+                        let mmu = ctx.mmu.cast::<NdsMmu>();
+                        // SAFETY: the `bus_thunks!` contract (`ctx.mmu`); no bus
+                        // borrow is live.
+                        $note(ctx, unsafe { &*mmu });
+                        committed
+                    })
                 }
 
                 /// `LDR` word, including the rotate an unaligned address applies.
                 pub extern "C" fn read_word(ctx: *mut JitContext, addr: u32) -> u32 {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`, `ctx.mmu`).
-                    let ctx = unsafe { &mut *ctx };
-                    let mmu = ctx.mmu.cast::<NdsMmu>();
-                    let value = $Bus(unsafe { &mut *mmu }).read_word(addr);
-                    if addr == 0x0410_0010 {
-                        // The final Gamecard word can raise an IRQ. Ordinary
-                        // RAM reads avoid the extra interrupt/epoch checks.
-                        $note(ctx, unsafe { &*mmu });
-                    }
-                    value
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`, `ctx.mmu`).
+                        let ctx = unsafe { &mut *ctx };
+                        let mmu = ctx.mmu.cast::<NdsMmu>();
+                        let value = $Bus(unsafe { &mut *mmu }).read_word(addr);
+                        if addr == 0x0410_0010 {
+                            // The final Gamecard word can raise an IRQ. Ordinary
+                            // RAM reads avoid the extra interrupt/epoch checks.
+                            $note(ctx, unsafe { &*mmu });
+                        }
+                        value
+                    })
                 }
 
                 /// `LDRB`. Returns `u32` because the guest zero-extends into a
                 /// register. `LDRSB` reuses it and sign-extends host-side.
                 pub extern "C" fn read_byte(mmu: *mut NdsMmu, addr: u32) -> u32 {
-                    // SAFETY: the `bus_thunks!` contract (`mmu`).
-                    u32::from($Bus(unsafe { &mut *mmu }).read_byte(addr))
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`mmu`).
+                        u32::from($Bus(unsafe { &mut *mmu }).read_byte(addr))
+                    })
                 }
 
                 /// `LDRH`/`LDRSH`. Zero-extended here; `LDRSH` sign-extends
                 /// host-side.
                 pub extern "C" fn read_halfword(mmu: *mut NdsMmu, addr: u32) -> u32 {
-                    // SAFETY: the `bus_thunks!` contract (`mmu`).
-                    u32::from($Bus(unsafe { &mut *mmu }).read_halfword(addr))
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`mmu`).
+                        u32::from($Bus(unsafe { &mut *mmu }).read_halfword(addr))
+                    })
                 }
 
                 /// `STRH`. Takes the context for the same reason as
                 /// [`write_word`]; the bus truncates to 16 bits exactly as the
                 /// interpreter does.
                 pub extern "C" fn write_halfword(ctx: *mut JitContext, addr: u32, val: u32) {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`).
-                    let ctx = unsafe { &mut *ctx };
-                    let mmu = ctx.mmu.cast::<NdsMmu>();
-                    // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
-                    $Bus(unsafe { &mut *mmu }).write_halfword(addr, (val & 0xFFFF) as u16);
-                    // SAFETY: the bus borrow above ended; same contract.
-                    $note(ctx, unsafe { &*mmu });
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`).
+                        let ctx = unsafe { &mut *ctx };
+                        let mmu = ctx.mmu.cast::<NdsMmu>();
+                        // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
+                        $Bus(unsafe { &mut *mmu }).write_halfword(addr, (val & 0xFFFF) as u16);
+                        // SAFETY: the bus borrow above ended; same contract.
+                        $note(ctx, unsafe { &*mmu });
+                    });
                 }
 
                 /// `STR` word. The bus ignores the low two address bits.
@@ -615,25 +637,29 @@ pub mod thunks {
                 /// pointer comes from `ctx.mmu`, and the chain-break conditions
                 /// the store may have raised go back through `ctx.stop`.
                 pub extern "C" fn write_word(ctx: *mut JitContext, addr: u32, val: u32) {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`).
-                    let ctx = unsafe { &mut *ctx };
-                    let mmu = ctx.mmu.cast::<NdsMmu>();
-                    // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
-                    $Bus(unsafe { &mut *mmu }).write_word(addr, val);
-                    // SAFETY: the bus borrow above ended; same contract.
-                    $note(ctx, unsafe { &*mmu });
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`).
+                        let ctx = unsafe { &mut *ctx };
+                        let mmu = ctx.mmu.cast::<NdsMmu>();
+                        // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
+                        $Bus(unsafe { &mut *mmu }).write_word(addr, val);
+                        // SAFETY: the bus borrow above ended; same contract.
+                        $note(ctx, unsafe { &*mmu });
+                    });
                 }
 
                 /// `STRB`. Takes `u32` so the ABI has one integer width; the
                 /// bus truncates.
                 pub extern "C" fn write_byte(ctx: *mut JitContext, addr: u32, val: u32) {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`).
-                    let ctx = unsafe { &mut *ctx };
-                    let mmu = ctx.mmu.cast::<NdsMmu>();
-                    // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
-                    $Bus(unsafe { &mut *mmu }).write_byte(addr, (val & 0xFF) as u8);
-                    // SAFETY: the bus borrow above ended; same contract.
-                    $note(ctx, unsafe { &*mmu });
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`).
+                        let ctx = unsafe { &mut *ctx };
+                        let mmu = ctx.mmu.cast::<NdsMmu>();
+                        // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
+                        $Bus(unsafe { &mut *mmu }).write_byte(addr, (val & 0xFF) as u8);
+                        // SAFETY: the bus borrow above ended; same contract.
+                        $note(ctx, unsafe { &*mmu });
+                    });
                 }
 
                 /// `LDM`: read `count` consecutive words into `out`.
@@ -643,24 +669,26 @@ pub mod thunks {
                 /// — falling back to a per-word loop — for I/O, VRAM, shared
                 /// WRAM or a straddled mirror, so no side effect is bypassed.
                 pub extern "C" fn read_words(ctx: *mut JitContext, addr: u32, out: *mut u32, count: u32) {
-                    // Do not retain a context borrow while `out` aliases its
-                    // staging buffer; reborrow only after the transfer.
-                    let mmu = unsafe { &mut *ctx }.mmu.cast::<NdsMmu>();
-                    let n = (count as usize).min(MAX_BLOCK_REGS);
-                    // SAFETY: `out` is `&mut JitContext::words`, a `[u32; 16]`
-                    // the caller owns for the duration of the call; `n` is
-                    // clamped to that length, so the slice is in bounds however
-                    // the generated code computed `count`. `mmu` per the
-                    // `bus_thunks!` contract.
-                    let out = unsafe { std::slice::from_raw_parts_mut(out, n) };
-                    // SAFETY: the `bus_thunks!` contract (`mmu`).
-                    $Bus(unsafe { &mut *mmu }).read_words(addr, out);
-                    let card_offset = 0x0410_0010u32.wrapping_sub(addr);
-                    if card_offset & 3 == 0 && card_offset / 4 < n as u32 {
-                        // LDM completes all its transfers before polling IRQ,
-                        // matching the interpreter's instruction boundary.
-                        $note(unsafe { &mut *ctx }, unsafe { &*mmu });
-                    }
+                    super::trap_unwind(|| {
+                        // Do not retain a context borrow while `out` aliases its
+                        // staging buffer; reborrow only after the transfer.
+                        let mmu = unsafe { &mut *ctx }.mmu.cast::<NdsMmu>();
+                        let n = (count as usize).min(MAX_BLOCK_REGS);
+                        // SAFETY: `out` is `&mut JitContext::words`, a `[u32; 16]`
+                        // the caller owns for the duration of the call; `n` is
+                        // clamped to that length, so the slice is in bounds however
+                        // the generated code computed `count`. `mmu` per the
+                        // `bus_thunks!` contract.
+                        let out = unsafe { std::slice::from_raw_parts_mut(out, n) };
+                        // SAFETY: the `bus_thunks!` contract (`mmu`).
+                        $Bus(unsafe { &mut *mmu }).read_words(addr, out);
+                        let card_offset = 0x0410_0010u32.wrapping_sub(addr);
+                        if card_offset & 3 == 0 && card_offset / 4 < n as u32 {
+                            // LDM completes all its transfers before polling IRQ,
+                            // matching the interpreter's instruction boundary.
+                            $note(unsafe { &mut *ctx }, unsafe { &*mmu });
+                        }
+                    });
                 }
 
                 /// `STM`: write `count` consecutive words from `vals`. Takes
@@ -670,16 +698,18 @@ pub mod thunks {
                 /// be live while the slice is — the context is re-borrowed only
                 /// after the transfer.
                 pub extern "C" fn write_words(ctx: *mut JitContext, addr: u32, vals: *const u32, count: u32) {
-                    // SAFETY: the `bus_thunks!` contract (`ctx`).
-                    let mmu = unsafe { &mut *ctx }.mmu.cast::<NdsMmu>();
-                    let n = (count as usize).min(MAX_BLOCK_REGS);
-                    // SAFETY: as `read_words`, and read-only here.
-                    let vals = unsafe { std::slice::from_raw_parts(vals, n) };
-                    // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
-                    $Bus(unsafe { &mut *mmu }).write_words(addr, vals);
-                    // SAFETY: the bus borrow above ended; both pointers per the
-                    // `bus_thunks!` contract.
-                    $note(unsafe { &mut *ctx }, unsafe { &*mmu });
+                    super::trap_unwind(|| {
+                        // SAFETY: the `bus_thunks!` contract (`ctx`).
+                        let mmu = unsafe { &mut *ctx }.mmu.cast::<NdsMmu>();
+                        let n = (count as usize).min(MAX_BLOCK_REGS);
+                        // SAFETY: as `read_words`, and read-only here.
+                        let vals = unsafe { std::slice::from_raw_parts(vals, n) };
+                        // SAFETY: the `bus_thunks!` contract (`ctx.mmu`).
+                        $Bus(unsafe { &mut *mmu }).write_words(addr, vals);
+                        // SAFETY: the bus borrow above ended; both pointers per the
+                        // `bus_thunks!` contract.
+                        $note(unsafe { &mut *ctx }, unsafe { &*mmu });
+                    });
                 }
             }
         };

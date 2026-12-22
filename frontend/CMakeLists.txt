@@ -1,6 +1,11 @@
 # frontend/CMakeLists.txt
 
 add_executable(clothing_app src/main.cpp)
+if(MSVC)
+    target_compile_options(clothing_app PRIVATE /W4)
+else()
+    target_compile_options(clothing_app PRIVATE -Wall -Wextra)
+endif()
 
 # Keep the latest application at the project root after each successful build.
 add_custom_command(TARGET clothing_app POST_BUILD

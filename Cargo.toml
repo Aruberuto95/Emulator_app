@@ -13,5 +13,5 @@ codegen-units = 1
 panic = "unwind"
 
 [profile.dev]
-opt-level = 3
-codegen-units = 1
+opt-level = 2
+codegen-units = 16

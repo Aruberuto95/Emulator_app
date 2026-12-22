@@ -399,10 +399,10 @@ mod tests {
         emu.set_speed(-0.5);
         assert_eq!(emu.get_speed(), 1.5);
 
-        emu.set_speed(std::f32::NAN);
+        emu.set_speed(f32::NAN);
         assert_eq!(emu.get_speed(), 1.5);
 
-        emu.set_speed(std::f32::INFINITY);
+        emu.set_speed(f32::INFINITY);
         assert_eq!(emu.get_speed(), 1.5);
 
         // Out of range in either direction. A near-zero speed is the dangerous

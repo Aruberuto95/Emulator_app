@@ -46,6 +46,17 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 }
 
 pub fn validate_path_safety(target_path: &Path, base_dir: &Path) -> Result<PathBuf, &'static str> {
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|_| "Invalid base directory")?;
+    validate_path_safety_with_base(target_path, base_dir, &canonical_base)
+}
+
+fn validate_path_safety_with_base(
+    target_path: &Path,
+    base_dir: &Path,
+    canonical_base: &Path,
+) -> Result<PathBuf, &'static str> {
     let abs_target = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
@@ -53,15 +64,11 @@ pub fn validate_path_safety(target_path: &Path, base_dir: &Path) -> Result<PathB
     };
 
     let normalized = normalize_path(&abs_target);
-    let canonical_base = base_dir
-        .canonicalize()
-        .map_err(|_| "Invalid base directory")?;
-
     if normalized.exists() {
         let canonical_target = normalized
             .canonicalize()
             .map_err(|_| "Path traversal detected")?;
-        if !canonical_target.starts_with(&canonical_base) {
+        if !canonical_target.starts_with(canonical_base) {
             return Err("Path traversal detected");
         }
         if let Ok(metadata) = std::fs::symlink_metadata(&normalized) {
@@ -74,52 +81,52 @@ pub fn validate_path_safety(target_path: &Path, base_dir: &Path) -> Result<PathB
                     normalized.parent().unwrap_or(base_dir).join(target_link)
                 };
                 let clean_link_target = normalize_path(&abs_link_target);
-                if clean_link_target.exists() {
-                    let canonical_link_target = clean_link_target
+                let resolved_link = if clean_link_target.exists() {
+                    clean_link_target
                         .canonicalize()
-                        .map_err(|_| "Path traversal detected")?;
-                    if !canonical_link_target.starts_with(&canonical_base) {
-                        return Err("Symlink points outside allowed directory");
-                    }
+                        .map_err(|_| "Path traversal detected")?
                 } else {
-                    if !clean_link_target.starts_with(&canonical_base) {
-                        return Err("Symlink points outside allowed directory");
-                    }
+                    clean_link_target
+                };
+                if !resolved_link.starts_with(canonical_base) {
+                    return Err("Symlink points outside allowed directory");
                 }
             }
         }
         Ok(canonical_target)
     } else {
-        // Target does not exist yet (e.g. a fresh savestate slot). Canonicalize its parent
-        // directory so the prefix check compares like-for-like with `canonical_base`. On
-        // Windows `canonicalize` yields verbatim (\\?\) paths, so comparing a raw join against
-        // the canonical base would never match and every new-file write would be rejected.
         let file_name = normalized.file_name().ok_or("Path traversal detected")?;
         let parent = normalized.parent().filter(|p| !p.as_os_str().is_empty());
         let canonical_parent = match parent {
             Some(p) => p.canonicalize().map_err(|_| "Path traversal detected")?,
-            None => canonical_base.clone(),
+            None => canonical_base.to_path_buf(),
         };
-        if !canonical_parent.starts_with(&canonical_base) {
+        if !canonical_parent.starts_with(canonical_base) {
             return Err("Path traversal detected");
         }
         Ok(canonical_parent.join(file_name))
     }
 }
 
-pub fn parse_ascii_title(bytes: &[u8]) -> Result<String, &'static str> {
-    let mut title = String::new();
-    for &b in bytes {
-        if b == 0 {
-            break;
-        }
-        if b >= 32 && b <= 126 {
-            title.push(b as char);
-        } else {
-            title.push('?');
-        }
+/// Write `data` to `tmp_path`, `sync_all()` it, then atomically rename to `dest_path`.
+pub(crate) fn atomic_write(
+    tmp_path: &Path,
+    dest_path: &Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(tmp_path)?;
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(tmp_path);
+        return Err(e);
     }
-    Ok(title.trim().to_string())
+    drop(file);
+    if let Err(e) = fs::rename(tmp_path, dest_path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub(crate) fn extension_console(path: &Path) -> Option<ConsoleType> {
@@ -142,23 +149,22 @@ pub fn validate_and_parse_header(rom_data: &[u8]) -> Result<ConsoleType, &'stati
     if crate::n64::is_header(rom_data) {
         return if rom_data.len() >= 64 { Ok(ConsoleType::N64) } else { Err("Truncated N64 header") };
     }
-    // Check if it is a text mock profile first
+    #[cfg(test)]
     if rom_data.len() >= 8 {
         if let Ok(text_content) =
             std::str::from_utf8(&rom_data[..std::cmp::min(rom_data.len(), 512)])
         {
             if text_content.contains("CONSOLE:") {
-                let lines: Vec<&str> = text_content.lines().map(|l| l.trim()).collect();
                 let mut console_type = None;
                 let mut logo_valid = false;
                 let mut checksum_valid = false;
-                for line in lines {
-                    if line.starts_with("CONSOLE:") {
-                        console_type = Some(line["CONSOLE:".len()..].trim());
-                    } else if line.starts_with("LOGO:") {
-                        logo_valid = line["LOGO:".len()..].trim() == "VALID";
-                    } else if line.starts_with("CHECKSUM:") {
-                        checksum_valid = line["CHECKSUM:".len()..].trim() == "VALID";
+                for line in text_content.lines().map(str::trim) {
+                    if let Some(v) = line.strip_prefix("CONSOLE:") {
+                        console_type = Some(v.trim());
+                    } else if let Some(v) = line.strip_prefix("LOGO:") {
+                        logo_valid = v.trim() == "VALID";
+                    } else if let Some(v) = line.strip_prefix("CHECKSUM:") {
+                        checksum_valid = v.trim() == "VALID";
                     }
                 }
                 if let Some(c) = console_type {
@@ -168,90 +174,50 @@ pub fn validate_and_parse_header(rom_data: &[u8]) -> Result<ConsoleType, &'stati
                     if !checksum_valid {
                         return Err("Invalid checksum");
                     }
-                    if c == "GBA" {
-                        return Ok(ConsoleType::Gba);
-                    } else if c == "GBC" {
-                        return Ok(ConsoleType::Gbc);
-                    } else if c == "NDS" {
-                        return Ok(ConsoleType::Nds);
-                    } else {
-                        return Err("Missing CONSOLE type in text mock");
-                    }
+                    return match c {
+                        "GBA" => Ok(ConsoleType::Gba),
+                        "GBC" => Ok(ConsoleType::Gbc),
+                        "NDS" => Ok(ConsoleType::Nds),
+                        _ => Err("Missing CONSOLE type in text mock"),
+                    };
                 }
             }
         }
     }
 
-    // Binary ROM parsing
-    // GBA requires at least 0xC0 bytes
-    // GBC requires at least 0x150 bytes
-
-    // Check NDS (NDS requires at least 0x200 bytes, GBA logo at 0xC0)
+    // NDS requires at least 0x200 bytes and Nintendo logo at 0xC0.
+    // Header CRC-16 (0x15E) is intentionally not gated (matches hardware/melonDS).
     if rom_data.len() >= 0x200 && rom_data[0x0C0..0x0C0 + 156] == GBA_LOGO[..] {
-        // ponytail: el header CRC-16 (0x15E) no es un gate de carga â€” ni el hardware
-        // real ni melonDS/DeSmuME rechazan por Ã©l. La detecciÃ³n NDS es el match del
-        // logo Nintendo (0x0C0). Integridad de descarga = hash del archivo completo
-        // (otra feature, si alguna vez se pide).
-        let title_bytes = &rom_data[0x000..0x00C];
-        if parse_ascii_title(title_bytes).is_err() {
-            return Err("Invalid Title");
-        }
         return Ok(ConsoleType::Nds);
     }
 
-    // Check GBA first (GBA console byte 0xB2 must be 0x96)
+    // GBA requires fixed value 0x96 at 0xB2, logo at 0x04, and complement checksum at 0xBD.
     if rom_data.len() >= 0xC0 && rom_data[0xB2] == 0x96 {
-        // GBA logo check
         if rom_data[0x004..0x004 + 156] != GBA_LOGO[..] {
             return Err("Invalid Nintendo logo");
         }
-
-        // GBA Checksum
-        let mut checksum: u8 = 0;
-        for i in 0xA0..0xBD {
-            checksum = checksum.wrapping_sub(rom_data[i]);
-        }
-        checksum = checksum.wrapping_sub(0x19);
+        let checksum = rom_data[0xA0..0xBD]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_sub(b))
+            .wrapping_sub(0x19);
         if rom_data[0xBD] != checksum {
             return Err("GBA header checksum mismatch");
         }
-
-        // Check title ASCII
-        let title_bytes = &rom_data[0xA0..0xAC];
-        if parse_ascii_title(title_bytes).is_err() {
-            return Err("Invalid Title");
-        }
-
         return Ok(ConsoleType::Gba);
     }
 
-    // Check GBC / GB
+    // DMG/GBC share the 48-byte Nintendo logo at 0x104 and header checksum at 0x14D.
+    // Byte 0x143 is 0x80/0xC0 on CGB carts, 0x00 or the final ASCII title char on DMG carts.
     if rom_data.len() >= 0x150 {
-        // GBC logo check
         if rom_data[0x104..0x104 + 48] != GBC_LOGO[..] {
             return Err("Invalid Nintendo logo");
         }
-
-        // GBC console byte (0x143) must be 0x80 or 0xC0
-        if rom_data[0x143] != 0x80 && rom_data[0x143] != 0xC0 {
-            return Err("GBC console byte mismatch");
-        }
-
-        // GBC Checksum
-        let mut checksum: u8 = 0;
-        for i in 0x134..0x14D {
-            checksum = checksum.wrapping_sub(rom_data[i]).wrapping_sub(1);
-        }
+        let checksum = rom_data[0x134..0x14D]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_sub(b).wrapping_sub(1));
         if rom_data[0x14D] != checksum {
             return Err("GBC header checksum mismatch");
         }
-
-        // Check title ASCII
-        let title_bytes = &rom_data[0x134..0x143];
-        if parse_ascii_title(title_bytes).is_err() {
-            return Err("Invalid Title");
-        }
-
         return Ok(ConsoleType::Gbc);
     }
 
@@ -259,7 +225,10 @@ pub fn validate_and_parse_header(rom_data: &[u8]) -> Result<ConsoleType, &'stati
 }
 
 pub fn scan_entries(dir_path: &Path, base_dir: &Path) -> Result<Vec<crate::ffi::RomEntry>, &'static str> {
-    let safe_dir = validate_path_safety(dir_path, base_dir)?;
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|_| "Invalid base directory")?;
+    let safe_dir = validate_path_safety_with_base(dir_path, base_dir, &canonical_base)?;
     if !safe_dir.is_dir() {
         return Err("Not a directory");
     }
@@ -267,34 +236,39 @@ pub fn scan_entries(dir_path: &Path, base_dir: &Path) -> Result<Vec<crate::ffi::
     let mut discovered = Vec::new();
 
     // Recursive directory walk with cycle/depth limit (10)
-    fn walk(dir: &Path, base: &Path, results: &mut Vec<(PathBuf, ConsoleType)>, depth: usize) {
+    fn walk(
+        dir: &Path,
+        base: &Path,
+        canonical_base: &Path,
+        results: &mut Vec<(PathBuf, ConsoleType)>,
+        depth: usize,
+    ) {
         if depth > 10 {
             return;
         }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if validate_path_safety(&path, base).is_err() {
+                if validate_path_safety_with_base(&path, base, canonical_base).is_err() {
                     continue;
                 }
 
                 if path.is_dir() {
-                    walk(&path, base, results, depth + 1);
+                    walk(&path, base, canonical_base, results, depth + 1);
                 } else if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        let _ = ext;
-                        if let Some(console) = extension_console(&path) {
-                            if let Ok(meta) = fs::metadata(&path) {
-                                let max_size = rom_limit(console) as u64;
-                                if meta.len() > 0 && meta.len() <= max_size {
-                                    if let Ok(data) = read_rom_header(&path) {
-                                        if let Ok(console) = validate_and_parse_header(&data) {
-                                            if meta.len() > rom_limit(console) as u64 ||
-                                                (console == ConsoleType::N64 && (meta.len()<4096 || meta.len()%4!=0)) {
-                                                continue;
-                                            }
-                                            results.push((path, console));
+                    if let Some(console) = extension_console(&path) {
+                        if let Ok(meta) = fs::metadata(&path) {
+                            let max_size = rom_limit(console) as u64;
+                            if meta.len() > 0 && meta.len() <= max_size {
+                                if let Ok(data) = read_rom_header(&path) {
+                                    if let Ok(console) = validate_and_parse_header(&data) {
+                                        if meta.len() > rom_limit(console) as u64
+                                            || (console == ConsoleType::N64
+                                                && (meta.len() < 4096 || meta.len() % 4 != 0))
+                                        {
+                                            continue;
                                         }
+                                        results.push((path, console));
                                     }
                                 }
                             }
@@ -305,7 +279,7 @@ pub fn scan_entries(dir_path: &Path, base_dir: &Path) -> Result<Vec<crate::ffi::
         }
     }
 
-    walk(&safe_dir, base_dir, &mut discovered, 0);
+    walk(&safe_dir, base_dir, &canonical_base, &mut discovered, 0);
 
     // Sort discovered list for deterministic output
     discovered.sort_by(|a, b| a.0.cmp(&b.0));
@@ -369,31 +343,35 @@ pub(crate) fn write_battery_file(
     base_dir: &Path,
     data: &[u8],
 ) -> Result<(), String> {
-    let safe_save_path = battery_path(rom_path, base_dir)?;
-    let tmp_path = validate_path_safety(&safe_save_path.with_extension("tmp"), base_dir)
-        .map_err(|e| format!("Save temp path safety error: {}", e))?;
-    let safe_rom_path = validate_path_safety(rom_path, base_dir)
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|_| "ROM path safety error: Invalid base directory".to_string())?;
+    let safe_rom_path = validate_path_safety_with_base(rom_path, base_dir, &canonical_base)
         .map_err(|e| format!("ROM path safety error: {}", e))?;
+    let save_path = rom_path.with_extension("sav");
+    let safe_save_path = validate_path_safety_with_base(&save_path, base_dir, &canonical_base)
+        .map_err(|e| format!("Save path safety error: {}", e))?;
+    if safe_save_path == safe_rom_path {
+        return Err("Save path would overwrite the ROM".to_string());
+    }
+    let tmp_path = validate_path_safety_with_base(
+        &safe_save_path.with_extension("tmp"),
+        base_dir,
+        &canonical_base,
+    )
+    .map_err(|e| format!("Save temp path safety error: {}", e))?;
     if tmp_path == safe_rom_path {
         return Err("Save temp path would overwrite the ROM".to_string());
     }
 
-    // ponytail: MOCK_DISK_FULL is a live test hook in release builds. Ceiling:
-    // an inherited environment variable silently disables saving for every
-    // console. Upgrade path: gate it behind a cargo feature once the pytest
-    // suite that sets it drives the real binary rather than the Python mock.
+    // Retained in release builds because native E2E suites (`test_save_persistence.py`,
+    // `test_e2e.py`) drive `clothing_app` with `MOCK_DISK_FULL=1`.
     if std::env::var("MOCK_DISK_FULL").unwrap_or_default() == "1" {
         return Err("SAVE_STATE_ERROR Disk full".to_string());
     }
 
-    fs::write(&tmp_path, data).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to write temporary save: {}", e)
-    })?;
-    fs::rename(&tmp_path, &safe_save_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to finalize save file: {}", e)
-    })
+    atomic_write(&tmp_path, &safe_save_path, data)
+        .map_err(|e| format!("Failed to write save file: {}", e))
 }
 
 /// Read a battery save into `dest`, copying at most `dest.len()` bytes and
@@ -477,5 +455,17 @@ mod tests {
         rom[0x0C0..0x0C0 + 156].copy_from_slice(&GBA_LOGO); // logo => detecciÃ³n NDS
         rom[0x15C..0x160].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // checksums basura
         assert_eq!(validate_and_parse_header(&rom), Ok(ConsoleType::Nds));
+    }
+
+    #[test]
+    fn dmg_rom_with_valid_logo_and_checksum_loads_as_gbc() {
+        let mut rom = vec![0u8; 0x150];
+        rom[0x104..0x104 + 48].copy_from_slice(&super::GBC_LOGO);
+        rom[0x134..0x13B].copy_from_slice(b"TETRIS\0");
+        rom[0x143] = 0x00; // DMG-only cartridge
+        rom[0x14D] = rom[0x134..0x14D]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_sub(b).wrapping_sub(1));
+        assert_eq!(validate_and_parse_header(&rom), Ok(ConsoleType::Gbc));
     }
 }

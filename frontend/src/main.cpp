@@ -248,27 +248,32 @@ static const unsigned char font8x8_basic[128][8] = {
     {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 };
 
-void draw_char(SDL_Renderer* renderer, char c, int x, int y, int scale, SDL_Color color) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    if (uc > 127) uc = 127;
-    const unsigned char* glyph = font8x8_basic[uc];
-    SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-    for (int row = 0; row < 8; ++row) {
-        unsigned char row_byte = glyph[row];
-        for (int col = 0; col < 8; ++col) {
-            if ((row_byte & (1 << (7 - col))) != 0) {
-                SDL_Rect r = { x + col * scale, y + row * scale, scale, scale };
-                SDL_RenderFillRect(renderer, &r);
-            }
-        }
-    }
-}
-
 void draw_text(SDL_Renderer* renderer, const std::string& text, int x, int y, int scale, SDL_Color color) {
+    if (text.empty()) return;
+    static std::vector<SDL_Rect> rects;
+    rects.clear();
+    SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
     int current_x = x;
     for (char c : text) {
-        draw_char(renderer, c, current_x, y, scale, color);
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc > 127) uc = 127;
+        const unsigned char* glyph = font8x8_basic[uc];
+        for (int row = 0; row < 8; ++row) {
+            unsigned char row_byte = glyph[row];
+            if (row_byte == 0) continue;
+            int col = 0;
+            while (col < 8) {
+                while (col < 8 && (row_byte & (1 << (7 - col))) == 0) ++col;
+                if (col >= 8) break;
+                int run_start = col;
+                while (col < 8 && (row_byte & (1 << (7 - col))) != 0) ++col;
+                rects.push_back({ current_x + run_start * scale, y + row * scale, (col - run_start) * scale, scale });
+            }
+        }
         current_x += 8 * scale;
+    }
+    if (!rects.empty()) {
+        SDL_RenderFillRects(renderer, rects.data(), static_cast<int>(rects.size()));
     }
 }
 
@@ -478,13 +483,13 @@ bool parse_args(int argc, char* argv[], CliArgs& args) {
                 float val = parse_speed(argv[++i]);
                 if (std::string err = speed_out_of_range(val); !err.empty()) {
                     std::cerr << "Error: SET_SPEED_ERROR " << err << "\n";
-                    std::exit(1);
+                    return false;
                 }
                 args.speed = val;
                 args.has_speed = true;
             } catch (...) {
                 std::cerr << "Error: SET_SPEED_ERROR Non-numeric speed\n";
-                std::exit(1);
+                return false;
             }
         } else if (arg == "--frame-skip") {
             if (i + 1 >= argc) {
@@ -495,17 +500,17 @@ bool parse_args(int argc, char* argv[], CliArgs& args) {
                 int val = std::stoi(argv[++i]);
                 if (val < 0) {
                     std::cerr << "Error: Frame skip cannot be negative\n";
-                    std::exit(1);
+                    return false;
                 }
                 if (val > MAX_MANUAL_FRAME_SKIP) {
                     std::cerr << "Error: Frame skip exceeds maximum limit\n";
-                    std::exit(1);
+                    return false;
                 }
                 args.frame_skip = val;
                 args.has_frame_skip = true;
             } catch (...) {
                 std::cerr << "Error: Non-integer frame skip\n";
-                std::exit(1);
+                return false;
             }
         } else if (arg == "--ticks") {
             if (i + 1 >= argc) {
@@ -519,29 +524,23 @@ bool parse_args(int argc, char* argv[], CliArgs& args) {
                 std::string stripped = (first_non_zero == std::string::npos) ? "0" : tick_str.substr(first_non_zero);
                 if (stripped.size() > 18) {
                     std::cerr << "Error: Invalid ticks value\n";
-                    std::exit(1);
+                    return false;
                 }
                 long long val = std::stoll(stripped);
                 if (val < 0) {
                     std::cerr << "Error: --ticks cannot be negative\n";
-                    std::exit(1);
+                    return false;
                 }
-                // Rejected, not truncated. `args.ticks` is an int, and the guard
-                // above only rules out more than 18 digits â€” so `--ticks
-                // 3000000000` passed it, then wrapped negative in this cast and
-                // the headless loop `for (int i = 0; i < args.ticks; ++i)` ran
-                // ZERO ticks while reporting success. Silently doing nothing is
-                // the worst failure mode a batch flag can have.
                 if (val > std::numeric_limits<int>::max()) {
                     std::cerr << "Error: --ticks exceeds maximum ("
                               << std::numeric_limits<int>::max() << ")\n";
-                    std::exit(1);
+                    return false;
                 }
                 args.ticks = static_cast<int>(val);
                 i++;
             } catch (...) {
                 std::cerr << "Error: Invalid ticks value\n";
-                std::exit(1);
+                return false;
             }
         } else if (arg == "--input-inject") {
             if (i + 1 >= argc) {
@@ -617,21 +616,23 @@ bool is_safe_path(const std::string& path) {
 }
 
 std::string read_file(const std::string& path) {
+    std::error_code ec;
+    const size_t max_size = 1048576; // 1MB
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (!ec && sz > max_size) return "";
+
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "";
 
-    const size_t max_size = 1048576; // 1MB
-    std::vector<char> buffer(max_size + 1);
-    f.read(buffer.data(), max_size + 1);
-    std::streamsize bytes_read = f.gcount();
-
+    const size_t alloc_size = !ec ? static_cast<size_t>(sz) + 1 : max_size + 1;
+    std::string buffer(alloc_size, '\0');
+    f.read(buffer.data(), static_cast<std::streamsize>(std::min(alloc_size, max_size + 1)));
+    const std::streamsize bytes_read = f.gcount();
     if (bytes_read > static_cast<std::streamsize>(max_size)) {
-        f.close();
         return "";
     }
-
-    f.close();
-    return std::string(buffer.data(), bytes_read);
+    buffer.resize(static_cast<size_t>(bytes_read));
+    return buffer;
 }
 
 std::string trim(const std::string& str) {
@@ -679,72 +680,8 @@ struct FrameInput {
     ffi::ButtonState buttons;
 };
 
-std::vector<FrameInput> parse_json_sequence(const std::string& json_str) {
-    std::vector<FrameInput> sequence;
-    int depth = 0;
-    size_t start_pos = 0;
-    for (size_t i = 0; i < json_str.size(); ++i) {
-        if (json_str[i] == '{') {
-            if (depth == 0) {
-                start_pos = i;
-            }
-            depth++;
-        } else if (json_str[i] == '}') {
-            depth--;
-            if (depth == 0 && start_pos < i) {
-                std::string obj_str = json_str.substr(start_pos, i - start_pos + 1);
-                int frame = 0;
-                size_t frame_pos = obj_str.find("\"frame\"");
-                if (frame_pos != std::string::npos) {
-                    size_t colon = obj_str.find(":", frame_pos);
-                    if (colon != std::string::npos) {
-                        size_t next_char_pos = obj_str.find_first_not_of(" \t\r\n", colon + 1);
-                        if (next_char_pos != std::string::npos) {
-                            std::string num_str;
-                            while (next_char_pos < obj_str.size() && std::isdigit(obj_str[next_char_pos])) {
-                                num_str += obj_str[next_char_pos];
-                                next_char_pos++;
-                            }
-                            if (!num_str.empty()) {
-                                frame = std::stoi(num_str);
-                            }
-                        }
-                    }
-                }
-                
-                ffi::ButtonState bs = {false, false, false, false, false, false, false, false, false, false, false, false, 0, 0, false};
-                size_t buttons_pos = obj_str.find("\"buttons\"");
-                if (buttons_pos != std::string::npos) {
-                    size_t start_brace = obj_str.find("{", buttons_pos);
-                    size_t end_brace = obj_str.find("}", start_brace);
-                    if (start_brace != std::string::npos && end_brace != std::string::npos) {
-                        std::string buttons_str = obj_str.substr(start_brace, end_brace - start_brace + 1);
-                        bs.up = get_bool_field(buttons_str, "up");
-                        bs.down = get_bool_field(buttons_str, "down");
-                        bs.left = get_bool_field(buttons_str, "left");
-                        bs.right = get_bool_field(buttons_str, "right");
-                        bs.a = get_bool_field(buttons_str, "a");
-                        bs.b = get_bool_field(buttons_str, "b");
-                        bs.start = get_bool_field(buttons_str, "start");
-                        bs.select = get_bool_field(buttons_str, "select");
-                        bs.l = get_bool_field(buttons_str, "l");
-                        bs.r = get_bool_field(buttons_str, "r");
-                        bs.x = get_bool_field(buttons_str, "x");
-                        bs.y = get_bool_field(buttons_str, "y");
-                        bs.nds_touch_x = static_cast<uint16_t>(get_int_field(buttons_str, "nds_touch_x"));
-                        bs.nds_touch_y = static_cast<uint16_t>(get_int_field(buttons_str, "nds_touch_y"));
-                        bs.nds_touch_pressed = get_bool_field(buttons_str, "nds_touch_pressed");
-                    }
-                }
-                sequence.push_back({frame, bs});
-            }
-        }
-    }
-    return sequence;
-}
-
 ffi::ButtonState parse_single_button_state(const std::string& json_str) {
-    ffi::ButtonState bs = {false, false, false, false, false, false, false, false, false, false, false, false, 0, 0, false};
+    ffi::ButtonState bs = EMPTY_BUTTONS;
     bs.up = get_bool_field(json_str, "up");
     bs.down = get_bool_field(json_str, "down");
     bs.left = get_bool_field(json_str, "left");
@@ -757,10 +694,75 @@ ffi::ButtonState parse_single_button_state(const std::string& json_str) {
     bs.r = get_bool_field(json_str, "r");
     bs.x = get_bool_field(json_str, "x");
     bs.y = get_bool_field(json_str, "y");
-    bs.nds_touch_x = static_cast<uint16_t>(get_int_field(json_str, "nds_touch_x"));
-    bs.nds_touch_y = static_cast<uint16_t>(get_int_field(json_str, "nds_touch_y"));
+    bs.nds_touch_x = static_cast<uint16_t>(std::clamp(get_int_field(json_str, "nds_touch_x"), 0, 65535));
+    bs.nds_touch_y = static_cast<uint16_t>(std::clamp(get_int_field(json_str, "nds_touch_y"), 0, 65535));
     bs.nds_touch_pressed = get_bool_field(json_str, "nds_touch_pressed");
     return bs;
+}
+
+static void merge_buttons(ffi::ButtonState& dst, const ffi::ButtonState& src) {
+    dst.up |= src.up;
+    dst.down |= src.down;
+    dst.left |= src.left;
+    dst.right |= src.right;
+    dst.a |= src.a;
+    dst.b |= src.b;
+    dst.start |= src.start;
+    dst.select |= src.select;
+    dst.l |= src.l;
+    dst.r |= src.r;
+    dst.x |= src.x;
+    dst.y |= src.y;
+    dst.nds_touch_pressed |= src.nds_touch_pressed;
+    if (src.nds_touch_pressed) {
+        dst.nds_touch_x = src.nds_touch_x;
+        dst.nds_touch_y = src.nds_touch_y;
+    }
+}
+
+std::vector<FrameInput> parse_json_sequence(const std::string& json_str) {
+    std::vector<FrameInput> sequence;
+    int depth = 0;
+    size_t start_pos = 0;
+    for (size_t i = 0; i < json_str.size(); ++i) {
+        if (json_str[i] == '{') {
+            if (depth == 0) start_pos = i;
+            depth++;
+        } else if (json_str[i] == '}') {
+            depth--;
+            if (depth == 0 && start_pos < i) {
+                std::string obj_str = json_str.substr(start_pos, i - start_pos + 1);
+                int frame = 0;
+                size_t frame_pos = obj_str.find("\"frame\"");
+                if (frame_pos != std::string::npos) {
+                    size_t colon = obj_str.find(':', frame_pos);
+                    if (colon != std::string::npos) {
+                        size_t p = obj_str.find_first_not_of(" \t\r\n", colon + 1);
+                        if (p != std::string::npos) {
+                            size_t end = p;
+                            while (end < obj_str.size() && std::isdigit(static_cast<unsigned char>(obj_str[end]))) {
+                                ++end;
+                            }
+                            if (end > p) {
+                                frame = std::stoi(obj_str.substr(p, end - p));
+                            }
+                        }
+                    }
+                }
+                ffi::ButtonState bs = EMPTY_BUTTONS;
+                size_t buttons_pos = obj_str.find("\"buttons\"");
+                if (buttons_pos != std::string::npos) {
+                    size_t start_brace = obj_str.find('{', buttons_pos);
+                    size_t end_brace = obj_str.find('}', start_brace);
+                    if (start_brace != std::string::npos && end_brace != std::string::npos) {
+                        bs = parse_single_button_state(obj_str.substr(start_brace, end_brace - start_brace + 1));
+                    }
+                }
+                sequence.push_back({frame, bs});
+            }
+        }
+    }
+    return sequence;
 }
 
 bool dump_state_to_file(const rust::Box<ffi::Emulator>& emu, const std::string& path, bool is_playing_state) {
@@ -1139,6 +1141,24 @@ bool dump_audio_to_file(const std::vector<int16_t>& accumulated_audio, const std
 
 bool manual_input_dirty = false;
 
+static bool step_scripted_input(
+    ffi::Emulator& emu,
+    const std::map<int, ffi::ButtonState>& frame_inputs,
+    bool& manual_dirty
+) {
+    const int current_frame = ffi::get_ticks(emu);
+    if (!frame_inputs.empty()) {
+        auto it = frame_inputs.find(current_frame);
+        ffi::inject_input(emu, it != frame_inputs.end() ? it->second : EMPTY_BUTTONS);
+        return true;
+    }
+    if (!manual_dirty) {
+        ffi::inject_input(emu, EMPTY_BUTTONS);
+    }
+    manual_dirty = false;
+    return false;
+}
+
 void run_interactive(rust::Box<ffi::Emulator>& emu, std::map<int, ffi::ButtonState>& frame_inputs, std::vector<int16_t>& accumulated_audio) {
     std::cout << "MOCK_EMULATOR_READY" << std::endl;
     
@@ -1172,21 +1192,7 @@ void run_interactive(rust::Box<ffi::Emulator>& emu, std::map<int, ffi::ButtonSta
             accumulated_audio.clear();
             std::cout << "RESET_OK" << std::endl;
         } else if (cmd == "TICK") {
-            int current_frame = ffi::get_ticks(*emu);
-            if (!frame_inputs.empty()) {
-                ffi::ButtonState active_buttons = EMPTY_BUTTONS;
-                if (frame_inputs.count(current_frame)) {
-                    active_buttons = frame_inputs[current_frame];
-                }
-                ffi::inject_input(*emu, active_buttons);
-            } else {
-                if (!manual_input_dirty) {
-                    ffi::ButtonState active_buttons = EMPTY_BUTTONS;
-                    ffi::inject_input(*emu, active_buttons);
-                }
-                manual_input_dirty = false;
-            }
-            
+            step_scripted_input(*emu, frame_inputs, manual_input_dirty);
             ffi::tick(*emu);
             if(!ffi::runtime_error(*emu).empty()) {
                 std::cout << "TICK_ERROR " << std::string(ffi::runtime_error(*emu)) << std::endl;
@@ -1539,21 +1545,7 @@ int main(int argc, char* argv[]) {
         }
         bool dump_failed = false;
         for (int i = 0; i < args.ticks; ++i) {
-            int current_frame = ffi::get_ticks(*emu);
-            if (!frame_inputs.empty()) {
-                ffi::ButtonState active_buttons = EMPTY_BUTTONS;
-                if (frame_inputs.count(current_frame)) {
-                    active_buttons = frame_inputs[current_frame];
-                }
-                ffi::inject_input(*emu, active_buttons);
-            } else {
-                if (!manual_input_dirty) {
-                    ffi::ButtonState active_buttons = EMPTY_BUTTONS;
-                    ffi::inject_input(*emu, active_buttons);
-                }
-                manual_input_dirty = false;
-            }
-            
+            step_scripted_input(*emu, frame_inputs, manual_input_dirty);
             ffi::tick(*emu);
             if(!ffi::runtime_error(*emu).empty()) {
                 std::cerr<<"N64 runtime error: "<<std::string(ffi::runtime_error(*emu))<<"\n";
@@ -1825,11 +1817,13 @@ int main(int argc, char* argv[]) {
         std::string loaded_rom_path = args.rom;
 
         // Browser starts at <cwd>/roms when present (dev layout), else <config>/roms.
-        std::filesystem::create_directory("roms");
         std::string current_browser_dir;
         {
             std::error_code ec;
             std::filesystem::path proj_roms = std::filesystem::current_path() / "roms";
+            if (!rom_loaded && !std::filesystem::exists(proj_roms, ec)) {
+                std::filesystem::create_directories(proj_roms, ec);
+            }
             if (std::filesystem::exists(proj_roms, ec)) {
                 current_browser_dir = proj_roms.string();
             } else {
@@ -1838,7 +1832,7 @@ int main(int argc, char* argv[]) {
                 current_browser_dir = cfg_roms.string();
             }
         }
-        std::vector<RomEntry> scanned_roms = list_browser_dir(current_browser_dir);
+        std::vector<RomEntry> scanned_roms = rom_loaded ? std::vector<RomEntry>{} : list_browser_dir(current_browser_dir);
 
         bool in_settings = false;
         int selected_setting_row = 0;
@@ -1905,11 +1899,45 @@ int main(int argc, char* argv[]) {
             reset_timing();
         };
 
-        // Save-slot menu (opened with F2 during gameplay).
+        // Save-slot menu (opened with F2 during gameplay) with cached slot labels.
         bool in_save_menu = false;
         bool save_menu_load_mode = false;
         int save_menu_selected = 0;
         std::string save_menu_status;
+        bool texture_dirty = true;
+        uint32_t last_uploaded_render = UINT32_MAX;
+        std::array<std::pair<bool, std::string>, 10> cached_slots;
+        auto refresh_save_slots = [&]() {
+            for (int i = 0; i < 10; ++i) {
+                std::filesystem::path slot_path(
+                    std::string(ffi::state_path(*emu, std::to_string(i), save_base_dir)));
+                std::error_code ec;
+                const bool occupied = std::filesystem::exists(slot_path, ec);
+                std::string status = "[EMPTY]";
+                if (occupied) {
+                    status = "[SAVED]";
+                    std::error_code tec;
+                    auto ft = std::filesystem::last_write_time(slot_path, tec);
+                    if (!tec) {
+                        auto sctp = std::chrono::system_clock::now() +
+                            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                ft - std::filesystem::file_time_type::clock::now());
+                        std::time_t tt = std::chrono::system_clock::to_time_t(sctp);
+                        std::tm tm_buf;
+#ifdef _WIN32
+                        localtime_s(&tm_buf, &tt);
+#else
+                        localtime_r(&tt, &tm_buf);
+#endif
+                        char buf[32];
+                        if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_buf)) {
+                            status = std::string("[") + buf + "]";
+                        }
+                    }
+                }
+                cached_slots[i] = {occupied, std::move(status)};
+            }
+        };
 
         Uint64 frame_timer = SDL_GetPerformanceCounter();
 
@@ -2040,6 +2068,7 @@ int main(int argc, char* argv[]) {
                                     if (res == "LOAD_ROM_OK") {
                                         rom_loaded = true;
                                         loaded_rom_path = entry.path;
+                                        texture_dirty = true;
                                         sync_speed_from_core();
                                         ffi::play(*emu);
                                         current_buttons = EMPTY_BUTTONS;
@@ -2187,53 +2216,45 @@ int main(int argc, char* argv[]) {
                             active_savestate_slot = save_menu_selected;
                             if (save_menu_load_mode) {
                                 save_menu_status = std::string(ffi::load_state(*emu, slot, save_base_dir));
+                                texture_dirty = true;
                                 sync_speed_from_core();
                             } else {
                                 save_menu_status = std::string(ffi::save_state(*emu, slot, save_base_dir));
                             }
+                            refresh_save_slots();
                         }
                     } else {
                         if (sym == SDLK_ESCAPE) {
                             in_settings = true;
+                            texture_dirty = true;
                             n64_controllers.release_inputs();
                             ffi::pause(*emu);
                             current_buttons = EMPTY_BUTTONS;
                             ffi::inject_input(*emu, current_buttons);
                         } else if (sym == SDLK_F2) {
                             in_save_menu = true;
+                            texture_dirty = true;
                             n64_controllers.release_inputs();
                             save_menu_selected = active_savestate_slot;
                             save_menu_status.clear();
+                            refresh_save_slots();
                             ffi::pause(*emu);
                             current_buttons = EMPTY_BUTTONS;
                             ffi::inject_input(*emu, current_buttons);
                         } else if (sym >= SDLK_0 && sym <= SDLK_9) {
                             active_savestate_slot = sym - SDLK_0;
                         } else if (sym == SDLK_F5) {
-                            // Surface the result through the save menu's own status
-                            // line: a save can fail (disk, path, an obsolete NDS
-                            // placeholder in the slot), and a hotkey that silently
-                            // discards the reply reads as success.
                             save_menu_status = std::string(ffi::save_state(*emu, std::to_string(active_savestate_slot), save_base_dir));
                         } else if (sym == SDLK_F9) {
                             save_menu_status = std::string(ffi::load_state(*emu, std::to_string(active_savestate_slot), save_base_dir));
+                            texture_dirty = true;
                             sync_speed_from_core();
-                            // The queue holds ~84 ms produced by the machine state
-                            // this load just replaced, and the device is still
-                            // running: without dropping it the player hears the
-                            // old scene's music continue over the restored one.
-                            // The settings RESTART row and the F2 save menu do not
-                            // need this â€” both pause the core first, so the
-                            // end-of-iteration `set_audio_running(false)` already
-                            // clears the queue. F9 and Ctrl+R fire during live
-                            // gameplay, where `is_gameplay` stays true and nothing
-                            // clears anything.
                             drop_queued_audio(audio);
                         } else if (sym == SDLK_r && (event.key.keysym.mod & KMOD_CTRL)) {
-                            // Ctrl+R: in-game console restart (same as settings RESTART row).
                             ffi::reset(*emu);
+                            texture_dirty = true;
                             reset_timing();
-                            drop_queued_audio(audio); // see F9 above: stale queue outlives the reboot
+                            drop_queued_audio(audio);
                             current_buttons = EMPTY_BUTTONS;
                             ffi::inject_input(*emu, current_buttons);
                         } else {
@@ -2286,16 +2307,14 @@ int main(int argc, char* argv[]) {
                     SDL_Quit();
                     return 1;
                 }
+                texture_dirty = true;
             }
 
-            // Audio-clock pacing is only meaningful at 1.0x; at any other speed
-            // the frame timer governs and the queue is dropped rather than
-            // tracked. Derived once, after the event pump (which is where speed
-            // changes land) and before the two places that need it: the catch-up
-            // loop below and the pacer at the end of the iteration.
+            // Enable paced fast-forward (skipping intermediate frame rasterization) for
+            // all non-N64 consoles (GBC, GBA, NDS); N64 remains capped at 1.0x.
             const bool realtime_speed = fabsf(emu_speed - 1.0f) < 0.001f;
             const bool paced_fast_forward =
-                ffi::get_console_type(*emu) == ffi::ConsoleType::Nds &&
+                ffi::get_console_type(*emu) != ffi::ConsoleType::N64 &&
                 emu_speed > 1.0f && !realtime_speed;
 
             if (rom_loaded && !in_settings && !in_save_menu && ffi::is_playing(*emu)) {
@@ -2304,27 +2323,9 @@ int main(int argc, char* argv[]) {
                     int current_frame = ffi::get_ticks(*emu);
                     ffi::ButtonState active_buttons = current_buttons;
                     if (!frame_inputs.empty()) {
-                        active_buttons = EMPTY_BUTTONS;
-                        if (frame_inputs.count(current_frame)) {
-                            active_buttons = frame_inputs[current_frame];
-                        }
-                        active_buttons.up |= current_buttons.up;
-                        active_buttons.down |= current_buttons.down;
-                        active_buttons.left |= current_buttons.left;
-                        active_buttons.right |= current_buttons.right;
-                        active_buttons.a |= current_buttons.a;
-                        active_buttons.b |= current_buttons.b;
-                        active_buttons.start |= current_buttons.start;
-                        active_buttons.select |= current_buttons.select;
-                        active_buttons.l |= current_buttons.l;
-                        active_buttons.r |= current_buttons.r;
-                        active_buttons.x |= current_buttons.x;
-                        active_buttons.y |= current_buttons.y;
-                        active_buttons.nds_touch_pressed |= current_buttons.nds_touch_pressed;
-                        if (current_buttons.nds_touch_pressed) {
-                            active_buttons.nds_touch_x = current_buttons.nds_touch_x;
-                            active_buttons.nds_touch_y = current_buttons.nds_touch_y;
-                        }
+                        auto it = frame_inputs.find(current_frame);
+                        active_buttons = it != frame_inputs.end() ? it->second : EMPTY_BUTTONS;
+                        merge_buttons(active_buttons, current_buttons);
                     }
 
                     if(ffi::get_console_type(*emu)==ffi::ConsoleType::N64) {
@@ -2366,6 +2367,7 @@ int main(int argc, char* argv[]) {
                     // Recover overdue time without composing intermediate images.
                     // Pending input ends a batch with the last complete front frame.
                     auto tick_renders_before = ffi::get_rendered_frames(*emu);
+                    double last_event_poll = started;
                     for (int ticks = 0; fast_forward_pacer.can_tick(
                          monotonic_seconds(), started, ticks, period); ++ticks) {
                         const double tick_started = monotonic_seconds();
@@ -2374,11 +2376,15 @@ int main(int argc, char* argv[]) {
                         run_tick(render_video);
                         const auto tick_renders_after = ffi::get_rendered_frames(*emu);
                         const bool composed_video = tick_renders_after != tick_renders_before;
-                        fast_forward_pacer.record_tick(composed_video, monotonic_seconds() - tick_started);
+                        const double tick_ended = monotonic_seconds();
+                        fast_forward_pacer.record_tick(composed_video, tick_ended - tick_started);
                         tick_renders_before = tick_renders_after;
                         fast_forward_pacer.advance(period);
-                        SDL_PumpEvents();
-                        if (SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT)) break;
+                        if (ticks == 0 || tick_ended - last_event_poll >= 0.002) {
+                            last_event_poll = tick_ended;
+                            SDL_PumpEvents();
+                            if (SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT)) break;
+                        }
                         if (emu_speed >= 2.0f && composed_video) break;
                     }
                 } else {
@@ -2442,8 +2448,14 @@ int main(int argc, char* argv[]) {
                 n64_controllers.set_rumble(player, n64_running && ffi::n64_rumble(*emu, static_cast<uint8_t>(player)));
 
             if (rom_loaded) {
+                const uint32_t current_render_count = ffi::get_rendered_frames(*emu);
+                const bool need_upload = texture_dirty || current_render_count != last_uploaded_render;
                 if (in_settings) {
-                    if(!upload_frame(texture, renderer, emu, window)) { running=false; continue; }
+                    if (need_upload) {
+                        if (!upload_frame(texture, renderer, emu, window)) { running = false; continue; }
+                        texture_dirty = false;
+                        last_uploaded_render = current_render_count;
+                    }
                     SDL_RenderClear(renderer);
                     present_frame_integer_scale(renderer, texture, width, height);
 
@@ -2530,7 +2542,11 @@ int main(int argc, char* argv[]) {
 
                     SDL_RenderPresent(renderer);
                 } else if (in_save_menu) {
-                    if(!upload_frame(texture, renderer, emu, window)) { running=false; continue; }
+                    if (need_upload) {
+                        if (!upload_frame(texture, renderer, emu, window)) { running = false; continue; }
+                        texture_dirty = false;
+                        last_uploaded_render = current_render_count;
+                    }
                     SDL_RenderClear(renderer);
                     present_frame_integer_scale(renderer, texture, width, height);
 
@@ -2549,32 +2565,8 @@ int main(int argc, char* argv[]) {
                     draw_text(renderer, "LEFT/RIGHT: SWITCH SAVE <-> LOAD", 20, 48, 1, gray);
 
                     for (int i = 0; i < 10; ++i) {
-                        std::filesystem::path slot_path =
-                            std::filesystem::path(std::string(ffi::state_path(*emu, std::to_string(i), save_base_dir)));
-                        std::error_code ec;
-                        bool occupied = std::filesystem::exists(slot_path, ec);
-                        std::string status = "[EMPTY]";
-                        if (occupied) {
-                            status = "[SAVED]";
-                            std::error_code tec;
-                            auto ft = std::filesystem::last_write_time(slot_path, tec);
-                            if (!tec) {
-                                auto sctp = std::chrono::system_clock::now() +
-                                    std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                                        ft - std::filesystem::file_time_type::clock::now());
-                                std::time_t tt = std::chrono::system_clock::to_time_t(sctp);
-                                std::tm tm_buf;
-#ifdef _WIN32
-                                localtime_s(&tm_buf, &tt);
-#else
-                                localtime_r(&tt, &tm_buf);
-#endif
-                                char buf[32];
-                                if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_buf)) {
-                                    status = std::string("[") + buf + "]";
-                                }
-                            }
-                        }
+                        const bool occupied = cached_slots[i].first;
+                        const std::string& status = cached_slots[i].second;
                         SDL_Color row_color = (i == save_menu_selected) ? green : (occupied ? white : gray);
                         std::string row_text = (i == save_menu_selected ? "> " : "  ") +
                             std::string("SLOT ") + std::to_string(i) + "  " + status;
@@ -2588,11 +2580,11 @@ int main(int argc, char* argv[]) {
 
                     SDL_RenderPresent(renderer);
                 } else {
-                    // The enqueue used to live here, ahead of the VSync-blocking
-                    // present. It now happens right after `ffi::tick` above,
-                    // which is strictly earlier and â€” unlike a call site inside a
-                    // render branch â€” can be repeated for catch-up ticks.
-                    if(!upload_frame(texture, renderer, emu, window)) { running=false; continue; }
+                    if (need_upload) {
+                        if (!upload_frame(texture, renderer, emu, window)) { running = false; continue; }
+                        texture_dirty = false;
+                        last_uploaded_render = current_render_count;
+                    }
                     SDL_RenderClear(renderer);
                     present_frame_integer_scale(renderer, texture, width, height);
 
@@ -2780,7 +2772,8 @@ int main(int argc, char* argv[]) {
             }
             // ponytail: EMU_AUDIO_STATS=1 diagnostic â€” queue depth + underrun counter, stderr
             // every 300 frames. Zero cost when the env var is unset.
-            if (audio.device != 0 && std::getenv("EMU_AUDIO_STATS")) {
+            static const bool audio_stats_enabled = std::getenv("EMU_AUDIO_STATS") != nullptr;
+            if (audio.device != 0 && audio_stats_enabled) {
                 static Uint32 dbg_min_q = UINT32_MAX, dbg_max_q = 0, dbg_underruns = 0,
                               dbg_low = 0, dbg_frames = 0;
                 if (dbg_frames == 0) {
