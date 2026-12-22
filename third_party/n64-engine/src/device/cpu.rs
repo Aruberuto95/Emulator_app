@@ -1,6 +1,6 @@
-use crate::{device, savestates, ui};
+use crate::{device, savestates};
 
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Copy, Clone, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Step,
     Take,
@@ -30,7 +30,6 @@ pub struct Cpu {
     pub hi: u64,
     pub running: bool,
     pub llbit: bool,
-    pub overclock: bool,
     pub clock_rate: u64,
     #[serde(skip, default = "savestates::default_instructions")]
     pub instrs: [fn(&mut device::Device, u32); 64],
@@ -43,209 +42,80 @@ pub struct Cpu {
     pub next_event: usize,
 }
 
+#[inline]
 pub fn decode_opcode(device: &device::Device, opcode: u32) -> fn(&mut device::Device, u32) {
     match opcode >> 26 {
-        0 => device.cpu.special_instrs[(opcode & 0x3F) as usize], // SPECIAL
-        1 => device.cpu.regimm_instrs[((opcode >> 16) & 0x1F) as usize], // REGIMM
-        16 => device.cpu.cop0.instrs[((opcode >> 21) & 0x1F) as usize], // COP0
-        17 => device.cpu.cop1.instrs[((opcode >> 21) & 0x1F) as usize], // COP1
-        18 => device.cpu.cop2.instrs[((opcode >> 21) & 0x1F) as usize], // COP2
-        _ => device.cpu.instrs[(opcode >> 26) as usize],
+        0 => device.cpu.special_instrs[(opcode & 0x3F) as usize],
+        1 => device.cpu.regimm_instrs[((opcode >> 16) & 0x1F) as usize],
+        16 => device.cpu.cop0.instrs[((opcode >> 21) & 0x1F) as usize],
+        17 => device.cpu.cop1.instrs[((opcode >> 21) & 0x1F) as usize],
+        18 => device.cpu.cop2.instrs[((opcode >> 21) & 0x1F) as usize],
+        op => device.cpu.instrs[op as usize],
     }
 }
 
 pub fn map_instructions(device: &mut device::Device) {
-    device.cpu.instrs = [
-        device::cop0::reserved,           // SPECIAL
-        device::cop0::reserved,           // REGIMM
-        device::cpu_instructions::j,      // 2
-        device::cpu_instructions::jal,    // 3
-        device::cpu_instructions::beq,    // 4
-        device::cpu_instructions::bne,    // 5
-        device::cpu_instructions::blez,   // 6
-        device::cpu_instructions::bgtz,   // 7
-        device::cpu_instructions::addi,   // 8
-        device::cpu_instructions::addiu,  // 9
-        device::cpu_instructions::slti,   // 10
-        device::cpu_instructions::sltiu,  // 11
-        device::cpu_instructions::andi,   // 12
-        device::cpu_instructions::ori,    // 13
-        device::cpu_instructions::xori,   // 14
-        device::cpu_instructions::lui,    // 15
-        device::cop0::reserved,           // COP0
-        device::cop0::reserved,           // COP1
-        device::cop0::reserved,           // COP2
-        device::cop0::reserved,           // 19
-        device::cpu_instructions::beql,   // 20
-        device::cpu_instructions::bnel,   // 21
-        device::cpu_instructions::blezl,  // 22
-        device::cpu_instructions::bgtzl,  // 23
-        device::cpu_instructions::daddi,  // 24
-        device::cpu_instructions::daddiu, // 25
-        device::cpu_instructions::ldl,    // 26
-        device::cpu_instructions::ldr,    // 27
-        device::cop0::reserved,           // 28
-        device::cop0::reserved,           // 29
-        device::cop0::reserved,           // 30
-        device::cop0::reserved,           // 31
-        device::cpu_instructions::lb,     // 32
-        device::cpu_instructions::lh,     // 33
-        device::cpu_instructions::lwl,    // 34
-        device::cpu_instructions::lw,     // 35
-        device::cpu_instructions::lbu,    // 36
-        device::cpu_instructions::lhu,    // 37
-        device::cpu_instructions::lwr,    // 38
-        device::cpu_instructions::lwu,    // 39
-        device::cpu_instructions::sb,     // 40
-        device::cpu_instructions::sh,     // 41
-        device::cpu_instructions::swl,    // 42
-        device::cpu_instructions::sw,     // 43
-        device::cpu_instructions::sdl,    // 44
-        device::cpu_instructions::sdr,    // 45
-        device::cpu_instructions::swr,    // 46
-        device::cpu_instructions::cache,  // 47
-        device::cpu_instructions::ll,     // 48
-        device::cop1::lwc1,               // 49
-        device::cop0::reserved,           // 50
-        device::cop0::reserved,           // 51
-        device::cpu_instructions::lld,    // 52
-        device::cop1::ldc1,               // 53
-        device::cop0::reserved,           // 54
-        device::cpu_instructions::ld,     // 55
-        device::cpu_instructions::sc,     // 56
-        device::cop1::swc1,               // 57
-        device::cop0::reserved,           // 58
-        device::cop0::reserved,           // 59
-        device::cpu_instructions::scd,    // 60
-        device::cop1::sdc1,               // 61
-        device::cop0::reserved,           // 62
-        device::cpu_instructions::sd,     // 63
-    ];
-    device.cpu.special_instrs = [
-        device::cpu_instructions::sll,    // 0
-        device::cop0::reserved,           // 1
-        device::cpu_instructions::srl,    // 2
-        device::cpu_instructions::sra,    // 3
-        device::cpu_instructions::sllv,   // 4
-        device::cop0::reserved,           // 5
-        device::cpu_instructions::srlv,   // 6
-        device::cpu_instructions::srav,   // 7
-        device::cpu_instructions::jr,     // 8
-        device::cpu_instructions::jalr,   // 9
-        device::cop0::reserved,           // 10
-        device::cop0::reserved,           // 11
-        device::cop0::syscall,            // 12
-        device::cop0::break_,             // 13
-        device::cop0::reserved,           // 14
-        device::cpu_instructions::sync,   // 15
-        device::cpu_instructions::mfhi,   // 16
-        device::cpu_instructions::mthi,   // 17
-        device::cpu_instructions::mflo,   // 18
-        device::cpu_instructions::mtlo,   // 19
-        device::cpu_instructions::dsllv,  // 20
-        device::cop0::reserved,           // 21
-        device::cpu_instructions::dsrlv,  // 22
-        device::cpu_instructions::dsrav,  // 23
-        device::cpu_instructions::mult,   // 24
-        device::cpu_instructions::multu,  // 25
-        device::cpu_instructions::div,    // 26
-        device::cpu_instructions::divu,   // 27
-        device::cpu_instructions::dmult,  // 28
-        device::cpu_instructions::dmultu, // 29
-        device::cpu_instructions::ddiv,   // 30
-        device::cpu_instructions::ddivu,  // 31
-        device::cpu_instructions::add,    // 32
-        device::cpu_instructions::addu,   // 33
-        device::cpu_instructions::sub,    // 34
-        device::cpu_instructions::subu,   // 35
-        device::cpu_instructions::and,    // 36
-        device::cpu_instructions::or,     // 37
-        device::cpu_instructions::xor,    // 38
-        device::cpu_instructions::nor,    // 39
-        device::cop0::reserved,           // 40
-        device::cop0::reserved,           // 41
-        device::cpu_instructions::slt,    // 42
-        device::cpu_instructions::sltu,   // 43
-        device::cpu_instructions::dadd,   // 44
-        device::cpu_instructions::daddu,  // 45
-        device::cpu_instructions::dsub,   // 46
-        device::cpu_instructions::dsubu,  // 47
-        device::cpu_instructions::tge,    // 48
-        device::cpu_instructions::tgeu,   // 49
-        device::cpu_instructions::tlt,    // 50
-        device::cpu_instructions::tltu,   // 51
-        device::cpu_instructions::teq,    // 52
-        device::cop0::reserved,           // 53
-        device::cpu_instructions::tne,    // 54
-        device::cop0::reserved,           // 55
-        device::cpu_instructions::dsll,   // 56
-        device::cop0::reserved,           // 57
-        device::cpu_instructions::dsrl,   // 58
-        device::cpu_instructions::dsra,   // 59
-        device::cpu_instructions::dsll32, // 60
-        device::cop0::reserved,           // 61
-        device::cpu_instructions::dsrl32, // 62
-        device::cpu_instructions::dsra32, // 63
-    ];
-    device.cpu.regimm_instrs = [
-        device::cpu_instructions::bltz,    // 0
-        device::cpu_instructions::bgez,    // 1
-        device::cpu_instructions::bltzl,   // 2
-        device::cpu_instructions::bgezl,   // 3
-        device::cop0::reserved,            // 4
-        device::cop0::reserved,            // 5
-        device::cop0::reserved,            // 6
-        device::cop0::reserved,            // 7
-        device::cpu_instructions::tgei,    // 8
-        device::cpu_instructions::tgeiu,   // 9
-        device::cpu_instructions::tlti,    // 10
-        device::cpu_instructions::tltiu,   // 11
-        device::cpu_instructions::teqi,    // 12
-        device::cop0::reserved,            // 13
-        device::cpu_instructions::tnei,    // 14
-        device::cop0::reserved,            // 15
-        device::cpu_instructions::bltzal,  // 16
-        device::cpu_instructions::bgezal,  // 17
-        device::cpu_instructions::bltzall, // 18
-        device::cpu_instructions::bgezall, // 19
-        device::cop0::reserved,            // 20
-        device::cop0::reserved,            // 21
-        device::cop0::reserved,            // 22
-        device::cop0::reserved,            // 23
-        device::cop0::reserved,            // 24
-        device::cop0::reserved,            // 25
-        device::cop0::reserved,            // 26
-        device::cop0::reserved,            // 27
-        device::cop0::reserved,            // 28
-        device::cop0::reserved,            // 29
-        device::cop0::reserved,            // 30
-        device::cop0::reserved,            // 31
-    ];
+    use device::cpu_instructions as i;
+    type Op = fn(&mut device::Device, u32);
+    let mut main = [device::cop0::reserved as Op; 64];
+    for &(idx, f) in &[
+        (2, i::j as Op), (3, i::jal), (4, i::beq), (5, i::bne), (6, i::blez), (7, i::bgtz),
+        (8, i::addi), (9, i::addiu), (10, i::slti), (11, i::sltiu), (12, i::andi), (13, i::ori),
+        (14, i::xori), (15, i::lui), (20, i::beql), (21, i::bnel), (22, i::blezl), (23, i::bgtzl),
+        (24, i::daddi), (25, i::daddiu), (26, i::ldl), (27, i::ldr),
+        (32, i::lb), (33, i::lh), (34, i::lwl), (35, i::lw), (36, i::lbu), (37, i::lhu),
+        (38, i::lwr), (39, i::lwu), (40, i::sb), (41, i::sh), (42, i::swl), (43, i::sw),
+        (44, i::sdl), (45, i::sdr), (46, i::swr), (47, i::cache), (48, i::ll),
+        (49, device::cop1::lwc1), (52, i::lld), (53, device::cop1::ldc1), (55, i::ld),
+        (56, i::sc), (57, device::cop1::swc1), (60, i::scd), (61, device::cop1::sdc1), (63, i::sd),
+    ] {
+        main[idx] = f;
+    }
+    let mut special = [device::cop0::reserved as Op; 64];
+    for &(idx, f) in &[
+        (0, i::sll as Op), (2, i::srl), (3, i::sra), (4, i::sllv), (6, i::srlv), (7, i::srav),
+        (8, i::jr), (9, i::jalr), (12, device::cop0::syscall), (13, device::cop0::break_),
+        (15, i::sync), (16, i::mfhi), (17, i::mthi), (18, i::mflo), (19, i::mtlo),
+        (20, i::dsllv), (22, i::dsrlv), (23, i::dsrav), (24, i::mult), (25, i::multu),
+        (26, i::div), (27, i::divu), (28, i::dmult), (29, i::dmultu), (30, i::ddiv), (31, i::ddivu),
+        (32, i::add), (33, i::addu), (34, i::sub), (35, i::subu), (36, i::and), (37, i::or),
+        (38, i::xor), (39, i::nor), (42, i::slt), (43, i::sltu), (44, i::dadd), (45, i::daddu),
+        (46, i::dsub), (47, i::dsubu), (48, i::tge), (49, i::tgeu), (50, i::tlt), (51, i::tltu),
+        (52, i::teq), (54, i::tne), (56, i::dsll), (58, i::dsrl), (59, i::dsra),
+        (60, i::dsll32), (62, i::dsrl32), (63, i::dsra32),
+    ] {
+        special[idx] = f;
+    }
+    let mut regimm = [device::cop0::reserved as Op; 32];
+    for &(idx, f) in &[
+        (0, i::bltz as Op), (1, i::bgez), (2, i::bltzl), (3, i::bgezl),
+        (8, i::tgei), (9, i::tgeiu), (10, i::tlti), (11, i::tltiu), (12, i::teqi), (14, i::tnei),
+        (16, i::bltzal), (17, i::bgezal), (18, i::bltzall), (19, i::bgezall),
+    ] {
+        regimm[idx] = f;
+    }
+    device.cpu.instrs = main;
+    device.cpu.special_instrs = special;
+    device.cpu.regimm_instrs = regimm;
 }
 
 pub fn init(device: &mut device::Device) {
-    device.cpu.clock_rate = if !device.cpu.overclock {
-        93750000
-    } else {
-        ui::video::onscreen_message(
-            &device.ui,
-            "Overclocking enabled, setting clock rate to 125 MHz",
-        );
-        125000000
-    };
-
+    device.cpu.clock_rate = 93_750_000;
     map_instructions(device);
-
     device::cop0::init(device);
     device::cop1::init(device);
     device::cop2::init(device);
 }
 
+#[inline]
 pub fn in_delay_slot(device: &device::Device) -> bool {
-    device.cpu.branch_state.state == State::DelaySlotTaken
-        || device.cpu.branch_state.state == State::DelaySlotNotTaken
+    matches!(
+        device.cpu.branch_state.state,
+        State::DelaySlotTaken | State::DelaySlotNotTaken
+    )
 }
 
+#[inline]
 pub fn in_delay_slot_taken(device: &device::Device) -> bool {
     device.cpu.branch_state.state == State::DelaySlotTaken
 }
@@ -253,61 +123,95 @@ pub fn in_delay_slot_taken(device: &device::Device) -> bool {
 pub fn run_until(device: &mut device::Device, deadline: u64, vi_limit: u64) {
     device.cpu.running = true;
     while device.cpu.running
-        && device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG as usize] < deadline
+        && device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] < deadline
         && device.vi.vi_counter < vi_limit
     {
-        device.cpu.gpr[0] = 0; // gpr 0 is read only
-        let (cached, err);
-        (device.cpu.pc_phys, cached, err) = device::memory::translate_address(
+        device.cpu.gpr[0] = 0;
+        let (pc_phys, cached, err) = device::memory::translate_address(
             device,
             device.cpu.pc,
             device::memory::AccessType::Read,
         );
+        device.cpu.pc_phys = pc_phys;
         if err {
-            // Repeated TLB faults must still consume the caller's CPU slice.
             device::cop0::add_cycles(device, 1);
-            continue; // TLB exception
+            continue;
         }
 
         if cached {
-            device::cache::icache_fetch(device, device.cpu.pc_phys)
+            let line_index = ((pc_phys >> 5) & 0x1FF) as usize;
+            if !device::cache::icache_hit(device, line_index, pc_phys) {
+                device::cache::icache_fill(device, line_index, pc_phys);
+            }
+            // Fast-path straight-line execution within the current 32-byte icache line.
+            let mut slot = ((pc_phys >> 2) & 7) as usize;
+            while slot < 8 {
+                let line = &device.memory.icache[line_index];
+                if !line.valid {
+                    break;
+                }
+                let func = line.instruction[slot];
+                let word = line.words[slot];
+                device.cpu.pc_phys = (pc_phys & !0x1F) | ((slot as u64) << 2);
+                func(device, word);
+                if device.cpu.branch_state.state != State::Step {
+                    advance_branch_state(device);
+                    device::cop0::add_cycles(device, 1);
+                    break;
+                }
+                device.cpu.pc = device.cpu.pc.wrapping_add(4);
+                device.cpu.gpr[0] = 0;
+                device::cop0::add_cycles(device, 1);
+                let count = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+                if count > device.cpu.next_event_count {
+                    device::events::trigger_event(device);
+                    break;
+                }
+                if !device.cpu.running || count >= deadline || device.vi.vi_counter >= vi_limit {
+                    break;
+                }
+                slot += 1;
+            }
         } else {
-            let opcode = device.memory.memory_map_read[(device.cpu.pc_phys >> 16) as usize](
-                device,
-                device.cpu.pc_phys,
-                device::memory::AccessSize::Word,
-            );
-            device::cpu::decode_opcode(device, opcode)(device, opcode);
+            let idx = ((pc_phys >> 16) as usize) & 0x1FFF;
+            let opcode =
+                device.memory.memory_map_read[idx](device, pc_phys, device::memory::AccessSize::Word);
+            decode_opcode(device, opcode)(device, opcode);
+            advance_branch_state(device);
+            device::cop0::add_cycles(device, 1);
         }
 
-        match device.cpu.branch_state.state {
-            State::Step => device.cpu.pc += 4,
-            State::Take => {
-                device.cpu.pc += 4;
-                device.cpu.branch_state.state = State::DelaySlotTaken
-            }
-            State::NotTaken => {
-                device.cpu.pc += 4;
-                device.cpu.branch_state.state = State::DelaySlotNotTaken
-            }
-            State::DelaySlotTaken => {
-                device.cpu.pc = device.cpu.branch_state.pc;
-                device.cpu.branch_state.state = State::Step
-            }
-            State::DelaySlotNotTaken => {
-                device.cpu.pc += 4;
-                device.cpu.branch_state.state = State::Step
-            }
-            State::Discard => {
-                device.cpu.pc += 8;
-                device.cpu.branch_state.state = State::Step
-            }
-            State::Exception => device.cpu.branch_state.state = State::Step,
+        if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+            device::events::trigger_event(device);
         }
-        device::cop0::add_cycles(device, 1);
-        if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG as usize] > device.cpu.next_event_count
-        {
-            device::events::trigger_event(device)
+    }
+}
+
+#[inline]
+fn advance_branch_state(device: &mut device::Device) {
+    let bs = &mut device.cpu.branch_state;
+    match bs.state {
+        State::Step => device.cpu.pc = device.cpu.pc.wrapping_add(4),
+        State::Take => {
+            device.cpu.pc = device.cpu.pc.wrapping_add(4);
+            bs.state = State::DelaySlotTaken;
         }
+        State::NotTaken => {
+            device.cpu.pc = device.cpu.pc.wrapping_add(4);
+            bs.state = State::DelaySlotNotTaken;
+        }
+        State::DelaySlotTaken => {
+            device.cpu.pc = bs.pc;
+            bs.state = State::Step;
+        }
+        State::DelaySlotNotTaken => {
+            device.cpu.pc = device.cpu.pc.wrapping_add(4);
+            bs.state = State::Step;
+        }
+        State::Discard => {
+            device.cpu.pc = device.cpu.pc.wrapping_add(8);
+            bs.state = State::Step;
+        }
+        State::Exception => bs.state = State::Step,
     }
 }

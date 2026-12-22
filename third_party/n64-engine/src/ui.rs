@@ -8,11 +8,11 @@ pub struct Storage {
     pub saves: storage::Saves,
     pub save_type: Vec<storage::SaveTypes>,
 }
+
 pub struct Ui {
     // Drops before the Device's RDRAM. Never serialize GPU handles.
     pub renderer: cxx::UniquePtr<ffi::Renderer>,
     pub game_id: String,
-    pub game_hash: String,
     pub storage: Storage,
     pub controllers: [bool; 4],
     pub input: [u32; 4],
@@ -24,17 +24,18 @@ pub struct Ui {
     pub previous: [i16; 2],
     pub error: Option<String>,
 }
+
 impl Default for Ui {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl Ui {
     pub fn new() -> Self {
         Self {
             renderer: cxx::UniquePtr::null(),
             game_id: String::new(),
-            game_hash: String::new(),
             storage: Storage::default(),
             controllers: [true, false, false, false],
             input: [0; 4],
@@ -48,29 +49,26 @@ impl Ui {
         }
     }
 }
+
 pub mod input {
-    pub struct Input {
-        pub data: u32,
-        pub pak_change_pressed: bool,
-    }
-    pub fn get(ui: &super::Ui, channel: usize) -> Input {
-        Input {
-            data: ui.input[channel],
-            pak_change_pressed: false,
-        }
+    pub fn get(ui: &super::Ui, channel: usize) -> u32 {
+        ui.input[channel]
     }
     pub fn set_rumble(ui: &super::Ui, channel: usize, strength: u8) {
         ui.rumble[channel].set(strength);
     }
 }
+
 pub mod video {
     use super::*;
-    pub fn onscreen_message(_ui: &Ui, message: &str) {
-        eprintln!("N64: {message}");
-    }
     pub fn set_register(ui: &mut Ui, index: u32, value: u32) {
         if !ui.renderer.is_null() {
             ui.renderer.pin_mut().set_register(index, value);
+        }
+    }
+    pub fn sync_rdp(ui: &mut Ui) {
+        if !ui.renderer.is_null() {
+            ui.renderer.pin_mut().wait_pending();
         }
     }
     pub fn process_rdp_list(d: &mut device::Device) -> u64 {
@@ -89,9 +87,10 @@ pub mod video {
         }
     }
 }
+
 pub mod audio {
     use super::*;
-    pub fn close_game_audio(_ui: &mut Ui) {} // No host device belongs to the emulated DAC.
+    const MAX_SAMPLES: usize = 384_000 * 2;
     pub fn init_game_audio(ui: &mut Ui, hz: u64) {
         ui.input_hz = hz.max(1);
     }
@@ -101,32 +100,56 @@ pub mod audio {
             d.cpu.running = false;
             return;
         }
+        let len = length as usize;
+        if len == 0 {
+            return;
+        }
         let ratio = d.ui.input_hz as f64 / d.ui.output_hz as f64;
-        for offset in (0..length as usize).step_by(4) {
+        let est_out = (((len / 4) as f64 / ratio.max(1e-6)) as usize * 2 + 4).min(16384);
+        let mem = &*d.rdram.mem;
+        let end = address.saturating_add(len);
+        let in_bounds = end <= mem.len();
+        let mut phase = d.ui.phase;
+        let mut prev_l = f64::from(d.ui.previous[0]);
+        let mut prev_r = f64::from(d.ui.previous[1]);
+        let mut cur = d.ui.previous;
+        d.ui.samples.reserve(est_out);
+        for offset in (0..len).step_by(4) {
             let a = address + offset;
-            // RDRAM is word-swapped on this supported little-endian host.
-            let word = d.rdram.mem.get(a..a + 4).unwrap_or(&[0; 4]);
-            let current = [
+            // RDRAM is word-swapped on little-endian hosts.
+            let word = if in_bounds {
+                &mem[a..a + 4]
+            } else {
+                mem.get(a..a + 4).unwrap_or(&[0; 4])
+            };
+            cur = [
                 i16::from_le_bytes([word[2], word[3]]),
                 i16::from_le_bytes([word[0], word[1]]),
             ];
-            while d.ui.phase < 1.0 {
-                for channel in 0..2 {
-                    let previous = f64::from(d.ui.previous[channel]);
-                    let sample = previous + (f64::from(current[channel]) - previous) * d.ui.phase;
-                    d.ui.samples
-                        .push(sample.round().clamp(-32768.0, 32767.0) as i16);
-                }
-                d.ui.phase += ratio;
-                if d.ui.samples.len() > 384_000 * 2 {
+            let cur_l = f64::from(cur[0]);
+            let cur_r = f64::from(cur[1]);
+            let dl = cur_l - prev_l;
+            let dr = cur_r - prev_r;
+            while phase < 1.0 {
+                if d.ui.samples.len() >= MAX_SAMPLES {
                     d.ui.error = Some("N64 audio output limit exceeded".into());
                     d.cpu.running = false;
+                    d.ui.phase = phase;
+                    d.ui.previous = cur;
                     return;
                 }
+                d.ui.samples
+                    .push((prev_l + dl * phase).round().clamp(-32768.0, 32767.0) as i16);
+                d.ui.samples
+                    .push((prev_r + dr * phase).round().clamp(-32768.0, 32767.0) as i16);
+                phase += ratio;
             }
-            d.ui.phase -= 1.0;
-            d.ui.previous = current;
+            phase -= 1.0;
+            prev_l = cur_l;
+            prev_r = cur_r;
         }
+        d.ui.phase = phase;
+        d.ui.previous = cur;
     }
 }
 

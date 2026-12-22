@@ -10,8 +10,7 @@ pub const EVENT_TYPE_SP: usize = 6;
 pub const EVENT_TYPE_INT: usize = 7;
 pub const EVENT_TYPE_SPDMA: usize = 8;
 pub const EVENT_TYPE_COMPARE: usize = 9;
-pub const EVENT_TYPE_PAK: usize = 11;
-pub const EVENT_TYPE_COUNT: usize = 12;
+pub const EVENT_TYPE_COUNT: usize = 10;
 
 #[derive(PartialEq, Copy, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Event {
@@ -20,9 +19,10 @@ pub struct Event {
 }
 
 pub fn create_event(device: &mut device::Device, name: usize, when: u64) {
+    let count = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
     device.cpu.events[name] = Event {
         enabled: true,
-        count: device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG as usize] + when,
+        count: count.saturating_add(when),
     };
     set_next_event(device);
 }
@@ -36,14 +36,15 @@ pub fn create_event_at(device: &mut device::Device, name: usize, when: u64) {
 }
 
 pub fn get_event(device: &device::Device, name: usize) -> Option<&Event> {
-    if device.cpu.events[name].enabled {
-        return Some(&device.cpu.events[name]);
-    }
-    None
+    let ev = &device.cpu.events[name];
+    ev.enabled.then_some(ev)
 }
 
 pub fn remove_event(device: &mut device::Device, name: usize) {
-    device.cpu.events[name].enabled = false;
+    if device.cpu.events[name].enabled {
+        device.cpu.events[name].enabled = false;
+        set_next_event(device);
+    }
 }
 
 fn get_event_handler(name: usize) -> fn(&mut device::Device) {
@@ -57,16 +58,18 @@ fn get_event_handler(name: usize) -> fn(&mut device::Device) {
         EVENT_TYPE_INT => device::exceptions::interrupt_exception,
         EVENT_TYPE_SPDMA => device::rsp_interface::fifo_pop,
         EVENT_TYPE_COMPARE => device::cop0::compare_event,
-        EVENT_TYPE_PAK => device::controller::pak_switch_event,
         _ => dummy_event,
     }
 }
 
 pub fn trigger_event(device: &mut device::Device) {
-    let next_event_name = device.cpu.next_event;
-    device.cpu.events[next_event_name].enabled = false;
-
-    let handler = get_event_handler(next_event_name);
+    let name = device.cpu.next_event;
+    if name >= EVENT_TYPE_COUNT || !device.cpu.events[name].enabled {
+        set_next_event(device);
+        return;
+    }
+    device.cpu.events[name].enabled = false;
+    let handler = get_event_handler(name);
     device.cpu.cop0.is_event = true;
     handler(device);
     device.cpu.cop0.is_event = false;
@@ -74,24 +77,25 @@ pub fn trigger_event(device: &mut device::Device) {
 }
 
 fn set_next_event(device: &mut device::Device) {
-    device.cpu.next_event_count = u64::MAX;
-    for (pos, i) in device.cpu.events.iter().enumerate() {
-        if i.enabled && i.count < device.cpu.next_event_count {
-            device.cpu.next_event_count = i.count;
-            device.cpu.next_event = pos;
+    let mut next_count = u64::MAX;
+    let mut next_name = EVENT_TYPE_NONE;
+    for (pos, ev) in device.cpu.events.iter().enumerate() {
+        if ev.enabled && ev.count < next_count {
+            next_count = ev.count;
+            next_name = pos;
         }
     }
+    device.cpu.next_event_count = next_count;
+    device.cpu.next_event = next_name;
 }
 
 pub fn translate_events(device: &mut device::Device, old_count: u64, new_count: u64) {
-    for i in device.cpu.events.iter_mut() {
-        if i.enabled {
-            i.count = i.count - old_count + new_count;
+    for ev in device.cpu.events.iter_mut() {
+        if ev.enabled {
+            ev.count = ev.count.saturating_sub(old_count).saturating_add(new_count);
         }
     }
     set_next_event(device);
 }
 
-pub fn dummy_event(_device: &mut device::Device) {
-    panic!("dummy event")
-}
+pub fn dummy_event(_device: &mut device::Device) {}

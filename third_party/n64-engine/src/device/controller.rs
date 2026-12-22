@@ -7,12 +7,10 @@ pub const JCMD_STATUS: u8 = 0x00;
 pub const JCMD_CONTROLLER_READ: u8 = 0x01;
 const JCMD_PAK_READ: u8 = 0x02;
 const JCMD_PAK_WRITE: u8 = 0x03;
-pub const JCMD_RESET: u8 = 0xff;
+pub const JCMD_RESET: u8 = 0xFF;
 
-//const JDT_NONE: u16 = 0x0000;
-const JDT_JOY_ABS_COUNTERS: u16 = 0x0001; /* joystick with absolute coordinates */
-//const JDT_JOY_REL_COUNTERS: u16 = 0x0002; /* joystick with relative coordinates (= mouse) */
-const JDT_JOY_PORT: u16 = 0x0004; /* has port for external paks */
+const JDT_JOY_ABS_COUNTERS: u16 = 0x0001;
+const JDT_JOY_PORT: u16 = 0x0004;
 const PAK_CHUNK_SIZE: usize = 0x20;
 const CONT_STATUS_PAK_PRESENT: u8 = 1;
 const CONT_STATUS_PAK_NOT_PRESENT: u8 = 2;
@@ -23,7 +21,6 @@ pub enum PakType {
     None = 0,
     MemPak = 1,
     RumblePak = 2,
-    TransferPak = 3,
 }
 
 #[derive(Copy, Clone, serde::Serialize, serde::Deserialize)]
@@ -36,135 +33,92 @@ pub struct PakHandler {
 }
 
 impl PakHandler {
+    pub const fn mempak() -> Self {
+        Self {
+            read: mempak::read,
+            write: mempak::write,
+            pak_type: PakType::MemPak,
+        }
+    }
     pub fn for_type(pak_type: PakType) -> Option<Self> {
         match pak_type {
-            PakType::MemPak => Some(Self { read: mempak::read, write: mempak::write, pak_type }),
-            PakType::RumblePak => Some(Self { read: rumble::read, write: rumble::write, pak_type }),
-            PakType::None | PakType::TransferPak => None,
+            PakType::MemPak => Some(Self::mempak()),
+            PakType::RumblePak => Some(Self {
+                read: rumble::read,
+                write: rumble::write,
+                pak_type,
+            }),
+            PakType::None => None,
         }
     }
 }
 
 pub fn process(device: &mut device::Device, channel: usize) {
-    let cmd = device.pif.ram[device.pif.channels[channel].tx_buf.unwrap()];
-
-    match cmd {
+    let ch = device.pif.channels[channel];
+    let (Some(tx_buf), Some(rx_buf)) = (ch.tx_buf, ch.rx_buf) else {
+        return;
+    };
+    if tx_buf >= device::pif::PIF_RAM_SIZE {
+        return;
+    }
+    match device.pif.ram[tx_buf] {
         JCMD_RESET | JCMD_STATUS => {
-            device.pif.ram[device.pif.channels[channel].rx_buf.unwrap()] = CONT_FLAVOR as u8;
-            device.pif.ram[device.pif.channels[channel].rx_buf.unwrap() + 1] =
-                (CONT_FLAVOR >> 8) as u8;
-            if device.pif.channels[channel].pak_handler.is_none() {
-                device.pif.ram[device.pif.channels[channel].rx_buf.unwrap() + 2] =
-                    CONT_STATUS_PAK_NOT_PRESENT;
-            } else {
-                device.pif.ram[device.pif.channels[channel].rx_buf.unwrap() + 2] =
-                    CONT_STATUS_PAK_PRESENT;
+            if rx_buf + 3 > device::pif::PIF_RAM_SIZE {
+                return;
             }
+            device.pif.ram[rx_buf] = CONT_FLAVOR as u8;
+            device.pif.ram[rx_buf + 1] = (CONT_FLAVOR >> 8) as u8;
+            device.pif.ram[rx_buf + 2] = if ch.pak_handler.is_some() {
+                CONT_STATUS_PAK_PRESENT
+            } else {
+                CONT_STATUS_PAK_NOT_PRESENT
+            };
         }
         JCMD_CONTROLLER_READ => {
-            let offset = device.pif.channels[channel].rx_buf.unwrap();
-            let input = ui::input::get(&device.ui, channel);
-
-            device.pif.ram[offset..offset + 4].copy_from_slice(&input.data.to_ne_bytes());
-            if input.pak_change_pressed {
-                // pak change button pressed
-                if device::events::get_event(device, device::events::EVENT_TYPE_PAK).is_none() {
-                    device.pif.channels[channel].change_pak =
-                        device.pif.channels[channel].pak_handler.unwrap().pak_type;
-                    device.pif.channels[channel].pak_handler = None;
-                    device::events::create_event(
-                        device,
-                        device::events::EVENT_TYPE_PAK,
-                        device.cpu.clock_rate, // 1 second
-                    )
-                }
+            if let Some(dst) = device.pif.ram.get_mut(rx_buf..rx_buf + 4) {
+                dst.copy_from_slice(&ui::input::get(&device.ui, channel).to_ne_bytes());
             }
         }
-        JCMD_PAK_READ => pak_read_block(
-            device,
-            device.pif.channels[channel].tx_buf.unwrap() + 1,
-            device.pif.channels[channel].rx_buf.unwrap(),
-            device.pif.channels[channel].rx_buf.unwrap() + 32,
-            channel,
-        ),
-        JCMD_PAK_WRITE => pak_write_block(
-            device,
-            device.pif.channels[channel].tx_buf.unwrap() + 1,
-            device.pif.channels[channel].tx_buf.unwrap() + 3,
-            device.pif.channels[channel].rx_buf.unwrap(),
-            channel,
-        ),
-        _ => println!("unknown controller command {cmd}"),
+        JCMD_PAK_READ => pak_transfer(device, tx_buf + 1, rx_buf, rx_buf + PAK_CHUNK_SIZE, channel, false),
+        JCMD_PAK_WRITE => pak_transfer(device, tx_buf + 1, tx_buf + 3, rx_buf, channel, true),
+        _ => {}
     }
 }
 
-fn pak_read_block(
+fn pak_transfer(
     device: &mut device::Device,
     addr_acrc: usize,
     data: usize,
     dcrc: usize,
     channel: usize,
+    is_write: bool,
 ) {
+    if addr_acrc + 2 > device::pif::PIF_RAM_SIZE
+        || data + PAK_CHUNK_SIZE > device::pif::PIF_RAM_SIZE
+        || dcrc >= device::pif::PIF_RAM_SIZE
+    {
+        return;
+    }
     let address =
-        ((device.pif.ram[addr_acrc] as u16) << 8) | (device.pif.ram[addr_acrc + 1] & 0xe0) as u16;
-    let handler = device.pif.channels[channel].pak_handler;
-
-    if let Some(handler) = handler {
-        (handler.read)(device, channel, address, data, PAK_CHUNK_SIZE);
-        device.pif.ram[dcrc] = data_crc(device, data, PAK_CHUNK_SIZE)
+        ((device.pif.ram[addr_acrc] as u16) << 8) | (device.pif.ram[addr_acrc + 1] & 0xE0) as u16;
+    if let Some(handler) = device.pif.channels[channel].pak_handler {
+        let func = if is_write { handler.write } else { handler.read };
+        func(device, channel, address, data, PAK_CHUNK_SIZE);
+        device.pif.ram[dcrc] = data_crc(&device.pif.ram, data, PAK_CHUNK_SIZE);
     } else {
-        device.pif.ram[dcrc] = !data_crc(device, data, PAK_CHUNK_SIZE)
+        device.pif.ram[dcrc] = !data_crc(&device.pif.ram, data, PAK_CHUNK_SIZE);
     }
 }
 
-fn pak_write_block(
-    device: &mut device::Device,
-    addr_acrc: usize,
-    data: usize,
-    dcrc: usize,
-    channel: usize,
-) {
-    let address =
-        ((device.pif.ram[addr_acrc] as u16) << 8) | (device.pif.ram[addr_acrc + 1] & 0xe0) as u16;
-    let handler = device.pif.channels[channel].pak_handler;
-
-    if let Some(handler) = handler {
-        (handler.write)(device, channel, address, data, PAK_CHUNK_SIZE);
-        device.pif.ram[dcrc] = data_crc(device, data, PAK_CHUNK_SIZE)
-    } else {
-        device.pif.ram[dcrc] = !data_crc(device, data, PAK_CHUNK_SIZE)
-    }
-}
-
-fn data_crc(device: &device::Device, data_offset: usize, size: usize) -> u8 {
-    let mut i = 0;
-    let mut crc = 0;
-
-    while i <= size {
-        let mut mask = 0x80;
-        while mask >= 1 {
-            let xor_tap = if crc & 0x80 != 0 { 0x85 } else { 0x00 };
-            crc <<= 1;
-            if i != size && (device.pif.ram[data_offset + i] & mask) != 0 {
-                crc |= 1;
-            }
+fn data_crc(ram: &[u8; device::pif::PIF_RAM_SIZE], data_offset: usize, size: usize) -> u8 {
+    let mut crc = 0u8;
+    for i in 0..=size {
+        let byte = if i < size { ram[data_offset + i] } else { 0 };
+        for bit in (0..8).rev() {
+            let xor_tap = if crc & 0x80 != 0 { 0x85 } else { 0 };
+            crc = (crc << 1) | ((byte >> bit) & 1);
             crc ^= xor_tap;
-            mask >>= 1
         }
-        i += 1;
     }
     crc
-}
-
-pub fn pak_switch_event(device: &mut device::Device) {
-    for channel in &mut device.pif.channels[..4] {
-        if channel.change_pak != PakType::None {
-            channel.pak_handler = Some(PakHandler {
-                read: mempak::read,
-                write: mempak::write,
-                pak_type: PakType::MemPak,
-            });
-            channel.change_pak = PakType::None;
-        }
-    }
 }

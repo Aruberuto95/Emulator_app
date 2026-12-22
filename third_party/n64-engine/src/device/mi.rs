@@ -1,12 +1,11 @@
 use crate::device;
 
-const MI_INIT_MODE_REG: u32 = 0;
-const MI_VERSION_REG: u32 = 1;
-pub const MI_INTR_REG: u32 = 2;
-pub const MI_INTR_MASK_REG: u32 = 3;
-pub const MI_REGS_COUNT: u32 = 4;
+const MI_INIT_MODE_REG: usize = 0;
+const MI_VERSION_REG: usize = 1;
+pub const MI_INTR_REG: usize = 2;
+pub const MI_INTR_MASK_REG: usize = 3;
+pub const MI_REGS_COUNT: usize = 4;
 
-/* read */
 pub const MI_INTR_SP: u32 = 1 << 0;
 pub const MI_INTR_SI: u32 = 1 << 1;
 pub const MI_INTR_AI: u32 = 1 << 2;
@@ -14,39 +13,24 @@ pub const MI_INTR_VI: u32 = 1 << 3;
 pub const MI_INTR_PI: u32 = 1 << 4;
 pub const MI_INTR_DP: u32 = 1 << 5;
 
-/* write */
-const MI_CLR_SP: u32 = 1 << 0;
-const MI_SET_SP: u32 = 1 << 1;
-const MI_CLR_SI: u32 = 1 << 2;
-const MI_SET_SI: u32 = 1 << 3;
-const MI_CLR_AI: u32 = 1 << 4;
-const MI_SET_AI: u32 = 1 << 5;
-const MI_CLR_VI: u32 = 1 << 6;
-const MI_SET_VI: u32 = 1 << 7;
-const MI_CLR_PI: u32 = 1 << 8;
-const MI_SET_PI: u32 = 1 << 9;
-const MI_CLR_DP: u32 = 1 << 10;
-const MI_SET_DP: u32 = 1 << 11;
-
-/* mode read */
-const MI_INIT_MODE: u32 = 1 << 7;
-const MI_EBUS_MODE: u32 = 1 << 8;
-const MI_RDRAM_MODE: u32 = 1 << 9;
-
-/* mode write */
-const MI_CLR_INIT: u32 = 1 << 7;
-const MI_SET_INIT: u32 = 1 << 8;
-const MI_CLR_EBUS: u32 = 1 << 9;
-const MI_SET_EBUS: u32 = 1 << 10;
+const MI_INIT_LENGTH_MASK: u32 = 0x7F;
 const MI_CLR_DP_INTR: u32 = 1 << 11;
-const MI_CLR_RDRAM: u32 = 1 << 12;
-const MI_SET_RDRAM: u32 = 1 << 13;
-
-const MI_INIT_LENGTH_MASK: u32 = 0b1111111;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Mi {
-    pub regs: [u32; MI_REGS_COUNT as usize],
+    pub regs: [u32; MI_REGS_COUNT],
+}
+
+#[inline]
+fn apply_bit_pairs(dst: &mut u32, w: u32, pairs: &[(u32, u32, u32)]) {
+    for &(clr, set, flag) in pairs {
+        if w & clr != 0 {
+            *dst &= !flag;
+        }
+        if w & set != 0 {
+            *dst |= flag;
+        }
+    }
 }
 
 pub fn read_regs(
@@ -55,105 +39,66 @@ pub fn read_regs(
     _access_size: device::memory::AccessSize,
 ) -> u32 {
     device::cop0::add_cycles(device, 20);
-    device.mi.regs[((address & 0xFFFF) >> 2) as usize]
+    let reg = ((address & 0xFFFF) >> 2) as usize;
+    device.mi.regs.get(reg).copied().unwrap_or(0)
 }
 
 pub fn write_regs(device: &mut device::Device, address: u64, value: u32, mask: u32) {
-    let reg = (address & 0xFFFF) >> 2;
-    match reg as u32 {
-        MI_INIT_MODE_REG => update_init_mode(device, value),
-        MI_INTR_MASK_REG => update_intr_mask(device, value),
-        _ => device::memory::masked_write_32(&mut device.mi.regs[reg as usize], value, mask),
+    let reg = ((address & 0xFFFF) >> 2) as usize;
+    match reg {
+        MI_INIT_MODE_REG => {
+            let mode = &mut device.mi.regs[MI_INIT_MODE_REG];
+            *mode = (*mode & !MI_INIT_LENGTH_MASK) | (value & MI_INIT_LENGTH_MASK);
+            apply_bit_pairs(
+                mode,
+                value,
+                &[
+                    (1 << 7, 1 << 8, 1 << 7),   // init mode
+                    (1 << 9, 1 << 10, 1 << 8),  // ebus mode
+                    (1 << 12, 1 << 13, 1 << 9), // rdram mode
+                ],
+            );
+            if value & MI_CLR_DP_INTR != 0 {
+                clear_rcp_interrupt(device, MI_INTR_DP);
+            }
+        }
+        MI_INTR_MASK_REG => {
+            apply_bit_pairs(
+                &mut device.mi.regs[MI_INTR_MASK_REG],
+                value,
+                &[
+                    (1 << 0, 1 << 1, MI_INTR_SP),
+                    (1 << 2, 1 << 3, MI_INTR_SI),
+                    (1 << 4, 1 << 5, MI_INTR_AI),
+                    (1 << 6, 1 << 7, MI_INTR_VI),
+                    (1 << 8, 1 << 9, MI_INTR_PI),
+                    (1 << 10, 1 << 11, MI_INTR_DP),
+                ],
+            );
+        }
+        r if r < MI_REGS_COUNT => {
+            device::memory::masked_write_32(&mut device.mi.regs[r], value, mask);
+        }
+        _ => return,
     }
-
-    if device.mi.regs[MI_INTR_REG as usize] & device.mi.regs[MI_INTR_MASK_REG as usize] == 0 {
-        device.cpu.cop0.regs[device::cop0::COP0_CAUSE_REG as usize] &=
-            !device::cop0::COP0_CAUSE_IP2;
+    if device.mi.regs[MI_INTR_REG] & device.mi.regs[MI_INTR_MASK_REG] == 0 {
+        device.cpu.cop0.regs[device::cop0::COP0_CAUSE_REG] &= !device::cop0::COP0_CAUSE_IP2;
     }
-    device::exceptions::check_pending_interrupts(device)
-}
-
-fn update_init_mode(device: &mut device::Device, w: u32) {
-    device.mi.regs[MI_INIT_MODE_REG as usize] &= !MI_INIT_LENGTH_MASK;
-    device.mi.regs[MI_INIT_MODE_REG as usize] |= w & MI_INIT_LENGTH_MASK;
-
-    if w & MI_CLR_INIT != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] &= !MI_INIT_MODE
-    }
-    if w & MI_SET_INIT != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] |= MI_INIT_MODE
-    }
-    if w & MI_CLR_EBUS != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] &= !MI_EBUS_MODE
-    }
-    if w & MI_SET_EBUS != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] |= MI_EBUS_MODE
-    }
-    if w & MI_CLR_RDRAM != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] &= !MI_RDRAM_MODE
-    }
-    if w & MI_SET_RDRAM != 0 {
-        device.mi.regs[MI_INIT_MODE_REG as usize] |= MI_RDRAM_MODE
-    }
-
-    if w & MI_CLR_DP_INTR != 0 {
-        clear_rcp_interrupt(device, MI_INTR_DP)
-    }
-}
-
-fn update_intr_mask(device: &mut device::Device, w: u32) {
-    if w & MI_CLR_SP != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_SP
-    }
-    if w & MI_SET_SP != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_SP
-    }
-    if w & MI_CLR_SI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_SI
-    }
-    if w & MI_SET_SI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_SI
-    }
-    if w & MI_CLR_AI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_AI
-    }
-    if w & MI_SET_AI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_AI
-    }
-    if w & MI_CLR_VI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_VI
-    }
-    if w & MI_SET_VI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_VI
-    }
-    if w & MI_CLR_PI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_PI
-    }
-    if w & MI_SET_PI != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_PI
-    }
-    if w & MI_CLR_DP != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] &= !MI_INTR_DP
-    }
-    if w & MI_SET_DP != 0 {
-        device.mi.regs[MI_INTR_MASK_REG as usize] |= MI_INTR_DP
-    }
+    device::exceptions::check_pending_interrupts(device);
 }
 
 pub fn clear_rcp_interrupt(device: &mut device::Device, interrupt: u32) {
-    device.mi.regs[MI_INTR_REG as usize] &= !interrupt;
-
-    if device.mi.regs[MI_INTR_REG as usize] & device.mi.regs[MI_INTR_MASK_REG as usize] == 0 {
-        device.cpu.cop0.regs[device::cop0::COP0_CAUSE_REG as usize] &=
-            !device::cop0::COP0_CAUSE_IP2;
+    device.mi.regs[MI_INTR_REG] &= !interrupt;
+    if device.mi.regs[MI_INTR_REG] & device.mi.regs[MI_INTR_MASK_REG] == 0 {
+        device.cpu.cop0.regs[device::cop0::COP0_CAUSE_REG] &= !device::cop0::COP0_CAUSE_IP2;
     }
 }
 
 pub fn set_rcp_interrupt(device: &mut device::Device, interrupt: u32) {
-    device.mi.regs[MI_INTR_REG as usize] |= interrupt;
-    device::exceptions::check_pending_interrupts(device)
+    device.mi.regs[MI_INTR_REG] |= interrupt;
+    device::exceptions::check_pending_interrupts(device);
 }
 
 pub fn init(device: &mut device::Device) {
-    device.mi.regs[MI_VERSION_REG as usize] = 0x02020102
+    device.mi.regs[MI_VERSION_REG] = 0x0202_0102;
 }

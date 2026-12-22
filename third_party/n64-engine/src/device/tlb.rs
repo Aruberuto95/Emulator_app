@@ -1,12 +1,34 @@
 use crate::device;
 
-#[derive(Copy, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TlbLut {
-    pub address: u64,
-    pub cached: bool,
+const LUT_VALID: u32 = 1 << 31;
+const LUT_CACHED: u32 = 1 << 30;
+const LUT_PHYS_MASK: u32 = 0x1FFF_F000;
+const LUT_LEN: usize = 0x100000;
+
+/// Packed 32-bit TLB lookup entry (8 MiB total for R+W instead of 32 MiB).
+#[derive(Copy, Clone, Default)]
+pub struct TlbLut(pub u32);
+
+impl TlbLut {
+    #[inline]
+    fn encode(phys: u64, cached: bool) -> Self {
+        Self(LUT_VALID | if cached { LUT_CACHED } else { 0 } | (phys as u32 & LUT_PHYS_MASK))
+    }
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.0 & LUT_VALID != 0
+    }
+    #[inline]
+    pub fn is_cached(self) -> bool {
+        self.0 & LUT_CACHED != 0
+    }
+    #[inline]
+    pub fn phys_base(self) -> u64 {
+        (self.0 & LUT_PHYS_MASK) as u64
+    }
 }
 
-#[derive(Copy, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TlbEntry {
     pub mask: u64,
     pub vpn2: u64,
@@ -21,7 +43,6 @@ pub struct TlbEntry {
     pub c_odd: u8,
     pub d_odd: u8,
     pub v_odd: u8,
-
     pub start_even: u64,
     pub end_even: u64,
     pub phys_even: u64,
@@ -34,231 +55,191 @@ pub fn read(device: &mut device::Device, index: u64) {
     if index > 31 {
         return;
     }
-    device.cpu.cop0.regs[device::cop0::COP0_PAGEMASK_REG as usize] =
-        device.cpu.cop0.tlb_entries[index as usize].mask << 13;
-
-    device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] =
-        ((device.cpu.cop0.tlb_entries[index as usize].region as u64) << 62)
-            | (device.cpu.cop0.tlb_entries[index as usize].vpn2 << 13)
-            | (device.cpu.cop0.tlb_entries[index as usize].asid) as u64;
-
-    device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO0_REG as usize] =
-        (device.cpu.cop0.tlb_entries[index as usize].pfn_even << 6)
-            | (device.cpu.cop0.tlb_entries[index as usize].c_even << 3) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].d_even << 2) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].v_even << 1) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].g) as u64;
-
-    device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize] =
-        (device.cpu.cop0.tlb_entries[index as usize].pfn_odd << 6)
-            | (device.cpu.cop0.tlb_entries[index as usize].c_odd << 3) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].d_odd << 2) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].v_odd << 1) as u64
-            | (device.cpu.cop0.tlb_entries[index as usize].g) as u64
+    let e = &device.cpu.cop0.tlb_entries[index as usize];
+    let regs = &mut device.cpu.cop0.regs;
+    regs[device::cop0::COP0_PAGEMASK_REG] = e.mask << 13;
+    regs[device::cop0::COP0_ENTRYHI_REG] =
+        ((e.region as u64) << 62) | (e.vpn2 << 13) | e.asid as u64;
+    regs[device::cop0::COP0_ENTRYLO0_REG] =
+        (e.pfn_even << 6) | ((e.c_even as u64) << 3) | ((e.d_even as u64) << 2)
+            | ((e.v_even as u64) << 1) | e.g as u64;
+    regs[device::cop0::COP0_ENTRYLO1_REG] =
+        (e.pfn_odd << 6) | ((e.c_odd as u64) << 3) | ((e.d_odd as u64) << 2)
+            | ((e.v_odd as u64) << 1) | e.g as u64;
 }
 
 pub fn write(device: &mut device::Device, index: u64) {
     if index > 31 {
         return;
     }
-    tlb_unmap(device, index);
+    tlb_unmap(device, index as usize);
+    let regs = &device.cpu.cop0.regs;
+    let lo0 = regs[device::cop0::COP0_ENTRYLO0_REG];
+    let lo1 = regs[device::cop0::COP0_ENTRYLO1_REG];
+    let hi = regs[device::cop0::COP0_ENTRYHI_REG];
+    let mut mask = (regs[device::cop0::COP0_PAGEMASK_REG] >> 13) & 0xFFF;
+    mask &= 0b1010_1010_1010;
+    mask |= mask >> 1;
+    let vpn2 = ((hi >> 13) & 0x7FF_FFFF) & !mask;
+    let start_even = (vpn2 << 13) & 0xFFFF_FFFF;
+    let page_span = (mask << 12) + 0xFFF;
+    let end_even = start_even.saturating_add(page_span).min(0xFFFF_FFFF);
+    let start_odd = end_even.saturating_add(1).min(0xFFFF_FFFF);
+    let end_odd = start_odd.saturating_add(page_span).min(0xFFFF_FFFF);
 
-    device.cpu.cop0.tlb_entries[index as usize].g = (device.cpu.cop0.regs
-        [device::cop0::COP0_ENTRYLO0_REG as usize]
-        & device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize]
-        & 1) as u8;
+    let e = &mut device.cpu.cop0.tlb_entries[index as usize];
+    e.g = (lo0 & lo1 & 1) as u8;
+    e.pfn_even = (lo0 >> 6) & 0xF_FFFF;
+    e.pfn_odd = (lo1 >> 6) & 0xF_FFFF;
+    e.c_even = ((lo0 >> 3) & 7) as u8;
+    e.c_odd = ((lo1 >> 3) & 7) as u8;
+    e.d_even = ((lo0 >> 2) & 1) as u8;
+    e.d_odd = ((lo1 >> 2) & 1) as u8;
+    e.v_even = ((lo0 >> 1) & 1) as u8;
+    e.v_odd = ((lo1 >> 1) & 1) as u8;
+    e.asid = hi as u8;
+    e.mask = mask;
+    e.vpn2 = vpn2;
+    e.region = (hi >> 62) as u8;
+    e.start_even = start_even;
+    e.end_even = end_even;
+    e.phys_even = e.pfn_even << 12;
+    e.start_odd = start_odd;
+    e.end_odd = end_odd;
+    e.phys_odd = e.pfn_odd << 12;
 
-    device.cpu.cop0.tlb_entries[index as usize].pfn_even =
-        (device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO0_REG as usize] >> 6) & 0xFFFFF;
-    device.cpu.cop0.tlb_entries[index as usize].pfn_odd =
-        (device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize] >> 6) & 0xFFFFF;
-    device.cpu.cop0.tlb_entries[index as usize].c_even =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO0_REG as usize] >> 3) & 7) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].c_odd =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize] >> 3) & 7) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].d_even =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO0_REG as usize] >> 2) & 1) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].d_odd =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize] >> 2) & 1) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].v_even =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO0_REG as usize] >> 1) & 1) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].v_odd =
-        ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYLO1_REG as usize] >> 1) & 1) as u8;
-    device.cpu.cop0.tlb_entries[index as usize].asid =
-        device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] as u8;
-
-    device.cpu.cop0.tlb_entries[index as usize].mask =
-        (device.cpu.cop0.regs[device::cop0::COP0_PAGEMASK_REG as usize] >> 13) & 0xFFF;
-
-    device.cpu.cop0.tlb_entries[index as usize].vpn2 =
-        (device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] >> 13) & 0x7FFFFFF;
-
-    device.cpu.cop0.tlb_entries[index as usize].region =
-        (device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] >> 62) as u8;
-
-    device.cpu.cop0.tlb_entries[index as usize].mask &= 0b101010101010;
-    device.cpu.cop0.tlb_entries[index as usize].mask |=
-        device.cpu.cop0.tlb_entries[index as usize].mask >> 1;
-
-    device.cpu.cop0.tlb_entries[index as usize].vpn2 &=
-        !device.cpu.cop0.tlb_entries[index as usize].mask;
-
-    device.cpu.cop0.tlb_entries[index as usize].start_even =
-        (device.cpu.cop0.tlb_entries[index as usize].vpn2 << 13) & 0xFFFFFFFF;
-    device.cpu.cop0.tlb_entries[index as usize].end_even =
-        device.cpu.cop0.tlb_entries[index as usize].start_even
-            + (device.cpu.cop0.tlb_entries[index as usize].mask << 12)
-            + 0xFFF;
-    device.cpu.cop0.tlb_entries[index as usize].phys_even =
-        device.cpu.cop0.tlb_entries[index as usize].pfn_even << 12;
-
-    device.cpu.cop0.tlb_entries[index as usize].start_odd =
-        device.cpu.cop0.tlb_entries[index as usize].end_even + 1;
-    device.cpu.cop0.tlb_entries[index as usize].end_odd =
-        device.cpu.cop0.tlb_entries[index as usize].start_odd
-            + (device.cpu.cop0.tlb_entries[index as usize].mask << 12)
-            + 0xFFF;
-    device.cpu.cop0.tlb_entries[index as usize].phys_odd =
-        device.cpu.cop0.tlb_entries[index as usize].pfn_odd << 12;
-
-    tlb_map(device, index);
+    tlb_map(device, index as usize);
 }
 
 pub fn probe(device: &mut device::Device) {
-    device.cpu.cop0.regs[device::cop0::COP0_INDEX_REG as usize] = 0x80000000; // set probe failure
+    let hi = device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG];
+    let hi_vpn2 = (hi >> 13) & 0x7FF_FFFF;
+    let hi_region = (hi >> 62) as u8;
+    let hi_asid = hi as u8;
+    let mut result = 0x8000_0000;
     for (pos, e) in device.cpu.cop0.tlb_entries.iter().enumerate() {
-        if e.vpn2 & !e.mask
-            != ((device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] >> 13) & 0x7FFFFFF)
-                & !e.mask
-        {
+        if (e.vpn2 & !e.mask) != (hi_vpn2 & !e.mask) {
             continue;
         }
-        if e.region != (device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] >> 62) as u8 {
+        if e.region != hi_region || (e.g == 0 && e.asid != hi_asid) {
             continue;
         }
-        if e.g == 0 && e.asid != device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG as usize] as u8
-        {
-            continue;
-        }
-        device.cpu.cop0.regs[device::cop0::COP0_INDEX_REG as usize] = pos as u64;
+        result = pos as u64;
         break;
     }
+    device.cpu.cop0.regs[device::cop0::COP0_INDEX_REG] = result;
 }
 
-fn tlb_unmap(device: &mut device::Device, index: u64) {
-    let e = &device.cpu.cop0.tlb_entries[index as usize];
-
-    if e.v_even != 0 {
-        let mut i = e.start_even;
-        while i < e.end_even {
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].address = 0;
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].cached = false;
-            i += 0x1000
-        }
-        if e.d_even != 0 {
-            let mut i = e.start_even;
-            while i < e.end_even {
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].address = 0;
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].cached = false;
-                i += 0x1000
-            }
-        }
+fn unmap_half(lut_r: &mut [TlbLut; LUT_LEN], lut_w: &mut [TlbLut; LUT_LEN], start: u64, end: u64, v: u8, d: u8) {
+    if v == 0 || start >= end || end > 0xFFFF_FFFF {
+        return;
     }
-
-    if e.v_odd != 0 {
-        let mut i = e.start_odd;
-        while i < e.end_odd {
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].address = 0;
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].cached = false;
-            i += 0x1000
-        }
-        if e.d_odd != 0 {
-            let mut i = e.start_odd;
-            while i < e.end_odd {
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].address = 0;
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].cached = false;
-                i += 0x1000
+    let first = (start >> 12) as usize;
+    let last = ((end >> 12) as usize).min(LUT_LEN - 1);
+    for page in first..=last {
+        if !(0x80000..=0xBFFFF).contains(&page) {
+            lut_r[page] = TlbLut(0);
+            if d != 0 {
+                lut_w[page] = TlbLut(0);
             }
         }
     }
 }
 
-fn tlb_map(device: &mut device::Device, index: u64) {
-    let e = &device.cpu.cop0.tlb_entries[index as usize];
-
-    if e.v_even != 0
-        && e.start_even < e.end_even
-        && !(e.start_even >= 0x80000000 && e.end_even < 0xC0000000)
-        && e.phys_even < 0x20000000
-    {
-        let mut i = e.start_even;
-        while i < e.end_even {
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].address =
-                0x80000000 | (e.phys_even + (i - e.start_even) + 0xFFF);
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].cached = e.c_even != 2;
-            i += 0x1000
-        }
-        if e.d_even != 0 {
-            let mut i = e.start_even;
-            while i < e.end_even {
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].address =
-                    0x80000000 | (e.phys_even + (i - e.start_even) + 0xFFF);
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].cached = e.c_even != 2;
-                i += 0x1000
-            }
-        }
+fn map_half(
+    lut_r: &mut [TlbLut; LUT_LEN],
+    lut_w: &mut [TlbLut; LUT_LEN],
+    start: u64,
+    end: u64,
+    phys: u64,
+    v: u8,
+    d: u8,
+    c: u8,
+) {
+    if v == 0 || start >= end || phys >= 0x2000_0000 || (0x8000_0000..0xC000_0000).contains(&start) {
+        return;
     }
-
-    if e.v_odd != 0
-        && e.start_odd < e.end_odd
-        && !(e.start_odd >= 0x80000000 && e.end_odd < 0xC0000000)
-        && e.phys_odd < 0x20000000
-    {
-        let mut i = e.start_odd;
-        while i < e.end_odd {
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].address =
-                0x80000000 | (e.phys_odd + (i - e.start_odd) + 0xFFF);
-            device.cpu.cop0.tlb_lut_r[(i >> 12) as usize].cached = e.c_odd != 2;
-            i += 0x1000
+    let cached = c != 2;
+    let first = (start >> 12) as usize;
+    let last = ((end >> 12) as usize).min(LUT_LEN - 1);
+    for (step, page) in (first..=last).enumerate() {
+        if (0x80000..=0xBFFFF).contains(&page) {
+            continue;
         }
-        if e.d_odd != 0 {
-            let mut i = e.start_odd;
-            while i < e.end_odd {
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].address =
-                    0x80000000 | (e.phys_odd + (i - e.start_odd) + 0xFFF);
-                device.cpu.cop0.tlb_lut_w[(i >> 12) as usize].cached = e.c_odd != 2;
-                i += 0x1000
-            }
+        let target = phys.wrapping_add((step as u64) << 12);
+        if target >= 0x2000_0000 {
+            break;
+        }
+        let entry = TlbLut::encode(target, cached);
+        lut_r[page] = entry;
+        if d != 0 {
+            lut_w[page] = entry;
         }
     }
 }
 
+fn tlb_unmap(device: &mut device::Device, index: usize) {
+    let e = device.cpu.cop0.tlb_entries[index];
+    let cop0 = &mut device.cpu.cop0;
+    unmap_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_even, e.end_even, e.v_even, e.d_even);
+    unmap_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_odd, e.end_odd, e.v_odd, e.d_odd);
+}
+
+fn tlb_map(device: &mut device::Device, index: usize) {
+    let current_asid = device.cpu.cop0.regs[device::cop0::COP0_ENTRYHI_REG] as u8;
+    let e = device.cpu.cop0.tlb_entries[index];
+    if e.g == 0 && e.asid != current_asid {
+        return;
+    }
+    let cop0 = &mut device.cpu.cop0;
+    map_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_even, e.end_even, e.phys_even, e.v_even, e.d_even, e.c_even);
+    map_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_odd, e.end_odd, e.phys_odd, e.v_odd, e.d_odd, e.c_odd);
+}
+
+/// Swap ASID-scoped LUT entries when EntryHi.ASID changes without flushing global pages.
+pub fn on_asid_change(device: &mut device::Device, old_asid: u8, new_asid: u8) {
+    if old_asid == new_asid {
+        return;
+    }
+    for i in 0..32 {
+        let e = device.cpu.cop0.tlb_entries[i];
+        if e.g == 0 && e.asid == old_asid {
+            tlb_unmap(device, i);
+        }
+    }
+    for i in 0..32 {
+        let e = device.cpu.cop0.tlb_entries[i];
+        if e.g == 0 && e.asid == new_asid {
+            let cop0 = &mut device.cpu.cop0;
+            map_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_even, e.end_even, e.phys_even, e.v_even, e.d_even, e.c_even);
+            map_half(&mut cop0.tlb_lut_r, &mut cop0.tlb_lut_w, e.start_odd, e.end_odd, e.phys_odd, e.v_odd, e.d_odd, e.c_odd);
+        }
+    }
+}
+
+pub fn rebuild_luts(device: &mut device::Device) {
+    device.cpu.cop0.tlb_lut_r.fill(TlbLut(0));
+    device.cpu.cop0.tlb_lut_w.fill(TlbLut(0));
+    for i in 0..32 {
+        tlb_map(device, i);
+    }
+}
+
+#[inline]
 pub fn get_physical_address(
     device: &mut device::Device,
-    mut address: u64,
+    address: u64,
     access_type: device::memory::AccessType,
 ) -> (u64, bool, bool) {
-    address &= 0xffffffff;
-
-    if access_type == device::memory::AccessType::Write {
-        if device.cpu.cop0.tlb_lut_w[(address >> 12) as usize].address != 0 {
-            return (
-                (device.cpu.cop0.tlb_lut_w[(address >> 12) as usize].address & 0x1FFFF000)
-                    | (address & 0xFFF),
-                device.cpu.cop0.tlb_lut_w[(address >> 12) as usize].cached,
-                false,
-            );
-        }
-    } else if device.cpu.cop0.tlb_lut_r[(address >> 12) as usize].address != 0 {
-        return (
-            (device.cpu.cop0.tlb_lut_r[(address >> 12) as usize].address & 0x1FFFF000)
-                | (address & 0xFFF),
-            device.cpu.cop0.tlb_lut_r[(address >> 12) as usize].cached,
-            false,
-        );
+    let page = ((address as u32) >> 12) as usize;
+    let entry = if access_type == device::memory::AccessType::Write {
+        device.cpu.cop0.tlb_lut_w[page]
+    } else {
+        device.cpu.cop0.tlb_lut_r[page]
+    };
+    if entry.is_valid() {
+        return (entry.phys_base() | (address & 0xFFF), entry.is_cached(), false);
     }
-
     device::exceptions::tlb_miss_exception(device, address, access_type);
-
     (0, false, true)
 }

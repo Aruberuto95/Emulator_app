@@ -35,16 +35,9 @@ de un compilador de shaders durante la construcción o de descargas al jugar.
 - `cpp/renderer.cpp` valida los segmentos FFI, decodifica listas RDP incrementales
   y sincroniza las escrituras de GPU antes de exponer la interrupción DP. La
   configuración de Volk es idéntica en C y C++ para preservar su ABI en Windows.
-- `snapshot.rs` guarda CPU, RAM, cachés, RSP, periféricos, RNG, audio y frame. El
-  adaptador C++ conserva comandos de estado, TMEM, RAM de cobertura, comandos
-  pendientes y contadores de ruido VI/RDP. Se restauran comandos, nunca punteros
-  o objetos Vulkan. Las pequeñas extensiones al código MIT exponen exclusivamente
-  dichos contadores y la sincronización de escrituras de TMEM.
-- `battery.rs` conserva EEPROM, SRAM/Flash y los cuatro Controller Pak en un
-  contenedor con checksum. Admite importar los formatos crudos de cartucho.
-  La escritura atómica y el confinamiento de rutas pertenecen a `core/src/rom.rs`.
-- Se retiraron los módulos no conectados de VRU y Transfer Pak y el limitador
-  temporal de Gopher64: el frontend del proyecto ya posee un planificador.
+- `snapshot.rs` guarda CPU, RAM, cachés, RSP, periféricos, RNG (`xorshift64*`), audio y frame en `N64STATE` v2, omitiendo tablas derivadas (LUTs TLB empaquetadas a `u32`, instrucciones RSP decodificadas y tablas constantes vectoriales). El adaptador C++ conserva comandos de estado, TMEM, RAM de cobertura, comandos pendientes y contadores de ruido VI/RDP; reutiliza el renderer en `load_state` tras validar el snapshot y difiere la espera de `SyncFull` hasta la interrupción DP. Las pequeñas extensiones al código MIT exponen exclusivamente dichos contadores y la sincronización de escrituras de TMEM.
+- `battery.rs` conserva EEPROM, SRAM/Flash y los cuatro Controller Pak en un contenedor `N64SAVE1` con checksum, manteniendo lectura compatible de contenedores `N64SAVE1` heredados y formatos crudos. La escritura atómica y el confinamiento de rutas pertenecen a `core/src/rom.rs`.
+- Se retiraron los módulos no comerciales/no conectados (VRU, Transfer Pak, SC64/`fatfs`, IS-Viewer, `rand_chacha` y restos `aarch64`) y el limitador temporal de Gopher64.
 
 ## Actualización
 

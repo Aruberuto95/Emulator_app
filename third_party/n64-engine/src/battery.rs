@@ -1,13 +1,31 @@
 //! A single atomic cartridge file includes EEPROM, SRAM/Flash and controller
-//! paks. Legacy raw cartridge saves remain readable; no memory is discarded.
-use crate::MAX_BATTERY_BYTES;
+//! paks. Legacy N64SAVE1 containers and raw cartridge saves remain readable.
 use crate::{
     snapshot::validate_saves,
-    storage::{SaveTypes, Saves},
-    Engine,
+    storage::{Save, SaveTypes, Saves},
+    Engine, MAX_BATTERY_BYTES,
 };
 use sha2::{Digest, Sha256};
+
 const MAGIC: &[u8; 8] = b"N64SAVE1";
+
+// Previous N64SAVE1 layout retained only for backward-compatible loading.
+#[derive(serde::Deserialize)]
+struct LegacyRomSave {
+    _data: std::collections::HashMap<u32, u8>,
+    _written: bool,
+}
+#[derive(serde::Deserialize)]
+struct LegacySaves {
+    eeprom: Save,
+    sram: Save,
+    flash: Save,
+    mempak: Save,
+    _sdcard: Save,
+    _romsave: LegacyRomSave,
+    _write_to_disk: bool,
+}
+
 impl Engine {
     pub fn battery_data(&self) -> Result<Vec<u8>, String> {
         let payload =
@@ -23,38 +41,41 @@ impl Engine {
     }
     pub fn battery_dirty(&self) -> bool {
         let s = &self.device.ui.storage.saves;
-        s.eeprom.written
-            || s.sram.written
-            || s.flash.written
-            || s.mempak.written
-            || s.sdcard.written
-            || s.romsave.written
+        s.eeprom.written || s.sram.written || s.flash.written || s.mempak.written
     }
     pub fn battery_clean(&mut self) {
         let s = &mut self.device.ui.storage.saves;
-        for save in [
-            &mut s.eeprom,
-            &mut s.sram,
-            &mut s.flash,
-            &mut s.mempak,
-            &mut s.sdcard,
-        ] {
+        for save in [&mut s.eeprom, &mut s.sram, &mut s.flash, &mut s.mempak] {
             save.written = false;
         }
-        s.romsave.written = false;
     }
     pub fn load_battery(&mut self, bytes: &[u8]) -> Result<(), String> {
         let mut next = Saves::default();
         if bytes.len() >= 40 && bytes.len() <= MAX_BATTERY_BYTES && &bytes[..8] == MAGIC {
-            if bytes[8..40] != Sha256::digest(&bytes[40..])[..] {
+            let payload = &bytes[40..];
+            if bytes[8..40] != Sha256::digest(payload)[..] {
                 return Err("Corrupt N64 battery checksum".into());
             }
-            let (saved, tail) =
-                postcard::take_from_bytes(&bytes[40..]).map_err(|e| e.to_string())?;
-            if !tail.is_empty() {
-                return Err("Trailing N64 battery data".into());
+            if let Ok((saved, tail)) = postcard::take_from_bytes::<Saves>(payload)
+                && tail.is_empty()
+            {
+                next = saved;
+            } else {
+                let (legacy, tail) =
+                    postcard::take_from_bytes::<LegacySaves>(payload).map_err(|e| e.to_string())?;
+                if !tail.is_empty() {
+                    return Err("Trailing N64 battery data".into());
+                }
+                if legacy._sdcard.data.len() > 64 * 1024 * 1024 {
+                    return Err("Invalid N64 save-memory size".into());
+                }
+                next = Saves {
+                    eeprom: legacy.eeprom,
+                    sram: legacy.sram,
+                    flash: legacy.flash,
+                    mempak: legacy.mempak,
+                };
             }
-            next = saved;
         } else {
             let types = &self.device.ui.storage.save_type;
             if (bytes.len() == 512 && types.contains(&SaveTypes::Eeprom4k))

@@ -10,11 +10,18 @@ mod snapshot;
 mod storage;
 mod ui;
 
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
 pub struct Engine {
     device: Box<device::Device>,
-    frame: bridge::ffi::VideoFrame,
+    rom_digest: [u8; 32],
+    frame_width: u32,
+    frame_height: u32,
+    pixels: Vec<u32>,
     accessories: [Accessory; 4],
 }
+
 /// Keep Rust guest faults inside Rust; unwinding through the C++ ABI is invalid.
 fn guest_boundary<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).map_err(|payload| {
@@ -26,25 +33,30 @@ fn guest_boundary<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T,
         format!("N64 emulation stopped: {detail}")
     })?
 }
+
 impl Engine {
     pub fn new(rom: Vec<u8>, output_hz: u32) -> Result<Self, String> {
-        guest_boundary(|| Self::initialize(rom, output_hz))
+        guest_boundary(|| {
+            if rom.len() < 4096
+                || rom.len() > 64 * 1024 * 1024
+                || rom.len() % 4 != 0
+                || rom.get(..4) != Some(&[0x80, 0x37, 0x12, 0x40])
+            {
+                return Err("Invalid normalized N64 ROM".into());
+            }
+            let rom_digest: [u8; 32] = Sha256::digest(&rom).into();
+            Self::initialize(Arc::from(rom), rom_digest, output_hz)
+        })
     }
-    fn initialize(rom: Vec<u8>, output_hz: u32) -> Result<Self, String> {
-        if rom.len() < 4096
-            || rom.len() > 64 * 1024 * 1024
-            || rom.len() % 4 != 0
-            || rom.get(..4) != Some(&[0x80, 0x37, 0x12, 0x40])
-        {
-            return Err("Invalid normalized N64 ROM".into());
-        }
+
+    fn initialize(rom: Arc<[u8]>, rom_digest: [u8; 32], output_hz: u32) -> Result<Self, String> {
         if !std::is_x86_feature_detected!("sse4.1") || !std::is_x86_feature_detected!("ssse3") {
             return Err("N64 currently requires an x86-64 CPU with SSE4.1 and SSSE3".into());
         }
         let mut d = Box::new(device::Device::new());
         d.ui.output_hz = output_hz.clamp(8000, 384000);
         device::cart::rom::init(&mut d, rom);
-        d.ui.storage.save_type = storage::get_save_type(&d.cart.rom, &d.ui.game_id);
+        d.ui.storage.save_type = storage::get_save_type(&d.cart.rom, &d.ui.game_id)?;
         device::rdram::init(&mut d);
         // SAFETY: aligned RDRAM allocation never moves/resizes while this renderer
         // lives. Ui is the first Device field and destroys it before RDRAM drops.
@@ -60,21 +72,22 @@ impl Engine {
         device::cpu::init(&mut d);
         Ok(Self {
             device: d,
+            rom_digest,
+            frame_width: 320,
+            frame_height: 240,
+            pixels: vec![0xff000000; 320 * 240],
             accessories: [Accessory::Auto; 4],
-            frame: bridge::ffi::VideoFrame {
-                width: 320,
-                height: 240,
-                pixels: vec![0xff000000; 320 * 240],
-            },
         })
     }
+
     pub fn tick(&mut self, render: bool) -> Result<(), String> {
         guest_boundary(|| self.tick_inner(render))
     }
+
     fn tick_inner(&mut self, render: bool) -> Result<(), String> {
         let d = &mut self.device;
         d.ui.samples.clear();
-        let count = d.cpu.cop0.regs[device::cop0::COP0_COUNT_REG as usize];
+        let count = d.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
         // Boot may not have programmed VI yet. A bounded CPU slice prevents a
         // malformed guest from blocking the frontend forever before first VI.
         let budget = if d.vi.delay == 0 {
@@ -86,37 +99,55 @@ impl Engine {
         if let Some(error) = d.ui.error.take() {
             return Err(error);
         }
-        let frame =
+        let dims = d
+            .ui
+            .renderer
+            .pin_mut()
+            .scanout(render, &mut self.pixels)
+            .map_err(|e| e.to_string())?;
+        if dims.needed != 0 {
+            let needed = dims.needed as usize;
+            if needed > 2048 * 2048 {
+                return Err("Invalid N64 scanout dimensions".into());
+            }
+            self.pixels.resize(needed, 0);
             d.ui.renderer
                 .pin_mut()
-                .scanout(render)
+                .copy_scanout(&mut self.pixels)
                 .map_err(|e| e.to_string())?;
-        if frame.width != 0 && frame.height != 0 {
-            self.frame = frame;
+        }
+        if dims.width != 0 && dims.height != 0 {
+            self.frame_width = dims.width;
+            self.frame_height = dims.height;
+            self.pixels.truncate(dims.width as usize * dims.height as usize);
         }
         Ok(())
     }
+
     pub fn pixels(&self) -> &[u32] {
-        &self.frame.pixels
+        &self.pixels
     }
     pub fn rom_len(&self) -> u64 {
         self.device.cart.rom.len() as u64
     }
     pub fn reset(&mut self) -> Result<(), String> {
-        let mut next = Self::new(self.device.cart.rom.clone(), self.device.ui.output_hz)?;
-        next.accessories = self.accessories;
-        next.device.ui.controllers = self.device.ui.controllers;
-        device::pif::connect_pif_channels(&mut next.device);
-        next.apply_accessories();
-        std::mem::swap(
-            &mut next.device.ui.storage.saves,
-            &mut self.device.ui.storage.saves,
-        );
-        *self = next;
-        Ok(())
+        guest_boundary(|| {
+            let rom = Arc::clone(&self.device.cart.rom);
+            let mut next = Self::initialize(rom, self.rom_digest, self.device.ui.output_hz)?;
+            next.accessories = self.accessories;
+            next.device.ui.controllers = self.device.ui.controllers;
+            device::pif::connect_pif_channels(&mut next.device);
+            next.apply_accessories();
+            std::mem::swap(
+                &mut next.device.ui.storage.saves,
+                &mut self.device.ui.storage.saves,
+            );
+            *self = next;
+            Ok(())
+        })
     }
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.frame.width, self.frame.height)
+        (self.frame_width, self.frame_height)
     }
     pub fn audio(&self) -> &[i16] {
         &self.device.ui.samples
@@ -134,7 +165,7 @@ impl Engine {
         }
     }
     pub fn cycles(&self) -> u64 {
-        self.device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG as usize]
+        self.device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG]
     }
     pub fn vi_count(&self) -> u64 {
         self.device.vi.vi_counter
@@ -148,11 +179,16 @@ impl Engine {
         }
         let changed = self.device.ui.controllers[channel] != connected;
         self.device.ui.controllers[channel] = connected;
-        self.device.ui.input[channel] =
-            if connected {
-                u32::from_ne_bytes([(buttons >> 8) as u8, (buttons & 0xff) as u8,
-                    x.clamp(-80, 80) as u8, y.clamp(-80, 80) as u8])
-            } else { 0 };
+        self.device.ui.input[channel] = if connected {
+            u32::from_ne_bytes([
+                (buttons >> 8) as u8,
+                (buttons & 0xff) as u8,
+                x.clamp(-80, 80) as u8,
+                y.clamp(-80, 80) as u8,
+            ])
+        } else {
+            0
+        };
         if changed {
             device::pif::connect_pif_channels(&mut self.device);
             self.apply_accessories();
@@ -167,14 +203,17 @@ impl Engine {
     }
 
     pub fn rumble(&self, channel: usize) -> bool {
-        channel < 4 && self.device.ui.controllers[channel]
+        channel < 4
+            && self.device.ui.controllers[channel]
             && self.device.ui.rumble[channel].get() != 0
     }
 
     fn apply_accessories(&mut self) {
         use device::controller::{PakHandler, PakType};
         for (index, preference) in self.accessories.iter().enumerate() {
-            let kind = if !self.device.ui.controllers[index] { PakType::None } else {
+            let kind = if !self.device.ui.controllers[index] {
+                PakType::None
+            } else {
                 match preference {
                     Accessory::Auto => device::pif::get_default_handler(&self.device).pak_type,
                     Accessory::None => PakType::None,
@@ -185,7 +224,6 @@ impl Engine {
             let channel = &mut self.device.pif.channels[index];
             if channel.pak_handler.map(|p| p.pak_type) != (kind != PakType::None).then_some(kind) {
                 channel.pak_handler = PakHandler::for_type(kind);
-                channel.change_pak = PakType::None;
                 self.device.ui.rumble[index].set(0);
             }
         }
@@ -208,38 +246,51 @@ mod controller_tests {
             engine.set_accessory(port, Accessory::RumblePak);
         }
         engine.load_state(&snapshot).unwrap();
-        // The snapshot restores guest connections; the chosen host accessory
-        // must still be applied when the frontend reconnects physical devices.
         for port in 0..4 {
             engine.set_input(port, 0, 0, 0, true);
-            assert!(engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::RumblePak);
+            assert!(
+                engine.device.pif.channels[port].pak_handler.unwrap().pak_type
+                    == PakType::RumblePak
+            );
         }
         let battery = engine.battery_data().unwrap();
         engine.reset().unwrap();
         assert_eq!(engine.battery_data().unwrap(), battery);
         for port in 0..4 {
             assert!(engine.device.ui.controllers[port]);
-            assert!(engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::RumblePak);
+            assert!(
+                engine.device.pif.channels[port].pak_handler.unwrap().pak_type
+                    == PakType::RumblePak
+            );
             assert!(!engine.rumble(port));
         }
     }
 
     #[test]
     fn late_connections_accessory_changes_and_disconnects_are_consistent() {
-        // Controller routing does not require a GPU; use the real PIF and host
-        // adapter with an empty scanout to keep this regression portable in CI.
         let mut engine = Engine {
             device: Box::new(device::Device::new()),
-            frame: bridge::ffi::VideoFrame { width: 0, height: 0, pixels: vec![] },
+            rom_digest: [0; 32],
+            frame_width: 0,
+            frame_height: 0,
+            pixels: vec![],
             accessories: [Accessory::Auto; 4],
         };
         device::pif::init(&mut engine.device);
         for port in 0..4 {
             engine.set_input(port, 0x8000, 127, -128, true);
-            assert!(engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::MemPak);
-            assert_eq!(engine.device.ui.input[port].to_ne_bytes(), [0x80, 0, 80, (-80i8) as u8]);
+            assert!(
+                engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::MemPak
+            );
+            assert_eq!(
+                engine.device.ui.input[port].to_ne_bytes(),
+                [0x80, 0, 80, (-80i8) as u8]
+            );
             engine.set_accessory(port, Accessory::RumblePak);
-            assert!(engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::RumblePak);
+            assert!(
+                engine.device.pif.channels[port].pak_handler.unwrap().pak_type
+                    == PakType::RumblePak
+            );
             engine.device.ui.rumble[port].set(1);
             assert!(engine.rumble(port));
             engine.set_accessory(port, Accessory::None);
@@ -250,11 +301,15 @@ mod controller_tests {
             assert!(engine.device.pif.channels[port].pak_handler.is_none());
             assert_eq!(engine.device.ui.input[port], 0);
             engine.set_input(port, 0, 0, 0, true);
-            assert!(engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::MemPak);
+            assert!(
+                engine.device.pif.channels[port].pak_handler.unwrap().pak_type == PakType::MemPak
+            );
         }
         engine.device.ui.game_id = "NCT".into();
         engine.set_accessory(0, Accessory::Auto);
-        assert!(engine.device.pif.channels[0].pak_handler.unwrap().pak_type == PakType::RumblePak);
+        assert!(
+            engine.device.pif.channels[0].pak_handler.unwrap().pak_type == PakType::RumblePak
+        );
         engine.set_input(4, 0xffff, 80, 80, true);
         engine.set_accessory(4, Accessory::None);
         assert!(!engine.rumble(4));

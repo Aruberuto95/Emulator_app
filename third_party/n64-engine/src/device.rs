@@ -1,18 +1,8 @@
 #![allow(non_camel_case_types)]
 #![allow(improper_ctypes)]
 
-#[cfg(target_arch = "aarch64")]
-#[derive(Copy, Clone)]
-#[allow(dead_code)]
-pub struct __m128i(std::arch::aarch64::int64x2_t);
-#[cfg(target_arch = "aarch64")]
-include!(concat!(env!("OUT_DIR"), "/simd_bindings.rs"));
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
-use rand_chacha::rand_core::SeedableRng;
-
 use crate::ui;
+use std::arch::x86_64::*;
 
 pub mod ai;
 pub mod cache;
@@ -26,7 +16,6 @@ pub mod cpu_instructions;
 pub mod events;
 pub mod exceptions;
 pub mod fpu_instructions;
-pub mod is_viewer;
 pub mod memory;
 pub mod mi;
 pub mod pi;
@@ -45,11 +34,10 @@ pub mod vi;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Device {
+    // Keep Ui first so the native Vulkan renderer drops before RDRAM frees.
     #[serde(skip, default = "ui::Ui::default")]
     pub ui: ui::Ui,
     pub byte_swap: usize,
-    pub save_state: bool,
-    pub load_state: bool,
     pub cpu: cpu::Cpu,
     pub pif: pif::Pif,
     pub cart: cart::Cart,
@@ -63,79 +51,54 @@ pub struct Device {
     pub ai: ai::Ai,
     pub si: si::Si,
     pub ri: ri::Ri,
-    pub rng: rand_chacha::ChaCha8Rng,
+    pub rng: u64,
 }
 
+/// Deterministic xorshift64* replacing rand_chacha for SI/PI interrupt jitter.
+#[inline]
+pub fn next_rng(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+#[inline]
 pub fn zero_m128i() -> __m128i {
     unsafe { _mm_setzero_si128() }
 }
 
 impl Device {
     pub fn new() -> Device {
-        let mut byte_swap: usize = 0;
-        let test: [u8; 4] = [1, 2, 3, 4];
-        // if the host computer is little endian, that means the RDRAM will be stored as little endian
-        // when accessing bytes in RDRAM, we need to swap them by XORing with the byte_swap value (3)
-        if u32::from_le_bytes(test) == u32::from_ne_bytes(test) {
-            byte_swap = 3;
-        }
+        let byte_swap = usize::from(cfg!(target_endian = "little")) * 3;
+        let zero = zero_m128i();
         Device {
             ui: ui::Ui::new(),
             byte_swap,
-            save_state: false,
-            load_state: false,
             cpu: cpu::Cpu {
                 cop0: cop0::Cop0 {
-                    regs: [0; cop0::COP0_REGS_COUNT as usize],
-                    reg_write_masks: [0; cop0::COP0_REGS_COUNT as usize],
+                    regs: [0; cop0::COP0_REGS_COUNT],
+                    reg_write_masks: [0; cop0::COP0_REGS_COUNT],
                     reg_latch: 0,
                     is_event: false,
                     pending_compare_interrupt: false,
                     instrs: [cop0::reserved; 32],
                     instrs2: [cop0::reserved; 32],
-                    tlb_lut_w: vec![
-                        tlb::TlbLut {
-                            address: 0,
-                            cached: false,
-                        };
-                        0x100000
-                    ],
-                    tlb_lut_r: vec![
-                        tlb::TlbLut {
-                            address: 0,
-                            cached: false,
-                        };
-                        0x100000
-                    ],
-                    tlb_entries: [tlb::TlbEntry {
-                        mask: 0,
-                        vpn2: 0,
-                        region: 0,
-                        g: 0,
-                        asid: 0,
-                        pfn_even: 0,
-                        c_even: 0,
-                        d_even: 0,
-                        v_even: 0,
-                        pfn_odd: 0,
-                        c_odd: 0,
-                        d_odd: 0,
-                        v_odd: 0,
-                        start_even: 0,
-                        end_even: 0,
-                        phys_even: 0,
-                        start_odd: 0,
-                        end_odd: 0,
-                        phys_odd: 0,
-                    }; 32],
+                    tlb_lut_w: crate::savestates::default_tlb_lut(),
+                    tlb_lut_r: crate::savestates::default_tlb_lut(),
+                    tlb_entries: [tlb::TlbEntry::default(); 32],
                 },
                 cop1: cop1::Cop1 {
                     fcr0: 0,
                     fcr31: 0,
-                    //#[cfg(target_arch = "x86_64")]
-                    //flush_mode: 0,
-                    fgr32: [[0; 4]; 32],
-                    fgr64: [[0; 8]; 32],
+                    flush_mode: 2,
+                    fgr32: [0; 32],
+                    fgr64: [0; 32],
                     instrs: [cop1::reserved; 32],
                     b_instrs: [cop1::reserved; 4],
                     s_instrs: [cop1::reserved; 64],
@@ -156,7 +119,6 @@ impl Device {
                 pc: 0xBFC00000,
                 pc_phys: 0,
                 llbit: false,
-                overclock: false,
                 lo: 0,
                 hi: 0,
                 running: false,
@@ -173,32 +135,15 @@ impl Device {
             pif: pif::Pif {
                 rom: [0; 1984],
                 ram: [0; 64],
-                channels: [pif::PifChannel {
-                    tx: None,
-                    tx_buf: None,
-                    rx: None,
-                    rx_buf: None,
-                    process: None,
-                    pak_handler: None,
-                    change_pak: controller::PakType::None,
-                }; 5],
+                channels: [pif::PifChannel::default(); 5],
             },
             cart: cart::Cart {
-                rom: Vec::new(),
-                is_viewer_buffer: vec![0; 0xFFFF],
+                rom: std::sync::Arc::from([]),
                 pal: false,
                 latch: 0,
                 cic_seed: 0,
                 rtc_timestamp: 0,
                 rtc: cart::AfRtc { control: 0x0200 },
-                sc64: cart::sc64::Sc64 {
-                    regs: [0; cart::sc64::SC64_REGS_COUNT as usize],
-                    regs_locked: true,
-                    cfg: [0; cart::sc64::SC64_CFG_COUNT as usize],
-                    sector: 0,
-                    buffer: vec![0; 8192],
-                    writeback_sector: vec![0; 256],
-                },
                 flashram: cart::sram::Flashram {
                     status: 0,
                     erase_page: 0,
@@ -208,41 +153,20 @@ impl Device {
                 },
             },
             memory: memory::Memory {
-                fast_read: vec![unmapped::read_mem_fast; 0x2000],
-                memory_map_read: vec![unmapped::read_mem; 0x2000],
-                memory_map_write: vec![unmapped::write_mem; 0x2000],
-                icache: vec![
-                    cache::ICache {
-                        valid: false,
-                        index: 0,
-                        tag: 0,
-                        words: [0; 8],
-                        instruction: [cop0::reserved; 8],
-                    };
-                    512
-                ],
-                dcache: vec![
-                    cache::DCache {
-                        valid: false,
-                        dirty: false,
-                        tag: 0,
-                        index: 0,
-                        words: [0; 4],
-                    };
-                    512
-                ],
+                fast_read: crate::savestates::default_memory_read_fast(),
+                memory_map_read: crate::savestates::default_memory_read(),
+                memory_map_write: crate::savestates::default_memory_write(),
+                icache: vec![cache::ICache::default(); 512],
+                dcache: vec![cache::DCache::default(); 512],
             },
             rdram: rdram::Rdram {
                 mem: crate::ram::AlignedRam::default(),
                 size: 0x800000,
-                regs: [[0; rdram::RDRAM_REGS_COUNT as usize]; 4],
+                regs: [[0; rdram::RDRAM_REGS_COUNT]; 4],
             },
             rsp: rsp_interface::Rsp {
                 cpu: rsp_cpu::Cpu {
-                    instructions: [rsp_cpu::Instructions {
-                        func: rsp_su_instructions::reserved,
-                        opcode: 0,
-                    }; 0x1000 / 4],
+                    instructions: crate::savestates::default_rsp_instructions(),
                     last_instruction_type: rsp_cpu::InstructionType::Su,
                     instruction_type: rsp_cpu::InstructionType::Su,
                     pipeline_full: false,
@@ -256,21 +180,18 @@ impl Device {
                     sync_point: false,
                     cycle_counter: 0,
                     gpr: [0; 32],
-                    vpr: unsafe { [_mm_setzero_si128(); 32] },
-                    reciprocals: [0; 512],
-                    inverse_square_roots: [0; 512],
+                    vpr: [zero; 32],
                     divdp: false,
                     divin: 0,
                     divout: 0,
-                    shuffle: unsafe { [_mm_setzero_si128(); 16] },
-                    vcol: unsafe { _mm_setzero_si128() },
-                    vcoh: unsafe { _mm_setzero_si128() },
-                    vccl: unsafe { _mm_setzero_si128() },
-                    vcch: unsafe { _mm_setzero_si128() },
-                    vce: unsafe { _mm_setzero_si128() },
-                    accl: unsafe { _mm_setzero_si128() },
-                    accm: unsafe { _mm_setzero_si128() },
-                    acch: unsafe { _mm_setzero_si128() },
+                    vcol: zero,
+                    vcoh: zero,
+                    vccl: zero,
+                    vcch: zero,
+                    vce: zero,
+                    accl: zero,
+                    accm: zero,
+                    acch: zero,
                     special_instrs: [rsp_su_instructions::reserved; 64],
                     regimm_instrs: [rsp_su_instructions::reserved; 32],
                     cop0_instrs: [rsp_su_instructions::reserved; 32],
@@ -280,51 +201,42 @@ impl Device {
                     instrs: [rsp_su_instructions::reserved; 64],
                     vec_instrs: [rsp_vu_instructions::reserved; 64],
                 },
-                regs: [0; rsp_interface::SP_REGS_COUNT as usize],
-                regs2: [0; rsp_interface::SP_REGS2_COUNT as usize],
+                regs: [0; rsp_interface::SP_REGS_COUNT],
+                regs2: [0; rsp_interface::SP_REGS2_COUNT],
                 mem: [0; 0x2000],
                 last_status_value: 0,
                 run_after_dma: false,
-                fifo: [rsp_interface::RspDma {
-                    dir: rsp_interface::DmaDir::None,
-                    length: 0,
-                    memaddr: 0,
-                    dramaddr: 0,
-                }; 2],
+                fifo: [rsp_interface::RspDma::default(); 2],
             },
             rdp: rdp::Rdp {
-                regs_dpc: [0; rdp::DPC_REGS_COUNT as usize],
-                regs_dps: [0; rdp::DPS_REGS_COUNT as usize],
+                regs_dpc: [0; rdp::DPC_REGS_COUNT],
+                regs_dps: [0; rdp::DPS_REGS_COUNT],
                 wait_frozen: false,
                 last_status_value: 0,
             },
             mi: mi::Mi {
-                regs: [0; mi::MI_REGS_COUNT as usize],
+                regs: [0; mi::MI_REGS_COUNT],
             },
             pi: pi::Pi {
-                regs: [0; pi::PI_REGS_COUNT as usize],
+                regs: [0; pi::PI_REGS_COUNT],
             },
             ai: ai::Ai {
-                regs: [0; ai::AI_REGS_COUNT as usize],
+                regs: [0; ai::AI_REGS_COUNT],
                 last_read: 0,
                 freq: 33600,
                 delayed_carry: false,
-                fifo: [ai::AiDma {
-                    address: 0,
-                    length: 0,
-                    duration: 0,
-                }; 2],
+                fifo: [ai::AiDma::default(); 2],
             },
             si: si::Si {
-                regs: [0; si::SI_REGS_COUNT as usize],
+                regs: [0; si::SI_REGS_COUNT],
                 dma_dir: si::DmaDir::None,
             },
             ri: ri::Ri {
-                regs: [0; ri::RI_REGS_COUNT as usize],
+                regs: [0; ri::RI_REGS_COUNT],
                 ram_init: false,
             },
             vi: vi::Vi {
-                regs: [0; vi::VI_REGS_COUNT as usize],
+                regs: [0; vi::VI_REGS_COUNT],
                 clock: 0,
                 field: 0,
                 delay: 0,
@@ -334,11 +246,7 @@ impl Device {
                 internal_frame_counter: 0,
                 frame_time: 0.0,
             },
-            rng: set_rng(),
+            rng: 0x9e37_79b9_7f4a_7c15,
         }
     }
-}
-
-fn set_rng() -> rand_chacha::ChaCha8Rng {
-    rand_chacha::ChaCha8Rng::seed_from_u64(0)
 }
