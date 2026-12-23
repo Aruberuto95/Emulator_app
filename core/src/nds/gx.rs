@@ -4,7 +4,9 @@
 
 use crate::nds::mmu::{VramManager, VRAM_BANK_CHUNKS};
 use crate::snapshot::{snap_capped_vec, snap_fixed_vec, Snap, Visitor};
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 const fn build_param_count_lut() -> [i8; 256] {
     let mut lut = [-1i8; 256];
@@ -89,7 +91,6 @@ const FB_PIXELS: usize = 256 * 192;
 const EDGE_EPS: f32 = 1e-4;
 const MAX_TEX_CACHE_PIXELS: usize = 256 * 256;
 const MAX_TEX_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TEX_CACHE_ENTRIES: usize = 512;
 const INV_31: f32 = 1.0 / 31.0;
 const INV_255: f32 = 1.0 / 255.0;
 
@@ -104,14 +105,150 @@ const IDENTITY: Mtx = [
 
 #[inline]
 fn mtx_mul(a: &Mtx, b: &Mtx) -> Mtx {
-    let mut out = [[0.0f32; 4]; 4];
-    for r in 0..4 {
+    let b0 = b[0];
+    let b1 = b[1];
+    let b2 = b[2];
+    let b3 = b[3];
+    std::array::from_fn(|r| {
         let ar = a[r];
-        for c in 0..4 {
-            out[r][c] = ar[0] * b[0][c] + ar[1] * b[1][c] + ar[2] * b[2][c] + ar[3] * b[3][c];
+        let a0 = ar[0];
+        let a1 = ar[1];
+        let a2 = ar[2];
+        let a3 = ar[3];
+        [
+            a0 * b0[0] + a1 * b1[0] + a2 * b2[0] + a3 * b3[0],
+            a0 * b0[1] + a1 * b1[1] + a2 * b2[1] + a3 * b3[1],
+            a0 * b0[2] + a1 * b1[2] + a2 * b2[2] + a3 * b3[2],
+            a0 * b0[3] + a1 * b1[3] + a2 * b2[3] + a3 * b3[3],
+        ]
+    })
+}
+
+/// Multiply an affine 4x3 matrix (implicit column 3 = `[0, 0, 0, 1]`) by `b`.
+#[inline]
+fn mtx_mul_4x3(a: &[[f32; 3]; 4], b: &Mtx) -> Mtx {
+    let b0 = b[0];
+    let b1 = b[1];
+    let b2 = b[2];
+    let b3 = b[3];
+    [
+        [
+            a[0][0] * b0[0] + a[0][1] * b1[0] + a[0][2] * b2[0],
+            a[0][0] * b0[1] + a[0][1] * b1[1] + a[0][2] * b2[1],
+            a[0][0] * b0[2] + a[0][1] * b1[2] + a[0][2] * b2[2],
+            a[0][0] * b0[3] + a[0][1] * b1[3] + a[0][2] * b2[3],
+        ],
+        [
+            a[1][0] * b0[0] + a[1][1] * b1[0] + a[1][2] * b2[0],
+            a[1][0] * b0[1] + a[1][1] * b1[1] + a[1][2] * b2[1],
+            a[1][0] * b0[2] + a[1][1] * b1[2] + a[1][2] * b2[2],
+            a[1][0] * b0[3] + a[1][1] * b1[3] + a[1][2] * b2[3],
+        ],
+        [
+            a[2][0] * b0[0] + a[2][1] * b1[0] + a[2][2] * b2[0],
+            a[2][0] * b0[1] + a[2][1] * b1[1] + a[2][2] * b2[1],
+            a[2][0] * b0[2] + a[2][1] * b1[2] + a[2][2] * b2[2],
+            a[2][0] * b0[3] + a[2][1] * b1[3] + a[2][2] * b2[3],
+        ],
+        [
+            a[3][0] * b0[0] + a[3][1] * b1[0] + a[3][2] * b2[0] + b3[0],
+            a[3][0] * b0[1] + a[3][1] * b1[1] + a[3][2] * b2[1] + b3[1],
+            a[3][0] * b0[2] + a[3][1] * b1[2] + a[3][2] * b2[2] + b3[2],
+            a[3][0] * b0[3] + a[3][1] * b1[3] + a[3][2] * b2[3] + b3[3],
+        ],
+    ]
+}
+
+/// Multiply a 3x3 matrix (implicit row 3 / col 3 = identity) by `b`.
+#[inline]
+fn mtx_mul_3x3(a: &[[f32; 3]; 3], b: &Mtx) -> Mtx {
+    let b0 = b[0];
+    let b1 = b[1];
+    let b2 = b[2];
+    [
+        [
+            a[0][0] * b0[0] + a[0][1] * b1[0] + a[0][2] * b2[0],
+            a[0][0] * b0[1] + a[0][1] * b1[1] + a[0][2] * b2[1],
+            a[0][0] * b0[2] + a[0][1] * b1[2] + a[0][2] * b2[2],
+            a[0][0] * b0[3] + a[0][1] * b1[3] + a[0][2] * b2[3],
+        ],
+        [
+            a[1][0] * b0[0] + a[1][1] * b1[0] + a[1][2] * b2[0],
+            a[1][0] * b0[1] + a[1][1] * b1[1] + a[1][2] * b2[1],
+            a[1][0] * b0[2] + a[1][1] * b1[2] + a[1][2] * b2[2],
+            a[1][0] * b0[3] + a[1][1] * b1[3] + a[1][2] * b2[3],
+        ],
+        [
+            a[2][0] * b0[0] + a[2][1] * b1[0] + a[2][2] * b2[0],
+            a[2][0] * b0[1] + a[2][1] * b1[1] + a[2][2] * b2[1],
+            a[2][0] * b0[2] + a[2][1] * b1[2] + a[2][2] * b2[2],
+            a[2][0] * b0[3] + a[2][1] * b1[3] + a[2][2] * b2[3],
+        ],
+        b[3],
+    ]
+}
+
+#[inline]
+fn load_mtx4x4(p: &[u32]) -> Mtx {
+    if p.len() >= 16 {
+        [
+            [fx32(p[0]), fx32(p[1]), fx32(p[2]), fx32(p[3])],
+            [fx32(p[4]), fx32(p[5]), fx32(p[6]), fx32(p[7])],
+            [fx32(p[8]), fx32(p[9]), fx32(p[10]), fx32(p[11])],
+            [fx32(p[12]), fx32(p[13]), fx32(p[14]), fx32(p[15])],
+        ]
+    } else {
+        let mut m = IDENTITY;
+        for (i, &w) in p.iter().enumerate() {
+            m[i / 4][i % 4] = fx32(w);
         }
+        m
     }
-    out
+}
+
+#[inline]
+fn load_mtx4x3(p: &[u32]) -> [[f32; 3]; 4] {
+    if p.len() >= 12 {
+        [
+            [fx32(p[0]), fx32(p[1]), fx32(p[2])],
+            [fx32(p[3]), fx32(p[4]), fx32(p[5])],
+            [fx32(p[6]), fx32(p[7]), fx32(p[8])],
+            [fx32(p[9]), fx32(p[10]), fx32(p[11])],
+        ]
+    } else {
+        let mut m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+        for (i, &w) in p.iter().enumerate() {
+            m[i / 3][i % 3] = fx32(w);
+        }
+        m
+    }
+}
+
+#[inline]
+fn load_mtx3x3(p: &[u32]) -> [[f32; 3]; 3] {
+    if p.len() >= 9 {
+        [
+            [fx32(p[0]), fx32(p[1]), fx32(p[2])],
+            [fx32(p[3]), fx32(p[4]), fx32(p[5])],
+            [fx32(p[6]), fx32(p[7]), fx32(p[8])],
+        ]
+    } else {
+        let mut m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (i, &w) in p.iter().enumerate() {
+            m[i / 3][i % 3] = fx32(w);
+        }
+        m
+    }
+}
+
+#[inline(always)]
+fn mtx4x3_to_mtx(m: &[[f32; 3]; 4]) -> Mtx {
+    [
+        [m[0][0], m[0][1], m[0][2], 0.0],
+        [m[1][0], m[1][1], m[1][2], 0.0],
+        [m[2][0], m[2][1], m[2][2], 0.0],
+        [m[3][0], m[3][1], m[3][2], 1.0],
+    ]
 }
 
 #[inline(always)]
@@ -456,9 +593,17 @@ fn unpack_texel_alpha(t: u32) -> u32 {
     (t >> 15) & 0x1F
 }
 
+/// Exact rounded division by 31 for all `x in 0..=961` (`a * b` with `a, b <= 31`).
+#[inline(always)]
+fn div31_round(x: u32) -> u32 {
+    debug_assert!(x <= 961);
+    let t = x + 16;
+    (t + (t >> 5)) >> 5
+}
+
 #[inline(always)]
 fn mod5(a: u32, b: u32) -> u32 {
-    (a * b + 15) / 31
+    div31_round(a * b)
 }
 
 #[inline(always)]
@@ -554,23 +699,39 @@ impl<'a> TrackingTexView<'a> {
     }
 }
 
-struct TexCacheEntry {
+const TEX_CACHE_SETS: usize = 128;
+const TEX_CACHE_WAYS: usize = 4;
+const TEX_CACHE_SLOTS: usize = TEX_CACHE_SETS * TEX_CACHE_WAYS;
+const TEX_CACHE_EMPTY_KEY: u64 = u64::MAX;
+
+#[inline(always)]
+fn tex_cache_set_base(key: u64) -> usize {
+    (((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize) * TEX_CACHE_WAYS
+}
+
+#[derive(Default)]
+struct TexCacheSlot {
     texels: Vec<u32>,
     img_chunks: [u32; 4],
     pal_chunks: [u8; 6],
     last_used: u64,
+    frame_id: u64,
 }
 
-/// Bounded (4 MB / 512-entry) decoded texture cache with exact 4 KiB chunk invalidation.
+/// Bounded (4 MB / 512-slot 4-way set-associative) decoded texture cache
+/// with exact 4 KiB chunk invalidation and zero-hash-map lookups.
 struct TexDecodeCache {
     controls: [u8; 7],
     versions: [u64; 7],
     img_src: [u8; 4],
     pal_src: [u8; 6],
     chunk_versions: [[u32; VRAM_BANK_CHUNKS]; 7],
-    entries: HashMap<u64, TexCacheEntry>,
+    keys: [u64; TEX_CACHE_SLOTS],
+    slots: Vec<TexCacheSlot>,
+    occupied: usize,
     total_bytes: usize,
     tick: u64,
+    frame_id: u64,
 }
 
 impl Default for TexDecodeCache {
@@ -581,16 +742,44 @@ impl Default for TexDecodeCache {
             img_src: [0xFF; 4],
             pal_src: [0xFF; 6],
             chunk_versions: [[0; VRAM_BANK_CHUNKS]; 7],
-            entries: HashMap::new(),
+            keys: [TEX_CACHE_EMPTY_KEY; TEX_CACHE_SLOTS],
+            slots: Vec::new(),
+            occupied: 0,
             total_bytes: 0,
             tick: 0,
+            frame_id: 1,
         }
     }
 }
 
 impl TexDecodeCache {
+    #[inline]
+    fn ensure_slots(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(TEX_CACHE_SLOTS, TexCacheSlot::default);
+        }
+    }
+
+    #[inline(always)]
+    fn begin_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1);
+        if self.frame_id == 0 {
+            self.frame_id = 1;
+            for slot in &mut self.slots {
+                slot.frame_id = 0;
+            }
+        }
+    }
+
     fn clear(&mut self) {
-        self.entries.clear();
+        if self.occupied > 0 {
+            self.keys.fill(TEX_CACHE_EMPTY_KEY);
+            for slot in &mut self.slots {
+                slot.texels.clear();
+                slot.frame_id = 0;
+            }
+            self.occupied = 0;
+        }
         self.total_bytes = 0;
         self.img_src = [0xFF; 4];
         self.pal_src = [0xFF; 6];
@@ -599,11 +788,25 @@ impl TexDecodeCache {
         self.chunk_versions = [[0; VRAM_BANK_CHUNKS]; 7];
     }
 
+    #[inline(always)]
+    fn texels_at(&self, slot_idx: usize) -> &[u32] {
+        &self.slots[slot_idx].texels
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: u64) -> bool {
+        if self.occupied == 0 || self.slots.is_empty() {
+            return false;
+        }
+        let base = tex_cache_set_base(key);
+        self.keys[base..base + TEX_CACHE_WAYS].contains(&key)
+    }
+
     fn sync_source(&mut self, meta: &TexSourceMeta<'_>) {
         if self.controls == meta.controls && self.versions == meta.versions {
             return;
         }
-        if !self.entries.is_empty() {
+        if self.occupied > 0 && !self.slots.is_empty() {
             let mut dirty_img = [0u32; 4];
             let mut dirty_pal = [0u8; 6];
             let mut any_dirty = false;
@@ -659,7 +862,11 @@ impl TexDecodeCache {
 
             if any_dirty {
                 let mut freed = 0usize;
-                self.entries.retain(|_, e| {
+                for i in 0..TEX_CACHE_SLOTS {
+                    if self.keys[i] == TEX_CACHE_EMPTY_KEY {
+                        continue;
+                    }
+                    let e = &mut self.slots[i];
                     let hit_img = (e.img_chunks[0] & dirty_img[0])
                         | (e.img_chunks[1] & dirty_img[1])
                         | (e.img_chunks[2] & dirty_img[2])
@@ -672,11 +879,12 @@ impl TexDecodeCache {
                         | (e.pal_chunks[5] & dirty_pal[5]);
                     if hit_img != 0 || hit_pal != 0 {
                         freed += e.texels.len() * 4;
-                        false
-                    } else {
-                        true
+                        e.texels.clear();
+                        e.frame_id = 0;
+                        self.keys[i] = TEX_CACHE_EMPTY_KEY;
+                        self.occupied -= 1;
                     }
-                });
+                }
                 self.total_bytes = self.total_bytes.saturating_sub(freed);
             }
         }
@@ -690,13 +898,13 @@ impl TexDecodeCache {
         }
     }
 
-    fn get_or_decode(
+    fn get_or_decode_slot(
         &mut self,
         vram: &TextureView<'_>,
         spec: &TexSpec,
         tex: u32,
         pal: u32,
-    ) -> Option<&[u32]> {
+    ) -> Option<u16> {
         let count = (spec.w as usize) * (spec.h as usize);
         if spec.fmt == 0 || count > MAX_TEX_CACHE_PIXELS {
             return None;
@@ -704,40 +912,102 @@ impl TexDecodeCache {
         let key = u64::from(tex & 0x3FF0_FFFF) | (u64::from(pal) << 32);
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        let cur_frame = self.frame_id;
+        let base = tex_cache_set_base(key);
 
-        if self.entries.contains_key(&key) {
-            let entry = self.entries.get_mut(&key)?;
-            entry.last_used = tick;
-            return Some(&entry.texels);
-        }
-
-        let need_bytes = count * 4;
-        while !self.entries.is_empty()
-            && (self.total_bytes + need_bytes > MAX_TEX_CACHE_BYTES
-                || self.entries.len() >= MAX_TEX_CACHE_ENTRIES)
-        {
-            if let Some(&victim_key) =
-                self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k)
-            {
-                if let Some(removed) = self.entries.remove(&victim_key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.texels.len() * 4);
+        if self.occupied > 0 {
+            let set_keys = &self.keys[base..base + TEX_CACHE_WAYS];
+            for way in 0..TEX_CACHE_WAYS {
+                if set_keys[way] == key {
+                    let idx = base + way;
+                    let slot = &mut self.slots[idx];
+                    slot.last_used = tick;
+                    slot.frame_id = cur_frame;
+                    return Some(idx as u16);
                 }
-            } else {
-                break;
             }
         }
 
+        self.ensure_slots();
+        // Pick an empty way, or the least-recently-used way not pinned by this frame.
+        let mut victim = None;
+        let mut oldest_tick = u64::MAX;
+        for way in 0..TEX_CACHE_WAYS {
+            let idx = base + way;
+            if self.keys[idx] == TEX_CACHE_EMPTY_KEY {
+                victim = Some(idx);
+                break;
+            }
+            let slot = &self.slots[idx];
+            if slot.frame_id != cur_frame && slot.last_used < oldest_tick {
+                oldest_tick = slot.last_used;
+                victim = Some(idx);
+            }
+        }
+        let victim = victim?;
+
+        let need_bytes = count * 4;
+        let victim_bytes = if self.keys[victim] != TEX_CACHE_EMPTY_KEY {
+            self.slots[victim].texels.len() * 4
+        } else {
+            0
+        };
+        let mut projected_bytes = self.total_bytes.saturating_sub(victim_bytes);
+        while projected_bytes + need_bytes > MAX_TEX_CACHE_BYTES {
+            let mut evict = None;
+            let mut evict_tick = u64::MAX;
+            for i in 0..TEX_CACHE_SLOTS {
+                if i == victim || self.keys[i] == TEX_CACHE_EMPTY_KEY {
+                    continue;
+                }
+                let s = &self.slots[i];
+                if s.frame_id != cur_frame && s.last_used < evict_tick {
+                    evict_tick = s.last_used;
+                    evict = Some(i);
+                }
+            }
+            if let Some(ev) = evict {
+                let freed = self.slots[ev].texels.len() * 4;
+                self.slots[ev].texels.clear();
+                self.slots[ev].frame_id = 0;
+                self.keys[ev] = TEX_CACHE_EMPTY_KEY;
+                self.occupied -= 1;
+                self.total_bytes = self.total_bytes.saturating_sub(freed);
+                projected_bytes = projected_bytes.saturating_sub(freed);
+            } else {
+                // Every remaining slot is pinned by this frame; leave cache untouched and fall back.
+                return None;
+            }
+        }
+
+        let was_empty = self.keys[victim] == TEX_CACHE_EMPTY_KEY;
         let mut tracker = TrackingTexView::new(vram);
-        let mut texels = vec![0u32; count];
-        spec.decode_tracked(&mut tracker, &mut texels);
-        self.total_bytes += need_bytes;
-        let entry = self.entries.entry(key).or_insert(TexCacheEntry {
-            texels,
-            img_chunks: tracker.img_chunks,
-            pal_chunks: tracker.pal_chunks,
-            last_used: tick,
-        });
-        Some(&entry.texels)
+        let slot = &mut self.slots[victim];
+        slot.texels.clear();
+        slot.texels.resize(count, 0);
+        spec.decode_tracked(&mut tracker, &mut slot.texels);
+        slot.img_chunks = tracker.img_chunks;
+        slot.pal_chunks = tracker.pal_chunks;
+        slot.last_used = tick;
+        slot.frame_id = cur_frame;
+        self.keys[victim] = key;
+        if was_empty {
+            self.occupied += 1;
+        }
+        self.total_bytes = projected_bytes + need_bytes;
+        Some(victim as u16)
+    }
+
+    #[cfg(test)]
+    fn get_or_decode(
+        &mut self,
+        vram: &TextureView<'_>,
+        spec: &TexSpec,
+        tex: u32,
+        pal: u32,
+    ) -> Option<&[u32]> {
+        let idx = self.get_or_decode_slot(vram, spec, tex, pal)? as usize;
+        Some(self.texels_at(idx))
     }
 }
 
@@ -780,6 +1050,11 @@ impl TexSpec {
             color0_clear: tex & (1 << 29) != 0,
             blocks_per_row: ((w as u32) / 4).max(1),
         }
+    }
+
+    #[inline(always)]
+    fn is_repeat(&self) -> bool {
+        matches!((self.wrap_s, self.wrap_t), (WrapMode::Repeat, WrapMode::Repeat))
     }
 
     #[inline(always)]
@@ -1115,6 +1390,8 @@ pub struct Gx3d {
     tris_pool: Vec<Tri>,
     opaque_order: Vec<usize>,
     trans_order: Vec<(f32, usize)>,
+    shared: Arc<BandShared>,
+    band_pool: Option<BandPool>,
     cur_uv: [f32; 2],
     pub teximage: u32,
     pltt_base: u32,
@@ -1138,6 +1415,7 @@ pub struct Gx3d {
     spe_rgb: [f32; 3],
     emi_rgb: [f32; 3],
     light_rgb: [[f32; 3]; 4],
+    neg_light_vec: [[f32; 3]; 4],
     neg_half_vec: [[f32; 3]; 4],
     shininess_f32: [f32; 128],
     poly_attr: u32,
@@ -1158,7 +1436,6 @@ pub struct Gx3d {
     front_job: Option<RasterJob>,
     back_job: Option<RasterJob>,
     snap_pool: Option<TexSnapshot>,
-    tex_cache: TexDecodeCache,
     trans_id: Vec<u8>,
     texgen_off: bool,
     flat_light: bool,
@@ -1191,11 +1468,13 @@ impl Default for Gx3d {
             color: 0x7FFF,
             last_vtx: [0.0; 3],
             prim: 0,
-            verts: Vec::new(),
+            verts: Vec::with_capacity(130),
             tris: Vec::new(),
             tris_pool: Vec::new(),
             opaque_order: Vec::new(),
             trans_order: Vec::new(),
+            shared: Arc::new(BandShared::default()),
+            band_pool: None,
             cur_uv: [0.0; 2],
             teximage: 0,
             pltt_base: 0,
@@ -1217,6 +1496,7 @@ impl Default for Gx3d {
             spe_rgb: [0.0; 3],
             emi_rgb: [0.0; 3],
             light_rgb: [[0.0; 3]; 4],
+            neg_light_vec: [[0.0; 3]; 4],
             neg_half_vec: [[0.0, 0.0, 1.0]; 4],
             shininess_f32: [0.0; 128],
             poly_attr: 0,
@@ -1234,7 +1514,6 @@ impl Default for Gx3d {
             front_job: None,
             back_job: None,
             snap_pool: None,
-            tex_cache: TexDecodeCache::default(),
             trans_id: vec![NO_TRANS_ID; FB_PIXELS],
             texgen_off: std::env::var_os("GX_NO_TEXGEN").is_some(),
             flat_light: std::env::var_os("GX_FLAT_LIGHT").is_some(),
@@ -1284,6 +1563,7 @@ impl Gx3d {
     #[inline]
     fn set_light_vec(&mut self, idx: usize, lv: [f32; 3]) {
         self.light_vec[idx] = lv;
+        self.neg_light_vec[idx] = [-lv[0], -lv[1], -lv[2]];
         let h = [lv[0], lv[1], lv[2] - 1.0];
         let inv_hm = 1.0 / (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt().max(1e-6);
         self.neg_half_vec[idx] = [-h[0] * inv_hm, -h[1] * inv_hm, -h[2] * inv_hm];
@@ -1337,16 +1617,18 @@ impl Gx3d {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn vec_dir(&self, v: [f32; 3]) -> [f32; 3] {
+        let [v0, v1, v2] = [self.vec[0], self.vec[1], self.vec[2]];
+        let [x, y, z] = v;
         [
-            v[0] * self.vec[0][0] + v[1] * self.vec[1][0] + v[2] * self.vec[2][0],
-            v[0] * self.vec[0][1] + v[1] * self.vec[1][1] + v[2] * self.vec[2][1],
-            v[0] * self.vec[0][2] + v[1] * self.vec[1][2] + v[2] * self.vec[2][2],
+            x * v0[0] + y * v1[0] + z * v2[0],
+            x * v0[1] + y * v1[1] + z * v2[1],
+            x * v0[2] + y * v1[2] + z * v2[2],
         ]
     }
 
-    #[inline]
+    #[inline(always)]
     fn refresh_clip(&mut self) {
         if self.clip_dirty {
             self.clip = mtx_mul(&self.pos, &self.proj);
@@ -1354,16 +1636,118 @@ impl Gx3d {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn transform_clip(&mut self, x: f32, y: f32, z: f32) -> [f32; 4] {
         self.refresh_clip();
-        let c = &self.clip;
+        let [c0, c1, c2, c3] = self.clip;
         [
-            x * c[0][0] + y * c[1][0] + z * c[2][0] + c[3][0],
-            x * c[0][1] + y * c[1][1] + z * c[2][1] + c[3][1],
-            x * c[0][2] + y * c[1][2] + z * c[2][2] + c[3][2],
-            x * c[0][3] + y * c[1][3] + z * c[2][3] + c[3][3],
+            x * c0[0] + y * c1[0] + z * c2[0] + c3[0],
+            x * c0[1] + y * c1[1] + z * c2[1] + c3[1],
+            x * c0[2] + y * c1[2] + z * c2[2] + c3[2],
+            x * c0[3] + y * c1[3] + z * c2[3] + c3[3],
         ]
+    }
+
+    #[inline(always)]
+    fn exec_color(&mut self, w: u32) {
+        self.color = (w as u16) & 0x7FFF;
+    }
+
+    #[inline(always)]
+    fn exec_normal(&mut self, w: u32) {
+        if self.flat_light {
+            self.color = self.dif_amb as u16 & 0x7FFF;
+            return;
+        }
+        let light_mask = self.poly_attr_active & 0xF;
+        let ns = [s10n(w, 0), s10n(w, 10), s10n(w, 20)];
+        if light_mask == 0 {
+            self.color = (self.spe_emi >> 16) as u16 & 0x7FFF;
+        } else {
+            let n = self.vec_dir(ns);
+            let dif = self.dif_rgb;
+            let amb = self.amb_rgb;
+            let spe = self.spe_rgb;
+            let use_shiny = self.spe_emi & 0x8000 != 0;
+            let mut acc = self.emi_rgb;
+            let mut mask = light_mask;
+            while mask != 0 {
+                let l = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let lc = self.light_rgb[l];
+                let nlv = self.neg_light_vec[l];
+                let nh = self.neg_half_vec[l];
+                let dl = (nlv[0] * n[0] + nlv[1] * n[1] + nlv[2] * n[2]).max(0.0);
+                let hd = (nh[0] * n[0] + nh[1] * n[1] + nh[2] * n[2]).max(0.0);
+                let mut sl = (2.0 * hd * hd - 1.0).max(0.0);
+                if use_shiny {
+                    let idx = (sl * 127.0).min(127.0) as usize;
+                    sl = self.shininess_f32[idx];
+                }
+                acc[0] += (dif[0] * dl + amb[0] + spe[0] * sl) * lc[0];
+                acc[1] += (dif[1] * dl + amb[1] + spe[1] * sl) * lc[1];
+                acc[2] += (dif[2] * dl + amb[2] + spe[2] * sl) * lc[2];
+            }
+            self.color = quant5(acc[0]) | (quant5(acc[1]) << 5) | (quant5(acc[2]) << 10);
+        }
+        // Texgen mode 2: normal source.
+        if (self.teximage >> 30) & 3 == 2 && !self.texgen_off {
+            let m = &self.tex_mtx;
+            self.cur_uv = [
+                ns[0] * m[0][0] + ns[1] * m[1][0] + ns[2] * m[2][0] + m[3][0] * (1.0 / 16.0),
+                ns[0] * m[0][1] + ns[1] * m[1][1] + ns[2] * m[2][1] + m[3][1] * (1.0 / 16.0),
+            ];
+        }
+    }
+
+    #[inline(always)]
+    fn exec_texcoord(&mut self, w: u32) {
+        let s = (w as u16 as i16) as f32 * (1.0 / 16.0);
+        let t = ((w >> 16) as u16 as i16) as f32 * (1.0 / 16.0);
+        self.cur_uv = if (self.teximage >> 30) & 3 == 1 && !self.texgen_off {
+            let m = &self.tex_mtx;
+            [
+                s * m[0][0] + t * m[1][0] + (m[2][0] + m[3][0]) * (1.0 / 16.0),
+                s * m[0][1] + t * m[1][1] + (m[2][1] + m[3][1]) * (1.0 / 16.0),
+            ]
+        } else {
+            [s, t]
+        };
+    }
+
+    #[inline(always)]
+    fn exec_vtx16(&mut self, w0: u32, w1: u32) {
+        self.vertex(fx16(w0 as u16), fx16((w0 >> 16) as u16), fx16(w1 as u16));
+    }
+
+    #[inline(always)]
+    fn exec_vtx10(&mut self, w: u32) {
+        self.vertex(fx10(w), fx10(w >> 10), fx10(w >> 20));
+    }
+
+    #[inline(always)]
+    fn exec_vtx_xy(&mut self, w: u32) {
+        self.vertex(fx16(w as u16), fx16((w >> 16) as u16), self.last_vtx[2]);
+    }
+
+    #[inline(always)]
+    fn exec_vtx_xz(&mut self, w: u32) {
+        self.vertex(fx16(w as u16), self.last_vtx[1], fx16((w >> 16) as u16));
+    }
+
+    #[inline(always)]
+    fn exec_vtx_yz(&mut self, w: u32) {
+        self.vertex(self.last_vtx[0], fx16(w as u16), fx16((w >> 16) as u16));
+    }
+
+    #[inline(always)]
+    fn exec_vtx_diff(&mut self, w: u32) {
+        let d = |sh: u32| (((w >> sh) & 0x3FF) as i32) << 22 >> 22;
+        self.vertex(
+            self.last_vtx[0] + d(0) as f32 * (1.0 / 4096.0),
+            self.last_vtx[1] + d(10) as f32 * (1.0 / 4096.0),
+            self.last_vtx[2] + d(20) as f32 * (1.0 / 4096.0),
+        );
     }
 
     fn exec_box_test(&mut self, p: &[u32]) {
@@ -1455,10 +1839,7 @@ impl Gx3d {
                 }
             }
             0x16 | 0x18 => {
-                let mut m = IDENTITY;
-                for (i, &w) in p.iter().take(16).enumerate() {
-                    m[i / 4][i % 4] = fx32(w);
-                }
+                let m = load_mtx4x4(p);
                 if cmd == 0x16 {
                     *self.cur() = m;
                     if self.mtx_mode == 2 {
@@ -1468,26 +1849,28 @@ impl Gx3d {
                     self.mult(m);
                 }
             }
-            0x17 | 0x19 => {
-                let mut m = IDENTITY;
-                for (i, &w) in p.iter().take(12).enumerate() {
-                    m[i / 3][i % 3] = fx32(w);
+            0x17 => {
+                let m = mtx4x3_to_mtx(&load_mtx4x3(p));
+                *self.cur() = m;
+                if self.mtx_mode == 2 {
+                    self.vec = m;
                 }
-                if cmd == 0x17 {
-                    *self.cur() = m;
-                    if self.mtx_mode == 2 {
-                        self.vec = m;
-                    }
-                } else {
-                    self.mult(m);
+            }
+            0x19 => {
+                let m = load_mtx4x3(p);
+                let cur = self.cur();
+                *cur = mtx_mul_4x3(&m, cur);
+                if self.mtx_mode == 2 {
+                    self.vec = mtx_mul_4x3(&m, &self.vec);
                 }
             }
             0x1A => {
-                let mut m = IDENTITY;
-                for (i, &w) in p.iter().take(9).enumerate() {
-                    m[i / 3][i % 3] = fx32(w);
+                let m = load_mtx3x3(p);
+                let cur = self.cur();
+                *cur = mtx_mul_3x3(&m, cur);
+                if self.mtx_mode == 2 {
+                    self.vec = mtx_mul_3x3(&m, &self.vec);
                 }
-                self.mult(m);
             }
             0x1B => {
                 let sx = fx32(p.first().copied().unwrap_or(0x1000));
@@ -1528,97 +1911,15 @@ impl Gx3d {
                     }
                 }
             }
-            0x20 => self.color = (p.first().copied().unwrap_or(0) as u16) & 0x7FFF,
-            0x21 => {
-                let w = p.first().copied().unwrap_or(0);
-                if self.flat_light {
-                    self.color = self.dif_amb as u16 & 0x7FFF;
-                } else {
-                    let light_mask = self.poly_attr_active & 0xF;
-                    let ns = [s10n(w, 0), s10n(w, 10), s10n(w, 20)];
-                    if light_mask == 0 {
-                        self.color = (self.spe_emi >> 16) as u16 & 0x7FFF;
-                    } else {
-                        let n = self.vec_dir(ns);
-                        let dif = self.dif_rgb;
-                        let amb = self.amb_rgb;
-                        let spe = self.spe_rgb;
-                        let use_shiny = self.spe_emi & 0x8000 != 0;
-                        let mut acc = self.emi_rgb;
-                        for l in 0..4 {
-                            if light_mask & (1 << l) == 0 {
-                                continue;
-                            }
-                            let lc = self.light_rgb[l];
-                            let lv = self.light_vec[l];
-                            let nh = self.neg_half_vec[l];
-                            let dl = (-(lv[0] * n[0] + lv[1] * n[1] + lv[2] * n[2])).max(0.0);
-                            let hd = (nh[0] * n[0] + nh[1] * n[1] + nh[2] * n[2]).max(0.0);
-                            let mut sl = (2.0 * hd * hd - 1.0).max(0.0);
-                            if use_shiny {
-                                let idx = (sl * 127.0).clamp(0.0, 127.0) as usize;
-                                sl = self.shininess_f32[idx];
-                            }
-                            acc[0] += (dif[0] * dl + amb[0] + spe[0] * sl) * lc[0];
-                            acc[1] += (dif[1] * dl + amb[1] + spe[1] * sl) * lc[1];
-                            acc[2] += (dif[2] * dl + amb[2] + spe[2] * sl) * lc[2];
-                        }
-                        self.color = quant5(acc[0]) | (quant5(acc[1]) << 5) | (quant5(acc[2]) << 10);
-                    }
-                    // Texgen mode 2: normal source.
-                    if (self.teximage >> 30) & 3 == 2 && !self.texgen_off {
-                        let m = &self.tex_mtx;
-                        self.cur_uv = [
-                            ns[0] * m[0][0] + ns[1] * m[1][0] + ns[2] * m[2][0] + m[3][0] * (1.0 / 16.0),
-                            ns[0] * m[0][1] + ns[1] * m[1][1] + ns[2] * m[2][1] + m[3][1] * (1.0 / 16.0),
-                        ];
-                    }
-                }
-            }
-            0x22 => {
-                let w = p.first().copied().unwrap_or(0);
-                let s = (w as u16 as i16) as f32 * (1.0 / 16.0);
-                let t = ((w >> 16) as u16 as i16) as f32 * (1.0 / 16.0);
-                self.cur_uv = if (self.teximage >> 30) & 3 == 1 && !self.texgen_off {
-                    let m = &self.tex_mtx;
-                    [
-                        s * m[0][0] + t * m[1][0] + (m[2][0] + m[3][0]) * (1.0 / 16.0),
-                        s * m[0][1] + t * m[1][1] + (m[2][1] + m[3][1]) * (1.0 / 16.0),
-                    ]
-                } else {
-                    [s, t]
-                };
-            }
-            0x23 => {
-                let w0 = p.first().copied().unwrap_or(0);
-                let w1 = p.get(1).copied().unwrap_or(0);
-                self.vertex(fx16(w0 as u16), fx16((w0 >> 16) as u16), fx16(w1 as u16));
-            }
-            0x24 => {
-                let w = p.first().copied().unwrap_or(0);
-                self.vertex(fx10(w), fx10(w >> 10), fx10(w >> 20));
-            }
-            0x25 => {
-                let w = p.first().copied().unwrap_or(0);
-                self.vertex(fx16(w as u16), fx16((w >> 16) as u16), self.last_vtx[2]);
-            }
-            0x26 => {
-                let w = p.first().copied().unwrap_or(0);
-                self.vertex(fx16(w as u16), self.last_vtx[1], fx16((w >> 16) as u16));
-            }
-            0x27 => {
-                let w = p.first().copied().unwrap_or(0);
-                self.vertex(self.last_vtx[0], fx16(w as u16), fx16((w >> 16) as u16));
-            }
-            0x28 => {
-                let w = p.first().copied().unwrap_or(0);
-                let d = |sh: u32| (((w >> sh) & 0x3FF) as i32) << 22 >> 22;
-                self.vertex(
-                    self.last_vtx[0] + d(0) as f32 * (1.0 / 4096.0),
-                    self.last_vtx[1] + d(10) as f32 * (1.0 / 4096.0),
-                    self.last_vtx[2] + d(20) as f32 * (1.0 / 4096.0),
-                );
-            }
+            0x20 => self.exec_color(p.first().copied().unwrap_or(0)),
+            0x21 => self.exec_normal(p.first().copied().unwrap_or(0)),
+            0x22 => self.exec_texcoord(p.first().copied().unwrap_or(0)),
+            0x23 => self.exec_vtx16(p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)),
+            0x24 => self.exec_vtx10(p.first().copied().unwrap_or(0)),
+            0x25 => self.exec_vtx_xy(p.first().copied().unwrap_or(0)),
+            0x26 => self.exec_vtx_xz(p.first().copied().unwrap_or(0)),
+            0x27 => self.exec_vtx_yz(p.first().copied().unwrap_or(0)),
+            0x28 => self.exec_vtx_diff(p.first().copied().unwrap_or(0)),
             0x29 => self.poly_attr = p.first().copied().unwrap_or(0),
             0x2A => self.teximage = p.first().copied().unwrap_or(0),
             0x2B => self.pltt_base = p.first().copied().unwrap_or(0) & 0x1FFF,
@@ -1759,7 +2060,7 @@ impl Gx3d {
             return;
         }
         let [pa, pb, pc] = idx.map(|i| self.verts[i].0);
-        // 6-bit linear half-space frustum reject (guaranteed invisible after clipping).
+        // 6-bit linear half-space frustum reject with short-circuit when pa is inside.
         let outcode = |p: [f32; 4]| -> u8 {
             let mut m = 0u8;
             if p[0] < -p[3] { m |= 1 << 0; }
@@ -1770,9 +2071,13 @@ impl Gx3d {
             if p[3] < W_NEAR { m |= 1 << 5; }
             m
         };
-        if (outcode(pa) & outcode(pb) & outcode(pc)) != 0 {
-            self.last_culled += 1;
-            return;
+        let oa = outcode(pa);
+        if oa != 0 {
+            let oab = oa & outcode(pb);
+            if oab != 0 && (oab & outcode(pc)) != 0 {
+                self.last_culled += 1;
+                return;
+            }
         }
         if !self.cull_off && cull != 3 {
             let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[3] - pa[3]];
@@ -1866,6 +2171,18 @@ impl Gx3d {
         state: RasterState,
         front: bool,
     ) {
+        self.rasterize_inner(tris, vram, meta, state, front, true);
+    }
+
+    fn rasterize_inner(
+        &mut self,
+        tris: &[Tri],
+        vram: &TextureView<'_>,
+        meta: &TexSourceMeta<'_>,
+        state: RasterState,
+        front: bool,
+        allow_parallel: bool,
+    ) {
         let prof_t0 = std::time::Instant::now();
         let (x1, y1, x2, y2) = state.viewport;
         let vw = (x2.wrapping_sub(x1) & 0xFF) as f32 + 1.0;
@@ -1897,31 +2214,30 @@ impl Gx3d {
             self.trans_order.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
         let has_trans = !self.trans_order.is_empty();
+        let clear_a = if clear & 0x8000 != 0 { clear_alpha } else { 0 };
+        let clear_z = if wbuf { 0.0 } else { f32::INFINITY };
 
-        self.tex_cache.sync_source(meta);
+        let shared = Arc::get_mut(&mut self.shared)
+            .expect("band pool workers must finish before next rasterize");
+        shared.tex_cache.sync_source(meta);
+        shared.tex_cache.begin_frame();
+        shared.params = BandParams { clear, clear_a, clear_z, has_trans, wbuf };
         self.zbuf_is_inv_w = wbuf;
 
-        let (fb, fb_alpha) = if front {
-            (&mut self.fb, &mut self.fb_alpha)
-        } else {
-            (&mut self.fb_back, &mut self.fb_back_alpha)
-        };
-        fb.fill(clear);
-        fb_alpha.fill(if clear & 0x8000 != 0 { clear_alpha } else { 0 });
-        self.zbuf.fill(if wbuf { 0.0 } else { f32::INFINITY });
-        if has_trans {
-            self.trans_id.fill(NO_TRANS_ID);
+        shared.prepared.clear();
+        for b in &mut shared.opaque_bands {
+            b.clear();
+        }
+        for b in &mut shared.trans_bands {
+            b.clear();
         }
 
-        let zbuf = &mut self.zbuf;
-        let trans_id = &mut self.trans_id;
         let opaque_order = &self.opaque_order;
         let trans_order = &self.trans_order;
-        let tex_cache = &mut self.tex_cache;
-
         let total_draws = opaque_order.len() + trans_order.len();
         let mut poly_a_buf = [ClipV { pos: [0.0; 4], col: [0.0; 3], uv: [0.0; 2] }; 8];
         let mut poly_b_buf = [ClipV { pos: [0.0; 4], col: [0.0; 3], uv: [0.0; 2] }; 8];
+        let mut needs_vram = false;
 
         for draw_idx in 0..total_draws {
             let is_trans_pass = draw_idx >= opaque_order.len();
@@ -1967,7 +2283,7 @@ impl Gx3d {
 
             let mut tex_resolved = false;
             let mut tex_spec = TexSpec::from_params(0, 0);
-            let mut cached_tex: Option<&[u32]> = None;
+            let mut tex_slot = NO_TEX_SLOT;
 
             for fan in 1..poly_len - 1 {
                 let sub = [poly[0], poly[fan], poly[fan + 1]];
@@ -1982,23 +2298,36 @@ impl Gx3d {
                         inv_w,
                     ];
                 }
+                let min_xf = s[0][0].min(s[1][0]).min(s[2][0]);
+                let max_xf = s[0][0].max(s[1][0]).max(s[2][0]);
+                let min_yf = s[0][1].min(s[1][1]).min(s[2][1]);
+                let max_yf = s[0][1].max(s[1][1]).max(s[2][1]);
+                if max_xf < 0.0 || min_xf > 255.0 || max_yf < 0.0 || min_yf > 191.0 {
+                    continue;
+                }
                 let area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1])
                     - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
                 if area.abs() < 1e-6 {
                     continue;
                 }
-                let min_x = s[0][0].min(s[1][0]).min(s[2][0]).max(0.0) as usize;
-                let max_x = s[0][0].max(s[1][0]).max(s[2][0]).min(255.0) as usize;
-                let min_y = s[0][1].min(s[1][1]).min(s[2][1]).max(0.0) as usize;
-                let max_y = s[0][1].max(s[1][1]).max(s[2][1]).min(191.0) as usize;
+                let min_x = min_xf.max(0.0) as usize;
+                let max_x = max_xf.min(255.0) as usize;
+                let min_y = min_yf.max(0.0) as usize;
+                let max_y = max_yf.min(191.0) as usize;
                 if min_x > max_x || min_y > max_y {
                     continue;
                 }
 
-                // Resolve texture spec & cache entry lazily only after frustum/bbox survival.
+                // Resolve texture spec & cache slot lazily only after frustum/bbox survival.
                 if textured && !tex_resolved {
                     tex_spec = TexSpec::from_params(t.tex, t.pal);
-                    cached_tex = tex_cache.get_or_decode(vram, &tex_spec, t.tex, t.pal);
+                    tex_slot = shared
+                        .tex_cache
+                        .get_or_decode_slot(vram, &tex_spec, t.tex, t.pal)
+                        .unwrap_or(NO_TEX_SLOT);
+                    if tex_slot == NO_TEX_SLOT {
+                        needs_vram = true;
+                    }
                     tex_resolved = true;
                 }
 
@@ -2018,13 +2347,13 @@ impl Gx3d {
                     if db2_dx.abs() > 1e-12 { 1.0 / db2_dx } else { 0.0 },
                 ];
 
-                let mut b0_row = ((s[2][0] - s[1][0]) * (fy0 - s[1][1])
+                let b0_0 = ((s[2][0] - s[1][0]) * (fy0 - s[1][1])
                     - (fx0 - s[1][0]) * (s[2][1] - s[1][1]))
                     * inv_area;
-                let mut b1_row = ((s[0][0] - s[2][0]) * (fy0 - s[2][1])
+                let b1_0 = ((s[0][0] - s[2][0]) * (fy0 - s[2][1])
                     - (fx0 - s[2][0]) * (s[0][1] - s[2][1]))
                     * inv_area;
-                let mut b2_row = ((s[1][0] - s[0][0]) * (fy0 - s[0][1])
+                let b2_0 = ((s[1][0] - s[0][0]) * (fy0 - s[0][1])
                     - (fx0 - s[0][0]) * (s[1][1] - s[0][1]))
                     * inv_area;
 
@@ -2045,163 +2374,213 @@ impl Gx3d {
                 } else {
                     [s[0][2], s[1][2], s[2][2]]
                 };
-                let (mut z_row, dz_dx, dz_dy) =
-                    plane_init(b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, z_src);
-                let (mut iw_row, diw_dx, diw_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
-                    [s[0][3], s[1][3], s[2][3]],
-                );
-                let (mut r_row, dr_dx, dr_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
-                    [cols[0][0], cols[1][0], cols[2][0]],
-                );
-                let (mut g_row, dg_dx, dg_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
-                    [cols[0][1], cols[1][1], cols[2][1]],
-                );
-                let (mut b_row, db_dx, db_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
-                    [cols[0][2], cols[1][2], cols[2][2]],
-                );
+                let (z_0, dz_dx, dz_dy) =
+                    plane_init(b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, z_src);
 
-                let (u_src, v_src) = if affine_uv {
-                    (
-                        [sub[0].uv[0], sub[1].uv[0], sub[2].uv[0]],
-                        [sub[0].uv[1], sub[1].uv[1], sub[2].uv[1]],
-                    )
+                let (iw_0, diw_dx, diw_dy, uw_0, duw_dx, duw_dy, vw_0, dvw_dx, dvw_dy) = if textured {
+                    let (iw_0, diw_dx, diw_dy) = if affine_uv {
+                        (1.0, 0.0, 0.0)
+                    } else {
+                        plane_init(
+                            b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                            [s[0][3], s[1][3], s[2][3]],
+                        )
+                    };
+                    let (u_src, v_src) = if affine_uv {
+                        (
+                            [sub[0].uv[0], sub[1].uv[0], sub[2].uv[0]],
+                            [sub[0].uv[1], sub[1].uv[1], sub[2].uv[1]],
+                        )
+                    } else {
+                        (
+                            [sub[0].uv[0] * s[0][3], sub[1].uv[0] * s[1][3], sub[2].uv[0] * s[2][3]],
+                            [sub[0].uv[1] * s[0][3], sub[1].uv[1] * s[1][3], sub[2].uv[1] * s[2][3]],
+                        )
+                    };
+                    let (uw_0, duw_dx, duw_dy) = plane_init(
+                        b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, u_src,
+                    );
+                    let (vw_0, dvw_dx, dvw_dy) = plane_init(
+                        b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, v_src,
+                    );
+                    (iw_0, diw_dx, diw_dy, uw_0, duw_dx, duw_dy, vw_0, dvw_dx, dvw_dy)
                 } else {
-                    (
-                        [sub[0].uv[0] * s[0][3], sub[1].uv[0] * s[1][3], sub[2].uv[0] * s[2][3]],
-                        [sub[0].uv[1] * s[0][3], sub[1].uv[1] * s[1][3], sub[2].uv[1] * s[2][3]],
-                    )
+                    (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 };
-                let (mut uw_row, duw_dx, duw_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, u_src,
-                );
-                let (mut vw_row, dvw_dx, dvw_dy) = plane_init(
-                    b0_row, b1_row, b2_row, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy, v_src,
-                );
 
-                let min_xi = min_x as i32;
-                let max_xi = max_x as i32;
-                let mut pal_lut = [u16::MAX; 256];
-                let mut blk_cache = CompressedBlockCache::default();
-                let mut wrote_px = false;
-                let (mut covered, mut zfail, mut clear_texel) = (0u32, 0u32, 0u32);
+                let (r_0, dr_dx, dr_dy, g_0, dg_dx, dg_dy, b_0_c, db_dx_c, db_dy_c) =
+                    if flat_col && !wireframe && !debug_mode {
+                        (cols[0][0], 0.0, 0.0, cols[0][1], 0.0, 0.0, cols[0][2], 0.0, 0.0)
+                    } else {
+                        let (r_0, dr_dx, dr_dy) = plane_init(
+                            b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                            [cols[0][0], cols[1][0], cols[2][0]],
+                        );
+                        let (g_0, dg_dx, dg_dy) = plane_init(
+                            b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                            [cols[0][1], cols[1][1], cols[2][1]],
+                        );
+                        let (b_0_c, db_dx_c, db_dy_c) = plane_init(
+                            b0_0, b1_0, b2_0, db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                            [cols[0][2], cols[1][2], cols[2][2]],
+                        );
+                        (r_0, dr_dx, dr_dy, g_0, dg_dx, dg_dy, b_0_c, db_dx_c, db_dy_c)
+                    };
+
+                let mut flags = 0u8;
+                if textured { flags |= PFLAG_TEXTURED; }
+                if affine_uv { flags |= PFLAG_AFFINE; }
+                if flat_col { flags |= PFLAG_FLAT_COL; }
+                if flat_white { flags |= PFLAG_FLAT_WHITE; }
+                if poly_mode == 1 { flags |= PFLAG_DECAL; }
+                if is_trans_pass { flags |= PFLAG_TRANS_PASS; }
+                if trans_depth_write { flags |= PFLAG_TRANS_DEPTH; }
+                if wireframe { flags |= PFLAG_WIREFRAME; }
+
+                let prep_idx = shared.prepared.len() as u32;
                 let edge_band = if wireframe {
                     1.0 / area.abs().sqrt().max(1.0)
                 } else {
                     0.0
                 };
-                let step = SpanStep {
-                    dz_dx, diw_dx, dr_dx, dg_dx, db_dx, duw_dx, dvw_dx,
-                    flat_rgb,
+                shared.prepared.push(PreparedTri {
+                    min_x: min_x as u8,
+                    max_x: max_x as u8,
+                    min_y: min_y as u8,
+                    max_y: max_y as u8,
+                    flags,
                     poly_id: t.poly_id,
+                    flat_packed,
+                    tex_slot,
+                    tri_idx: ti as u16,
                     poly_a,
-                    clear,
-                    trans_depth_write,
-                    decal: poly_mode == 1,
-                };
-                let fast_opaque = !is_trans_pass && !wireframe && !debug_mode;
-
-                for py in min_y..=max_y {
-                    let mut lo = min_xi;
-                    let mut hi = max_xi;
-                    let inside = clip_edge_span(&mut lo, &mut hi, min_xi, b0_row, db0_dx, inv_db_dx[0])
-                        && clip_edge_span(&mut lo, &mut hi, min_xi, b1_row, db1_dx, inv_db_dx[1])
-                        && clip_edge_span(&mut lo, &mut hi, min_xi, b2_row, db2_dx, inv_db_dx[2]);
-                    if inside {
-                        let lx = lo as usize;
-                        let rx = hi as usize;
-                        let row_off = py * 256;
-                        let dx = (lo - min_xi) as f32;
-                        let fb_row = &mut fb[row_off + lx..=row_off + rx];
-                        let a_row = &mut fb_alpha[row_off + lx..=row_off + rx];
-                        let z_row_slice = &mut zbuf[row_off + lx..=row_off + rx];
-                        let cur = SpanStart {
-                            z: z_row + dz_dx * dx,
-                            iw: iw_row + diw_dx * dx,
-                            r: r_row + dr_dx * dx,
-                            g: g_row + dg_dx * dx,
-                            b: b_row + db_dx * dx,
-                            uw: uw_row + duw_dx * dx,
-                            vw: vw_row + dvw_dx * dx,
-                        };
-                        if fast_opaque {
-                            if !textured {
-                                if flat_col {
-                                    if wbuf {
-                                        draw_span_opaque_solid::<true>(fb_row, a_row, z_row_slice, cur.z, dz_dx, flat_packed);
-                                    } else {
-                                        draw_span_opaque_solid::<false>(fb_row, a_row, z_row_slice, cur.z, dz_dx, flat_packed);
-                                    }
-                                } else if wbuf {
-                                    draw_span_opaque_gouraud::<true>(fb_row, a_row, z_row_slice, cur, &step);
-                                } else {
-                                    draw_span_opaque_gouraud::<false>(fb_row, a_row, z_row_slice, cur, &step);
-                                }
-                            } else if let Some(texels) = cached_tex {
-                                if flat_white {
-                                    match (wbuf, affine_uv) {
-                                        (false, false) => draw_span_tex_white::<false, false>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels),
-                                        (false, true) => draw_span_tex_white::<false, true>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels),
-                                        (true, false) => draw_span_tex_white::<true, false>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels),
-                                        (true, true) => draw_span_tex_white::<true, true>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels),
-                                    }
-                                } else if poly_mode == 1 {
-                                    if wbuf {
-                                        draw_span_tex_decal::<true>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels, affine_uv, flat_col);
-                                    } else {
-                                        draw_span_tex_decal::<false>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels, affine_uv, flat_col);
-                                    }
-                                } else if wbuf {
-                                    draw_span_tex_mod::<true>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels, affine_uv, flat_col);
-                                } else {
-                                    draw_span_tex_mod::<false>(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, texels, affine_uv, flat_col);
-                                }
-                            } else {
-                                draw_span_tex_uncached(fb_row, a_row, z_row_slice, cur, &step, &tex_spec, vram, wbuf, affine_uv, flat_col, &mut pal_lut, &mut blk_cache);
-                            }
-                        } else if !wireframe && !debug_mode {
-                            let tid_row = &mut trans_id[row_off + lx..=row_off + rx];
-                            draw_span_trans(fb_row, a_row, z_row_slice, tid_row, cur, &step, textured.then_some(&tex_spec), cached_tex, vram, wbuf, affine_uv, &mut pal_lut, &mut blk_cache);
-                        } else {
-                            let tid_row = if has_trans {
-                                Some(&mut trans_id[row_off + lx..=row_off + rx])
-                            } else {
-                                None
-                            };
-                            let b0_s = b0_row + db0_dx * dx;
-                            let b1_s = b1_row + db1_dx * dx;
-                            let b2_s = b2_row + db2_dx * dx;
-                            draw_span_general(
-                                fb_row, a_row, z_row_slice, tid_row, cur, &step,
-                                (b0_s, b1_s, b2_s, db0_dx, db1_dx, db2_dx),
-                                wireframe, edge_band, no_ztest, wbuf, affine_uv,
-                                textured.then_some(&tex_spec), cached_tex, vram,
-                                &mut pal_lut, &mut blk_cache,
-                                &mut wrote_px, &mut covered, &mut zfail, &mut clear_texel,
-                            );
-                        }
+                    poly_a_u32: t.alpha as u32,
+                    edge_band,
+                    b0_0, b1_0, b2_0,
+                    db0_dx, db1_dx, db2_dx,
+                    db0_dy, db1_dy, db2_dy,
+                    inv_db_dx,
+                    z_0, dz_dx, dz_dy,
+                    iw_0, diw_dx, diw_dy,
+                    r_0, dr_dx, dr_dy,
+                    g_0, dg_dx, dg_dy,
+                    b_0_c, db_dx_c, db_dy_c,
+                    uw_0, duw_dx, duw_dy,
+                    vw_0, dvw_dx, dvw_dy,
+                    tex_spec,
+                });
+                let b_start = (min_y / BAND_HEIGHT).min(NUM_BANDS - 1);
+                let b_end = (max_y / BAND_HEIGHT).min(NUM_BANDS - 1);
+                if is_trans_pass {
+                    for band in &mut shared.trans_bands[b_start..=b_end] {
+                        band.push(prep_idx);
                     }
+                } else {
+                    for band in &mut shared.opaque_bands[b_start..=b_end] {
+                        band.push(prep_idx);
+                    }
+                }
+            }
+        }
 
-                    b0_row += db0_dy;
-                    b1_row += db1_dy;
-                    b2_row += db2_dy;
-                    z_row += dz_dy;
-                    iw_row += diw_dy;
-                    r_row += dr_dy;
-                    g_row += dg_dy;
-                    b_row += db_dy;
-                    uw_row += duw_dy;
-                    vw_row += dvw_dy;
+        let total_prepared = shared.prepared.len();
+        let mut active_mask = 0u8;
+        for w in 0..(NUM_BANDS - 1) {
+            let b = w + 1;
+            if !shared.opaque_bands[b].is_empty() || !shared.trans_bands[b].is_empty() {
+                active_mask |= 1u8 << w;
+            }
+        }
+
+        let use_parallel =
+            allow_parallel && total_prepared >= PARALLEL_TRI_THRESHOLD && !debug_mode && !needs_vram && active_mask != 0;
+
+        let (fb, fb_alpha) = if front {
+            (&mut self.fb, &mut self.fb_alpha)
+        } else {
+            (&mut self.fb_back, &mut self.fb_back_alpha)
+        };
+        let zbuf = &mut self.zbuf;
+        let trans_id = &mut self.trans_id;
+
+        if use_parallel {
+            let pool = self.band_pool.get_or_insert_with(BandPool::new);
+            pool.dispatch(Arc::clone(&self.shared), active_mask);
+
+            // Execute band 0 directly on caller thread (zero copy).
+            {
+                let fb0 = &mut fb[..BAND_PIXELS];
+                let a0 = &mut fb_alpha[..BAND_PIXELS];
+                let z0 = &mut zbuf[..BAND_PIXELS];
+                let t0 = &mut trans_id[..BAND_PIXELS];
+                fb0.fill(clear);
+                a0.fill(clear_a);
+                z0.fill(clear_z);
+                if has_trans {
+                    t0.fill(NO_TRANS_ID);
                 }
-                if !wrote_px && textured && zeropx_log {
-                    eprintln!(
-                        "    ZEROPX tri={ti} fmt={} addr={:#07x} covered={covered} zfail={zfail} clear={clear_texel}",
-                        tex_spec.fmt, tex_spec.base
-                    );
+                rasterize_band(
+                    0,
+                    fb0,
+                    a0,
+                    z0,
+                    t0,
+                    &self.shared.prepared,
+                    &self.shared.opaque_bands[0],
+                    &self.shared.trans_bands[0],
+                    &self.shared.tex_cache,
+                    None,
+                    clear,
+                    clear_a,
+                    wbuf,
+                    has_trans,
+                    false,
+                    false,
+                );
+            }
+
+            // Clear any idle worker bands on the caller thread.
+            for w in 0..(NUM_BANDS - 1) {
+                if active_mask & (1u8 << w) == 0 {
+                    let off = (w + 1) * BAND_PIXELS;
+                    fb[off..off + BAND_PIXELS].fill(clear);
+                    fb_alpha[off..off + BAND_PIXELS].fill(clear_a);
+                    zbuf[off..off + BAND_PIXELS].fill(clear_z);
                 }
+            }
+            pool.finish_and_copy(active_mask, fb, fb_alpha, zbuf);
+        } else {
+            let shared_ref = &self.shared;
+            for ((((band_idx, fb_band), a_band), z_band), tid_band) in (0..NUM_BANDS)
+                .zip(fb.chunks_exact_mut(BAND_PIXELS))
+                .zip(fb_alpha.chunks_exact_mut(BAND_PIXELS))
+                .zip(zbuf.chunks_exact_mut(BAND_PIXELS))
+                .zip(trans_id.chunks_exact_mut(BAND_PIXELS))
+            {
+                fb_band.fill(clear);
+                a_band.fill(clear_a);
+                z_band.fill(clear_z);
+                if has_trans {
+                    tid_band.fill(NO_TRANS_ID);
+                }
+                rasterize_band(
+                    band_idx,
+                    fb_band,
+                    a_band,
+                    z_band,
+                    tid_band,
+                    &shared_ref.prepared,
+                    &shared_ref.opaque_bands[band_idx],
+                    &shared_ref.trans_bands[band_idx],
+                    &shared_ref.tex_cache,
+                    Some(vram),
+                    clear,
+                    clear_a,
+                    wbuf,
+                    has_trans,
+                    no_ztest,
+                    zeropx_log,
+                );
             }
         }
         self.prof_raster_ns = self.prof_raster_ns.wrapping_add(prof_t0.elapsed().as_nanos() as u64);
@@ -2217,6 +2596,294 @@ impl Gx3d {
     }
 }
 
+const BAND_HEIGHT: usize = 48;
+const NUM_BANDS: usize = 4;
+const BAND_PIXELS: usize = BAND_HEIGHT * 256;
+const PARALLEL_TRI_THRESHOLD: usize = 256;
+const NO_TEX_SLOT: u16 = u16::MAX;
+const SUBSPAN: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct BandParams {
+    clear: u16,
+    clear_a: u8,
+    clear_z: f32,
+    has_trans: bool,
+    wbuf: bool,
+}
+
+#[derive(Default)]
+struct BandShared {
+    prepared: Vec<PreparedTri>,
+    opaque_bands: [Vec<u32>; NUM_BANDS],
+    trans_bands: [Vec<u32>; NUM_BANDS],
+    tex_cache: TexDecodeCache,
+    params: BandParams,
+}
+
+struct BandBuffers {
+    fb: Vec<u16>,
+    fb_alpha: Vec<u8>,
+    zbuf: Vec<f32>,
+    trans_id: Vec<u8>,
+}
+
+impl BandBuffers {
+    fn new() -> Self {
+        Self {
+            fb: vec![0; BAND_PIXELS],
+            fb_alpha: vec![31; BAND_PIXELS],
+            zbuf: vec![f32::INFINITY; BAND_PIXELS],
+            trans_id: vec![NO_TRANS_ID; BAND_PIXELS],
+        }
+    }
+}
+
+struct PoolState {
+    epoch: u64,
+    shutdown: bool,
+    active_mask: u8,
+    done_mask: u8,
+    job: Option<Arc<BandShared>>,
+    bufs: [Option<BandBuffers>; NUM_BANDS - 1],
+}
+
+struct PoolSync {
+    state: Mutex<PoolState>,
+    work_cvar: Condvar,
+    done_cvar: Condvar,
+    done_atomic: AtomicU8,
+}
+
+/// Persistent zero-`unsafe` 3-worker pool for bands 1..4 (caller runs band 0).
+/// Lazily created on the first heavy 3D frame and joined cleanly on `Drop`.
+struct BandPool {
+    sync: Arc<PoolSync>,
+    workers: [Option<JoinHandle<()>>; NUM_BANDS - 1],
+    epoch: u64,
+}
+
+impl BandPool {
+    fn new() -> Self {
+        let sync = Arc::new(PoolSync {
+            state: Mutex::new(PoolState {
+                epoch: 0,
+                shutdown: false,
+                active_mask: 0,
+                done_mask: 0,
+                job: None,
+                bufs: [
+                    Some(BandBuffers::new()),
+                    Some(BandBuffers::new()),
+                    Some(BandBuffers::new()),
+                ],
+            }),
+            work_cvar: Condvar::new(),
+            done_cvar: Condvar::new(),
+            done_atomic: AtomicU8::new(0),
+        });
+        let workers = std::array::from_fn(|worker_idx| {
+            let sync_ref = Arc::clone(&sync);
+            let my_bit = 1u8 << worker_idx;
+            Some(thread::spawn(move || {
+                let mut my_epoch = 0u64;
+                loop {
+                    let (job, mut bufs) = {
+                        let mut st = sync_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.shutdown && (st.epoch == my_epoch || (st.active_mask & my_bit) == 0)
+                        {
+                            st = sync_ref.work_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        my_epoch = st.epoch;
+                        let Some(job) = st.job.as_ref().map(Arc::clone) else {
+                            continue;
+                        };
+                        let Some(bufs) = st.bufs[worker_idx].take() else {
+                            continue;
+                        };
+                        (job, bufs)
+                    };
+                    let band_idx = worker_idx + 1;
+                    let p = job.params;
+                    bufs.fb.fill(p.clear);
+                    bufs.fb_alpha.fill(p.clear_a);
+                    bufs.zbuf.fill(p.clear_z);
+                    if p.has_trans {
+                        bufs.trans_id.fill(NO_TRANS_ID);
+                    }
+                    rasterize_band(
+                        band_idx,
+                        &mut bufs.fb,
+                        &mut bufs.fb_alpha,
+                        &mut bufs.zbuf,
+                        &mut bufs.trans_id,
+                        &job.prepared,
+                        &job.opaque_bands[band_idx],
+                        &job.trans_bands[band_idx],
+                        &job.tex_cache,
+                        None,
+                        p.clear,
+                        p.clear_a,
+                        p.wbuf,
+                        p.has_trans,
+                        false,
+                        false,
+                    );
+                    drop(job);
+                    let mut st = sync_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.bufs[worker_idx] = Some(bufs);
+                    st.done_mask |= my_bit;
+                    let done_mask = st.done_mask;
+                    let all_done = done_mask == st.active_mask;
+                    sync_ref.done_atomic.store(done_mask, Ordering::Release);
+                    if all_done {
+                        sync_ref.done_cvar.notify_one();
+                    }
+                }
+            }))
+        });
+        Self { sync, workers, epoch: 0 }
+    }
+
+    fn dispatch(&mut self, job: Arc<BandShared>, active_mask: u8) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.sync.done_atomic.store(0, Ordering::Release);
+        {
+            let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.epoch = self.epoch;
+            st.active_mask = active_mask;
+            st.done_mask = 0;
+            st.job = Some(job);
+        }
+        self.sync.work_cvar.notify_all();
+    }
+
+    fn finish_and_copy(
+        &mut self,
+        active_mask: u8,
+        fb: &mut [u16],
+        fb_alpha: &mut [u8],
+        zbuf: &mut [f32],
+    ) {
+        // Brief adaptive spin absorbs sub-microsecond worker tail without a futex round-trip.
+        let mut spins = 0u32;
+        while self.sync.done_atomic.load(Ordering::Acquire) != active_mask && spins < 512 {
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.done_mask != active_mask {
+            st = self.sync.done_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.job = None;
+        for w in 0..(NUM_BANDS - 1) {
+            if active_mask & (1u8 << w) != 0 {
+                if let Some(ref bufs) = st.bufs[w] {
+                    let off = (w + 1) * BAND_PIXELS;
+                    fb[off..off + BAND_PIXELS].copy_from_slice(&bufs.fb);
+                    fb_alpha[off..off + BAND_PIXELS].copy_from_slice(&bufs.fb_alpha);
+                    zbuf[off..off + BAND_PIXELS].copy_from_slice(&bufs.zbuf);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BandPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.job = None;
+        }
+        self.sync.work_cvar.notify_all();
+        for handle in &mut self.workers {
+            if let Some(h) = handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+const INV_SUBSPAN_65536: [f32; 17] = [
+    0.0,
+    65536.0 / 1.0,
+    65536.0 / 2.0,
+    65536.0 / 3.0,
+    65536.0 / 4.0,
+    65536.0 / 5.0,
+    65536.0 / 6.0,
+    65536.0 / 7.0,
+    65536.0 / 8.0,
+    65536.0 / 9.0,
+    65536.0 / 10.0,
+    65536.0 / 11.0,
+    65536.0 / 12.0,
+    65536.0 / 13.0,
+    65536.0 / 14.0,
+    65536.0 / 15.0,
+    65536.0 / 16.0,
+];
+
+const PFLAG_TEXTURED: u8 = 1 << 0;
+const PFLAG_AFFINE: u8 = 1 << 1;
+const PFLAG_FLAT_COL: u8 = 1 << 2;
+const PFLAG_FLAT_WHITE: u8 = 1 << 3;
+const PFLAG_DECAL: u8 = 1 << 4;
+const PFLAG_TRANS_PASS: u8 = 1 << 5;
+const PFLAG_TRANS_DEPTH: u8 = 1 << 6;
+const PFLAG_WIREFRAME: u8 = 1 << 7;
+
+#[derive(Clone, Copy)]
+struct PreparedTri {
+    min_x: u8,
+    max_x: u8,
+    min_y: u8,
+    max_y: u8,
+    flags: u8,
+    poly_id: u8,
+    flat_packed: u16,
+    tex_slot: u16,
+    tri_idx: u16,
+    poly_a: f32,
+    poly_a_u32: u32,
+    edge_band: f32,
+    b0_0: f32,
+    b1_0: f32,
+    b2_0: f32,
+    db0_dx: f32,
+    db1_dx: f32,
+    db2_dx: f32,
+    db0_dy: f32,
+    db1_dy: f32,
+    db2_dy: f32,
+    inv_db_dx: [f32; 3],
+    z_0: f32,
+    dz_dx: f32,
+    dz_dy: f32,
+    iw_0: f32,
+    diw_dx: f32,
+    diw_dy: f32,
+    r_0: f32,
+    dr_dx: f32,
+    dr_dy: f32,
+    g_0: f32,
+    dg_dx: f32,
+    dg_dy: f32,
+    b_0_c: f32,
+    db_dx_c: f32,
+    db_dy_c: f32,
+    uw_0: f32,
+    duw_dx: f32,
+    duw_dy: f32,
+    vw_0: f32,
+    dvw_dx: f32,
+    dvw_dy: f32,
+    tex_spec: TexSpec,
+}
+
 #[derive(Clone, Copy)]
 struct SpanStep {
     dz_dx: f32,
@@ -2229,6 +2896,7 @@ struct SpanStep {
     flat_rgb: (u32, u32, u32),
     poly_id: u8,
     poly_a: f32,
+    poly_a_u32: u32,
     clear: u16,
     trans_depth_write: bool,
     decal: bool,
@@ -2243,6 +2911,216 @@ struct SpanStart {
     b: f32,
     uw: f32,
     vw: f32,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_band(
+    band_idx: usize,
+    fb_band: &mut [u16],
+    a_band: &mut [u8],
+    z_band: &mut [f32],
+    tid_band: &mut [u8],
+    prepared: &[PreparedTri],
+    opaque_list: &[u32],
+    trans_list: &[u32],
+    tex_cache: &TexDecodeCache,
+    vram: Option<&TextureView<'_>>,
+    clear: u16,
+    clear_a: u8,
+    wbuf: bool,
+    has_trans: bool,
+    no_ztest: bool,
+    zeropx_log: bool,
+) {
+    let band_y0 = band_idx * BAND_HEIGHT;
+    let band_y1 = band_y0 + BAND_HEIGHT - 1;
+    let debug_mode = no_ztest || zeropx_log;
+    let skip_opaque_alpha = clear_a == 31;
+    let opaque_clear = clear & 0x8000 != 0;
+    let mut pal_lut = [u16::MAX; 256];
+    let mut blk_cache = CompressedBlockCache::default();
+
+    for pass in 0..2 {
+        let list = if pass == 0 { opaque_list } else { trans_list };
+        for &pi in list {
+            let pt = &prepared[pi as usize];
+            let start_y = (pt.min_y as usize).max(band_y0);
+            let end_y = (pt.max_y as usize).min(band_y1);
+            if start_y > end_y {
+                continue;
+            }
+            let dy = (start_y - pt.min_y as usize) as f32;
+            let flags = pt.flags;
+            let textured = flags & PFLAG_TEXTURED != 0;
+            let affine_uv = flags & PFLAG_AFFINE != 0;
+            let flat_col = flags & PFLAG_FLAT_COL != 0;
+            let flat_white = flags & PFLAG_FLAT_WHITE != 0;
+            let decal = flags & PFLAG_DECAL != 0;
+            let is_trans_pass = flags & PFLAG_TRANS_PASS != 0;
+            let trans_depth_write = flags & PFLAG_TRANS_DEPTH != 0;
+            let wireframe = flags & PFLAG_WIREFRAME != 0;
+            let flat_rgb = (
+                u32::from(pt.flat_packed & 0x1F),
+                u32::from((pt.flat_packed >> 5) & 0x1F),
+                u32::from((pt.flat_packed >> 10) & 0x1F),
+            );
+            let fast_opaque = !is_trans_pass && !wireframe && !debug_mode;
+            let cached_tex = if textured && pt.tex_slot != NO_TEX_SLOT {
+                Some(tex_cache.texels_at(pt.tex_slot as usize))
+            } else {
+                None
+            };
+            let is_repeat = textured && pt.tex_spec.is_repeat();
+
+            let mut b0_row = pt.b0_0 + pt.db0_dy * dy;
+            let mut b1_row = pt.b1_0 + pt.db1_dy * dy;
+            let mut b2_row = pt.b2_0 + pt.db2_dy * dy;
+            let mut z_row = pt.z_0 + pt.dz_dy * dy;
+            let mut iw_row = pt.iw_0 + pt.diw_dy * dy;
+            let mut r_row = pt.r_0 + pt.dr_dy * dy;
+            let mut g_row = pt.g_0 + pt.dg_dy * dy;
+            let mut b_row = pt.b_0_c + pt.db_dy_c * dy;
+            let mut uw_row = pt.uw_0 + pt.duw_dy * dy;
+            let mut vw_row = pt.vw_0 + pt.dvw_dy * dy;
+
+            let min_xi = pt.min_x as i32;
+            let max_xi = pt.max_x as i32;
+            let max_dx = (max_xi - min_xi) as f32;
+            // Precompute incremental edge-intercept stepping (`t += -db_dy * inv_db_dx`)
+            // so each row avoids per-edge finite checks, clamps, and multi-iteration loops.
+            let mut t0 = (-EDGE_EPS - b0_row) * pt.inv_db_dx[0];
+            let mut t1 = (-EDGE_EPS - b1_row) * pt.inv_db_dx[1];
+            let mut t2 = (-EDGE_EPS - b2_row) * pt.inv_db_dx[2];
+            let dt0 = -pt.db0_dy * pt.inv_db_dx[0];
+            let dt1 = -pt.db1_dy * pt.inv_db_dx[1];
+            let dt2 = -pt.db2_dy * pt.inv_db_dx[2];
+            let step = SpanStep {
+                dz_dx: pt.dz_dx,
+                diw_dx: pt.diw_dx,
+                dr_dx: pt.dr_dx,
+                dg_dx: pt.dg_dx,
+                db_dx: pt.db_dx_c,
+                duw_dx: pt.duw_dx,
+                dvw_dx: pt.dvw_dx,
+                flat_rgb,
+                poly_id: pt.poly_id,
+                poly_a: pt.poly_a,
+                poly_a_u32: pt.poly_a_u32,
+                clear,
+                trans_depth_write,
+                decal,
+            };
+            let mut wrote_px = false;
+            let (mut covered, mut zfail, mut clear_texel) = (0u32, 0u32, 0u32);
+
+            for py in start_y..=end_y {
+                let mut lo = min_xi;
+                let mut hi = max_xi;
+                let inside = clip_edge_span_fast(&mut lo, &mut hi, min_xi, max_dx, b0_row, pt.db0_dx, t0)
+                    && clip_edge_span_fast(&mut lo, &mut hi, min_xi, max_dx, b1_row, pt.db1_dx, t1)
+                    && clip_edge_span_fast(&mut lo, &mut hi, min_xi, max_dx, b2_row, pt.db2_dx, t2);
+                if inside {
+                    let lx = lo as usize;
+                    let rx = hi as usize;
+                    let row_off = (py - band_y0) * 256;
+                    let dx = (lo - min_xi) as f32;
+                    let fb_row = &mut fb_band[row_off + lx..=row_off + rx];
+                    let a_row = &mut a_band[row_off + lx..=row_off + rx];
+                    let z_row_slice = &mut z_band[row_off + lx..=row_off + rx];
+                    let cur = SpanStart {
+                        z: z_row + pt.dz_dx * dx,
+                        iw: iw_row + pt.diw_dx * dx,
+                        r: r_row + pt.dr_dx * dx,
+                        g: g_row + pt.dg_dx * dx,
+                        b: b_row + pt.db_dx_c * dx,
+                        uw: uw_row + pt.duw_dx * dx,
+                        vw: vw_row + pt.dvw_dx * dx,
+                    };
+                    if fast_opaque {
+                        if !textured {
+                            if flat_col {
+                                match (wbuf, skip_opaque_alpha) {
+                                    (false, true) => draw_span_opaque_solid_no_alpha::<false>(fb_row, z_row_slice, cur.z, pt.dz_dx, pt.flat_packed),
+                                    (true, true) => draw_span_opaque_solid_no_alpha::<true>(fb_row, z_row_slice, cur.z, pt.dz_dx, pt.flat_packed),
+                                    (false, false) => draw_span_opaque_solid::<false>(fb_row, a_row, z_row_slice, cur.z, pt.dz_dx, pt.flat_packed),
+                                    (true, false) => draw_span_opaque_solid::<true>(fb_row, a_row, z_row_slice, cur.z, pt.dz_dx, pt.flat_packed),
+                                }
+                            } else if wbuf {
+                                draw_span_opaque_gouraud::<true>(fb_row, a_row, z_row_slice, cur, &step, skip_opaque_alpha);
+                            } else {
+                                draw_span_opaque_gouraud::<false>(fb_row, a_row, z_row_slice, cur, &step, skip_opaque_alpha);
+                            }
+                        } else if let Some(texels) = cached_tex {
+                            let mode = if flat_white {
+                                0
+                            } else if decal {
+                                if flat_col { 3 } else { 4 }
+                            } else if flat_col {
+                                1
+                            } else {
+                                2
+                            };
+                            dispatch_tex_cached(
+                                fb_row, a_row, z_row_slice, cur, &step, &pt.tex_spec, texels,
+                                wbuf, affine_uv, is_repeat, mode, skip_opaque_alpha,
+                            );
+                        } else if let Some(view) = vram {
+                            draw_span_tex_uncached(fb_row, a_row, z_row_slice, cur, &step, &pt.tex_spec, view, wbuf, affine_uv, flat_col, &mut pal_lut, &mut blk_cache);
+                        }
+                    } else if !wireframe && !debug_mode {
+                        let tid_row = &mut tid_band[row_off + lx..=row_off + rx];
+                        dispatch_trans_span(
+                            fb_row, a_row, z_row_slice, tid_row, cur, &step,
+                            textured.then_some(&pt.tex_spec), cached_tex, vram,
+                            wbuf, affine_uv, is_repeat, flat_col, opaque_clear, &mut pal_lut, &mut blk_cache,
+                        );
+                    } else {
+                        let tid_row = if has_trans {
+                            Some(&mut tid_band[row_off + lx..=row_off + rx])
+                        } else {
+                            None
+                        };
+                        let b0_s = b0_row + pt.db0_dx * dx;
+                        let b1_s = b1_row + pt.db1_dx * dx;
+                        let b2_s = b2_row + pt.db2_dx * dx;
+                        draw_span_general(
+                            fb_row, a_row, z_row_slice, tid_row, cur, &step,
+                            (b0_s, b1_s, b2_s, pt.db0_dx, pt.db1_dx, pt.db2_dx),
+                            wireframe, pt.edge_band, no_ztest, wbuf, affine_uv,
+                            textured.then_some(&pt.tex_spec), cached_tex, vram,
+                            &mut pal_lut, &mut blk_cache,
+                            &mut wrote_px, &mut covered, &mut zfail, &mut clear_texel,
+                        );
+                    }
+                }
+
+                b0_row += pt.db0_dy;
+                b1_row += pt.db1_dy;
+                b2_row += pt.db2_dy;
+                t0 += dt0;
+                t1 += dt1;
+                t2 += dt2;
+                z_row += pt.dz_dy;
+                if textured {
+                    iw_row += pt.diw_dy;
+                    uw_row += pt.duw_dy;
+                    vw_row += pt.dvw_dy;
+                }
+                if !flat_col || !fast_opaque {
+                    r_row += pt.dr_dy;
+                    g_row += pt.dg_dy;
+                    b_row += pt.db_dy_c;
+                }
+            }
+            if !wrote_px && textured && zeropx_log {
+                eprintln!(
+                    "    ZEROPX tri={} fmt={} addr={:#07x} covered={covered} zfail={zfail} clear={clear_texel}",
+                    pt.tri_idx, pt.tex_spec.fmt, pt.tex_spec.base
+                );
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -2267,49 +3145,47 @@ fn plane_init(
 }
 
 #[inline(always)]
-fn clip_edge_span(
+fn clip_edge_span_fast(
     lo: &mut i32,
     hi: &mut i32,
     min_x: i32,
+    max_dx: f32,
     b_row: f32,
     db_dx: f32,
-    inv_db_dx: f32,
+    t: f32,
 ) -> bool {
     if db_dx > 1e-12 {
-        if b_row + db_dx * ((*hi - min_x) as f32) < -EDGE_EPS {
+        if b_row + db_dx * max_dx < -EDGE_EPS {
             return false;
         }
-        let max_dx = (*hi - min_x) as f32;
-        let t = (-EDGE_EPS - b_row) * inv_db_dx;
-        if t.is_finite() {
-            let est = min_x + t.floor().clamp(0.0, max_dx) as i32;
-            if est > *lo {
-                *lo = est;
-            }
+        let mut e = min_x + t.ceil().clamp(0.0, max_dx) as i32;
+        if b_row + db_dx * ((e - min_x) as f32) < -EDGE_EPS {
+            e += 1;
+        } else if e > min_x && b_row + db_dx * ((e - 1 - min_x) as f32) >= -EDGE_EPS {
+            e -= 1;
         }
-        while *lo <= *hi && b_row + db_dx * ((*lo - min_x) as f32) < -EDGE_EPS {
-            *lo += 1;
+        if e > *lo {
+            *lo = e;
         }
         *lo <= *hi
     } else if db_dx < -1e-12 {
-        if b_row + db_dx * ((*lo - min_x) as f32) < -EDGE_EPS {
+        if b_row < -EDGE_EPS {
             return false;
         }
-        let max_dx = (*hi - min_x) as f32;
-        let t = (-EDGE_EPS - b_row) * inv_db_dx;
-        if t.is_finite() {
-            let est = min_x + t.ceil().clamp(0.0, max_dx) as i32;
-            if est < *hi {
-                *hi = est;
-            }
+        let mut e = min_x + t.floor().clamp(0.0, max_dx) as i32;
+        if b_row + db_dx * ((e - min_x) as f32) < -EDGE_EPS {
+            e -= 1;
+        } else if e < min_x + max_dx as i32
+            && b_row + db_dx * ((e + 1 - min_x) as f32) >= -EDGE_EPS
+        {
+            e += 1;
         }
-        while *hi >= *lo && b_row + db_dx * ((*hi - min_x) as f32) < -EDGE_EPS {
-            *hi -= 1;
+        if e < *hi {
+            *hi = e;
         }
         *lo <= *hi
     } else {
-        b_row + db_dx * ((*lo - min_x) as f32) >= -EDGE_EPS
-            || b_row + db_dx * ((*hi - min_x) as f32) >= -EDGE_EPS
+        b_row >= -EDGE_EPS
     }
 }
 
@@ -2329,7 +3205,126 @@ fn sample_cached(spec: &TexSpec, texels: &[u32], u: f32, v: f32) -> u32 {
     texels[((ty << spec.w_shift) | tx) as usize]
 }
 
-/// Auto-vectorizable opaque flat-color untextured span kernel.
+#[inline(always)]
+fn sample_cached_fast<const REPEAT: bool>(
+    spec: &TexSpec,
+    tex: &[u32],
+    len_mask: usize,
+    tx: i32,
+    ty: i32,
+) -> u32 {
+    let idx = if REPEAT {
+        (((ty & spec.h_mask) << spec.w_shift) | (tx & spec.w_mask)) as usize
+    } else {
+        let (wx, wy) = spec.wrap_xy(tx, ty);
+        ((wy << spec.w_shift) | wx) as usize
+    };
+    tex[idx & len_mask]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shade_opaque_texel<const MODE: u8>(
+    fb_px: &mut u16,
+    a_px: &mut u8,
+    z_px: &mut f32,
+    z: f32,
+    packed: u32,
+    flat_rgb: (u32, u32, u32),
+    r_fp: i32,
+    g_fp: i32,
+    b_fp: i32,
+    write_alpha: bool,
+) {
+    *z_px = z;
+    let tc = unpack_texel_color(packed) as u32;
+    *fb_px = match MODE {
+        0 => (tc as u16) | 0x8000,
+        1 => pack_rgb5(
+            mod5(tc & 0x1F, flat_rgb.0),
+            mod5((tc >> 5) & 0x1F, flat_rgb.1),
+            mod5((tc >> 10) & 0x1F, flat_rgb.2),
+        ),
+        2 => {
+            let vr = (r_fp >> 16).clamp(0, 31) as u32;
+            let vg = (g_fp >> 16).clamp(0, 31) as u32;
+            let vb = (b_fp >> 16).clamp(0, 31) as u32;
+            pack_rgb5(
+                mod5(tc & 0x1F, vr),
+                mod5((tc >> 5) & 0x1F, vg),
+                mod5((tc >> 10) & 0x1F, vb),
+            )
+        }
+        3 => {
+            let ta = unpack_texel_alpha(packed);
+            if ta < 31 {
+                let inv_ta = 31 - ta;
+                pack_rgb5(
+                    div31_round((tc & 0x1F) * ta + flat_rgb.0 * inv_ta),
+                    div31_round(((tc >> 5) & 0x1F) * ta + flat_rgb.1 * inv_ta),
+                    div31_round(((tc >> 10) & 0x1F) * ta + flat_rgb.2 * inv_ta),
+                )
+            } else {
+                (tc as u16) | 0x8000
+            }
+        }
+        _ => {
+            let ta = unpack_texel_alpha(packed);
+            if ta < 31 {
+                let vr = (r_fp >> 16).clamp(0, 31) as u32;
+                let vg = (g_fp >> 16).clamp(0, 31) as u32;
+                let vb = (b_fp >> 16).clamp(0, 31) as u32;
+                let inv_ta = 31 - ta;
+                pack_rgb5(
+                    div31_round((tc & 0x1F) * ta + vr * inv_ta),
+                    div31_round(((tc >> 5) & 0x1F) * ta + vg * inv_ta),
+                    div31_round(((tc >> 10) & 0x1F) * ta + vb * inv_ta),
+                )
+            } else {
+                (tc as u16) | 0x8000
+            }
+        }
+    };
+    if write_alpha {
+        *a_px = 31;
+    }
+}
+
+/// Branchless auto-vectorizable opaque flat-color span kernel skipping alpha writes
+/// when the frame clear alpha is already 31 (common commercial 3D case).
+fn draw_span_opaque_solid_no_alpha<const WBUF: bool>(
+    fb_row: &mut [u16],
+    z_row: &mut [f32],
+    mut z: f32,
+    dz_dx: f32,
+    color: u16,
+) {
+    let mut z_chunks = z_row.chunks_exact_mut(4);
+    let mut fb_chunks = fb_row.chunks_exact_mut(4);
+    for (zc, fc) in (&mut z_chunks).zip(&mut fb_chunks) {
+        for i in 0..4 {
+            let zi = z + dz_dx * (i as f32);
+            let old_z = zc[i];
+            let pass = depth_pass::<WBUF>(zi, old_z);
+            zc[i] = if pass { zi } else { old_z };
+            fc[i] = if pass { color } else { fc[i] };
+        }
+        z += dz_dx * 4.0;
+    }
+    for (zp, fp) in z_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(fb_chunks.into_remainder().iter_mut())
+    {
+        let old_z = *zp;
+        let pass = depth_pass::<WBUF>(z, old_z);
+        *zp = if pass { z } else { old_z };
+        *fp = if pass { color } else { *fp };
+        z += dz_dx;
+    }
+}
+
+/// Branchless auto-vectorizable opaque flat-color untextured span kernel.
 fn draw_span_opaque_solid<const WBUF: bool>(
     fb_row: &mut [u16],
     a_row: &mut [u8],
@@ -2344,11 +3339,11 @@ fn draw_span_opaque_solid<const WBUF: bool>(
     for ((zc, fc), ac) in (&mut z_chunks).zip(&mut fb_chunks).zip(&mut a_chunks) {
         for i in 0..4 {
             let zi = z + dz_dx * (i as f32);
-            if depth_pass::<WBUF>(zi, zc[i]) {
-                zc[i] = zi;
-                fc[i] = color;
-                ac[i] = 31;
-            }
+            let old_z = zc[i];
+            let pass = depth_pass::<WBUF>(zi, old_z);
+            zc[i] = if pass { zi } else { old_z };
+            fc[i] = if pass { color } else { fc[i] };
+            ac[i] = if pass { 31 } else { ac[i] };
         }
         z += dz_dx * 4.0;
     }
@@ -2358,11 +3353,11 @@ fn draw_span_opaque_solid<const WBUF: bool>(
         .zip(fb_chunks.into_remainder().iter_mut())
         .zip(a_chunks.into_remainder().iter_mut())
     {
-        if depth_pass::<WBUF>(z, *zp) {
-            *zp = z;
-            *fp = color;
-            *ap = 31;
-        }
+        let old_z = *zp;
+        let pass = depth_pass::<WBUF>(z, old_z);
+        *zp = if pass { z } else { old_z };
+        *fp = if pass { color } else { *fp };
+        *ap = if pass { 31 } else { *ap };
         z += dz_dx;
     }
 }
@@ -2373,64 +3368,112 @@ fn draw_span_opaque_gouraud<const WBUF: bool>(
     z_row: &mut [f32],
     mut cur: SpanStart,
     step: &SpanStep,
+    skip_alpha: bool,
 ) {
-    let mut r_fp = (cur.r * 65536.0) as i64;
-    let mut g_fp = (cur.g * 65536.0) as i64;
-    let mut b_fp = (cur.b * 65536.0) as i64;
-    let dr_fp = (step.dr_dx * 65536.0).round() as i64;
-    let dg_fp = (step.dg_dx * 65536.0).round() as i64;
-    let db_fp = (step.db_dx * 65536.0).round() as i64;
+    let mut r_fp = (cur.r * 65536.0) as i32 + 0x8000;
+    let mut g_fp = (cur.g * 65536.0) as i32 + 0x8000;
+    let mut b_fp = (cur.b * 65536.0) as i32 + 0x8000;
+    let dr_fp = (step.dr_dx * 65536.0).round() as i32;
+    let dg_fp = (step.dg_dx * 65536.0).round() as i32;
+    let db_fp = (step.db_dx * 65536.0).round() as i32;
 
-    for i in 0..fb_row.len() {
-        if depth_pass::<WBUF>(cur.z, z_row[i]) {
-            z_row[i] = cur.z;
-            let r = ((r_fp + 0x8000) >> 16).clamp(0, 31) as u32;
-            let g = ((g_fp + 0x8000) >> 16).clamp(0, 31) as u32;
-            let b = ((b_fp + 0x8000) >> 16).clamp(0, 31) as u32;
-            fb_row[i] = pack_rgb5(r, g, b);
-            a_row[i] = 31;
-        }
-        cur.z += step.dz_dx;
-        r_fp += dr_fp;
-        g_fp += dg_fp;
-        b_fp += db_fp;
-    }
-}
-
-/// Fast path for opaque flat-white (0x7FFF) cached textured triangles (identity modulate).
-fn draw_span_tex_white<const WBUF: bool, const AFFINE: bool>(
-    fb_row: &mut [u16],
-    a_row: &mut [u8],
-    z_row: &mut [f32],
-    mut cur: SpanStart,
-    step: &SpanStep,
-    spec: &TexSpec,
-    texels: &[u32],
-) {
-    for i in 0..fb_row.len() {
-        if depth_pass::<WBUF>(cur.z, z_row[i]) {
-            let (u, v) = if AFFINE {
-                (cur.uw, cur.vw)
-            } else {
-                let inv_iw = 1.0 / cur.iw;
-                (cur.uw * inv_iw, cur.vw * inv_iw)
-            };
-            let packed = sample_cached(spec, texels, u, v);
-            if packed != 0 {
-                z_row[i] = cur.z;
-                fb_row[i] = unpack_texel_color(packed) | 0x8000;
-                a_row[i] = 31;
+    if skip_alpha {
+        for (zp, fp) in z_row.iter_mut().zip(fb_row.iter_mut()) {
+            if depth_pass::<WBUF>(cur.z, *zp) {
+                *zp = cur.z;
+                let r = (r_fp >> 16).clamp(0, 31) as u32;
+                let g = (g_fp >> 16).clamp(0, 31) as u32;
+                let b = (b_fp >> 16).clamp(0, 31) as u32;
+                *fp = pack_rgb5(r, g, b);
             }
+            cur.z += step.dz_dx;
+            r_fp = r_fp.wrapping_add(dr_fp);
+            g_fp = g_fp.wrapping_add(dg_fp);
+            b_fp = b_fp.wrapping_add(db_fp);
         }
-        cur.z += step.dz_dx;
-        cur.iw += step.diw_dx;
-        cur.uw += step.duw_dx;
-        cur.vw += step.dvw_dx;
+    } else {
+        for ((zp, fp), ap) in z_row.iter_mut().zip(fb_row.iter_mut()).zip(a_row.iter_mut()) {
+            if depth_pass::<WBUF>(cur.z, *zp) {
+                *zp = cur.z;
+                let r = (r_fp >> 16).clamp(0, 31) as u32;
+                let g = (g_fp >> 16).clamp(0, 31) as u32;
+                let b = (b_fp >> 16).clamp(0, 31) as u32;
+                *fp = pack_rgb5(r, g, b);
+                *ap = 31;
+            }
+            cur.z += step.dz_dx;
+            r_fp = r_fp.wrapping_add(dr_fp);
+            g_fp = g_fp.wrapping_add(dg_fp);
+            b_fp = b_fp.wrapping_add(db_fp);
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_span_tex_mod<const WBUF: bool>(
+fn dispatch_tex_cached(
+    fb_row: &mut [u16],
+    a_row: &mut [u8],
+    z_row: &mut [f32],
+    cur: SpanStart,
+    step: &SpanStep,
+    spec: &TexSpec,
+    texels: &[u32],
+    wbuf: bool,
+    affine: bool,
+    repeat: bool,
+    mode: u8,
+    skip_alpha: bool,
+) {
+    let write_alpha = !skip_alpha;
+    match (wbuf, affine, repeat, mode) {
+        (false, false, true, 0) => draw_span_tex_cached::<false, false, true, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, true, 1) => draw_span_tex_cached::<false, false, true, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, true, 2) => draw_span_tex_cached::<false, false, true, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, true, 3) => draw_span_tex_cached::<false, false, true, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, true, _) => draw_span_tex_cached::<false, false, true, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, false, 0) => draw_span_tex_cached::<false, false, false, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, false, 1) => draw_span_tex_cached::<false, false, false, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, false, 2) => draw_span_tex_cached::<false, false, false, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, false, 3) => draw_span_tex_cached::<false, false, false, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, false, false, _) => draw_span_tex_cached::<false, false, false, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, true, 0) => draw_span_tex_cached::<false, true, true, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, true, 1) => draw_span_tex_cached::<false, true, true, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, true, 2) => draw_span_tex_cached::<false, true, true, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, true, 3) => draw_span_tex_cached::<false, true, true, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, true, _) => draw_span_tex_cached::<false, true, true, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, false, 0) => draw_span_tex_cached::<false, true, false, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, false, 1) => draw_span_tex_cached::<false, true, false, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, false, 2) => draw_span_tex_cached::<false, true, false, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, false, 3) => draw_span_tex_cached::<false, true, false, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (false, true, false, _) => draw_span_tex_cached::<false, true, false, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, true, 0) => draw_span_tex_cached::<true, false, true, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, true, 1) => draw_span_tex_cached::<true, false, true, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, true, 2) => draw_span_tex_cached::<true, false, true, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, true, 3) => draw_span_tex_cached::<true, false, true, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, true, _) => draw_span_tex_cached::<true, false, true, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, false, 0) => draw_span_tex_cached::<true, false, false, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, false, 1) => draw_span_tex_cached::<true, false, false, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, false, 2) => draw_span_tex_cached::<true, false, false, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, false, 3) => draw_span_tex_cached::<true, false, false, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, false, false, _) => draw_span_tex_cached::<true, false, false, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, true, 0) => draw_span_tex_cached::<true, true, true, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, true, 1) => draw_span_tex_cached::<true, true, true, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, true, 2) => draw_span_tex_cached::<true, true, true, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, true, 3) => draw_span_tex_cached::<true, true, true, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, true, _) => draw_span_tex_cached::<true, true, true, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, false, 0) => draw_span_tex_cached::<true, true, false, 0>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, false, 1) => draw_span_tex_cached::<true, true, false, 1>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, false, 2) => draw_span_tex_cached::<true, true, false, 2>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, false, 3) => draw_span_tex_cached::<true, true, false, 3>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+        (true, true, false, _) => draw_span_tex_cached::<true, true, false, 4>(fb_row, a_row, z_row, cur, step, spec, texels, write_alpha),
+    }
+}
+
+/// Fast opaque cached-texture span kernel using 16-pixel affine perspective subspan stepping
+/// (with exact per-pixel fallback on steep foreshortening), fixed-point 16.16 UV/color stepping,
+/// and power-of-2 masked bounds-check-free sampling.
+#[allow(clippy::too_many_arguments)]
+fn draw_span_tex_cached<const WBUF: bool, const AFFINE: bool, const REPEAT: bool, const MODE: u8>(
     fb_row: &mut [u16],
     a_row: &mut [u8],
     z_row: &mut [f32],
@@ -2438,107 +3481,528 @@ fn draw_span_tex_mod<const WBUF: bool>(
     step: &SpanStep,
     spec: &TexSpec,
     texels: &[u32],
-    affine: bool,
-    flat_col: bool,
+    write_alpha: bool,
 ) {
-    let mut r_fp = (cur.r * 65536.0) as i64;
-    let mut g_fp = (cur.g * 65536.0) as i64;
-    let mut b_fp = (cur.b * 65536.0) as i64;
-    let dr_fp = (step.dr_dx * 65536.0).round() as i64;
-    let dg_fp = (step.dg_dx * 65536.0).round() as i64;
-    let db_fp = (step.db_dx * 65536.0).round() as i64;
-    let (fr, fg, fb_c) = step.flat_rgb;
+    let expected = (spec.w as usize) * (spec.h as usize);
+    if expected == 0 || !expected.is_power_of_two() || texels.len() < expected {
+        return;
+    }
+    let tex = &texels[..expected];
+    let len_mask = expected - 1;
+    let len = fb_row.len();
+    if len == 0 {
+        return;
+    }
 
-    for i in 0..fb_row.len() {
-        if depth_pass::<WBUF>(cur.z, z_row[i]) {
-            let (u, v) = if affine {
-                (cur.uw, cur.vw)
-            } else {
-                let inv_iw = 1.0 / cur.iw;
-                (cur.uw * inv_iw, cur.vw * inv_iw)
-            };
-            let packed = sample_cached(spec, texels, u, v);
-            if packed != 0 {
-                let tc = unpack_texel_color(packed) as u32;
-                let (vr, vg, vb) = if flat_col {
-                    (fr, fg, fb_c)
-                } else {
-                    (
-                        ((r_fp + 0x8000) >> 16).clamp(0, 31) as u32,
-                        ((g_fp + 0x8000) >> 16).clamp(0, 31) as u32,
-                        ((b_fp + 0x8000) >> 16).clamp(0, 31) as u32,
-                    )
-                };
-                z_row[i] = cur.z;
-                fb_row[i] = pack_rgb5(
-                    mod5(tc & 0x1F, vr),
-                    mod5((tc >> 5) & 0x1F, vg),
-                    mod5((tc >> 10) & 0x1F, vb),
-                );
-                a_row[i] = 31;
+    let mut r_fp = if MODE == 2 || MODE == 4 { (cur.r * 65536.0) as i32 + 0x8000 } else { 0 };
+    let mut g_fp = if MODE == 2 || MODE == 4 { (cur.g * 65536.0) as i32 + 0x8000 } else { 0 };
+    let mut b_fp = if MODE == 2 || MODE == 4 { (cur.b * 65536.0) as i32 + 0x8000 } else { 0 };
+    let dr_fp = if MODE == 2 || MODE == 4 { (step.dr_dx * 65536.0).round() as i32 } else { 0 };
+    let dg_fp = if MODE == 2 || MODE == 4 { (step.dg_dx * 65536.0).round() as i32 } else { 0 };
+    let db_fp = if MODE == 2 || MODE == 4 { (step.db_dx * 65536.0).round() as i32 } else { 0 };
+
+    if AFFINE {
+        let u_end = cur.uw + step.duw_dx * (len as f32);
+        let v_end = cur.vw + step.dvw_dx * (len as f32);
+        if cur.uw.abs().max(u_end.abs()).max(cur.vw.abs().max(v_end.abs())) < 16384.0 {
+            let mut u_fp = (cur.uw * 65536.0) as i32;
+            let mut v_fp = (cur.vw * 65536.0) as i32;
+            let du_fp = (step.duw_dx * 65536.0).round() as i32;
+            let dv_fp = (step.dvw_dx * 65536.0).round() as i32;
+            for ((zp, fp), ap) in z_row.iter_mut().zip(fb_row.iter_mut()).zip(a_row.iter_mut()) {
+                if depth_pass::<WBUF>(cur.z, *zp) {
+                    let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, u_fp >> 16, v_fp >> 16);
+                    if packed != 0 {
+                        shade_opaque_texel::<MODE>(fp, ap, zp, cur.z, packed, step.flat_rgb, r_fp, g_fp, b_fp, write_alpha);
+                    }
+                }
+                cur.z += step.dz_dx;
+                u_fp = u_fp.wrapping_add(du_fp);
+                v_fp = v_fp.wrapping_add(dv_fp);
+                if MODE == 2 || MODE == 4 {
+                    r_fp = r_fp.wrapping_add(dr_fp);
+                    g_fp = g_fp.wrapping_add(dg_fp);
+                    b_fp = b_fp.wrapping_add(db_fp);
+                }
+            }
+        } else {
+            for ((zp, fp), ap) in z_row.iter_mut().zip(fb_row.iter_mut()).zip(a_row.iter_mut()) {
+                if depth_pass::<WBUF>(cur.z, *zp) {
+                    let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, cur.uw.floor() as i32, cur.vw.floor() as i32);
+                    if packed != 0 {
+                        shade_opaque_texel::<MODE>(fp, ap, zp, cur.z, packed, step.flat_rgb, r_fp, g_fp, b_fp, write_alpha);
+                    }
+                }
+                cur.z += step.dz_dx;
+                cur.uw += step.duw_dx;
+                cur.vw += step.dvw_dx;
+                if MODE == 2 || MODE == 4 {
+                    r_fp = r_fp.wrapping_add(dr_fp);
+                    g_fp = g_fp.wrapping_add(dg_fp);
+                    b_fp = b_fp.wrapping_add(db_fp);
+                }
             }
         }
-        cur.z += step.dz_dx;
-        cur.iw += step.diw_dx;
-        cur.uw += step.duw_dx;
-        cur.vw += step.dvw_dx;
-        r_fp += dr_fp;
-        g_fp += dg_fp;
-        b_fp += db_fp;
+        return;
+    }
+
+    let mut idx = 0usize;
+    let mut iw0 = cur.iw;
+    let mut uw0 = cur.uw;
+    let mut vw0 = cur.vw;
+    let mut cached_inv0 = -1.0f32;
+    while idx < len {
+        let n = (len - idx).min(SUBSPAN);
+        let z_sub = &mut z_row[idx..idx + n];
+        let fb_sub = &mut fb_row[idx..idx + n];
+        let a_sub = &mut a_row[idx..idx + n];
+        let nf = n as f32;
+        let iw_next = iw0 + step.diw_dx * nf;
+        let uw_next = uw0 + step.duw_dx * nf;
+        let vw_next = vw0 + step.dvw_dx * nf;
+        let iw_diff = (iw_next - iw0).abs();
+        let mild_persp = n >= 4 && iw0 > 0.0 && iw_next > 0.0 && iw_diff <= 0.04 * (iw0 + iw_next);
+        if mild_persp {
+            let inv0 = if cached_inv0 > 0.0 { cached_inv0 } else { 1.0 / iw0 };
+            let inv_next = 1.0 / iw_next;
+            let u0 = uw0 * inv0;
+            let v0 = vw0 * inv0;
+            let u_next = uw_next * inv_next;
+            let v_next = vw_next * inv_next;
+            let uv_ok = ((u_next - u0).abs() + (v_next - v0).abs()) * iw_diff
+                <= 0.01 * (iw0 + iw_next)
+                && u0.abs().max(u_next.abs()).max(v0.abs().max(v_next.abs())) < 16384.0;
+            if uv_ok {
+                let mut u_fp = (u0 * 65536.0) as i32;
+                let mut v_fp = (v0 * 65536.0) as i32;
+                let scale = INV_SUBSPAN_65536[n];
+                let du_fp = ((u_next - u0) * scale).round() as i32;
+                let dv_fp = ((v_next - v0) * scale).round() as i32;
+                for ((zp, fp), ap) in z_sub.iter_mut().zip(fb_sub.iter_mut()).zip(a_sub.iter_mut()) {
+                    if depth_pass::<WBUF>(cur.z, *zp) {
+                        let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, u_fp >> 16, v_fp >> 16);
+                        if packed != 0 {
+                            shade_opaque_texel::<MODE>(fp, ap, zp, cur.z, packed, step.flat_rgb, r_fp, g_fp, b_fp, write_alpha);
+                        }
+                    }
+                    cur.z += step.dz_dx;
+                    u_fp = u_fp.wrapping_add(du_fp);
+                    v_fp = v_fp.wrapping_add(dv_fp);
+                    if MODE == 2 || MODE == 4 {
+                        r_fp = r_fp.wrapping_add(dr_fp);
+                        g_fp = g_fp.wrapping_add(dg_fp);
+                        b_fp = b_fp.wrapping_add(db_fp);
+                    }
+                }
+                idx += n;
+                iw0 = iw_next;
+                uw0 = uw_next;
+                vw0 = vw_next;
+                cached_inv0 = inv_next;
+                continue;
+            }
+            cached_inv0 = inv_next;
+        } else {
+            cached_inv0 = -1.0;
+        }
+        let mut iw = iw0;
+        let mut uw = uw0;
+        let mut vw = vw0;
+        for ((zp, fp), ap) in z_sub.iter_mut().zip(fb_sub.iter_mut()).zip(a_sub.iter_mut()) {
+            if depth_pass::<WBUF>(cur.z, *zp) {
+                let inv = 1.0 / iw;
+                let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, (uw * inv).floor() as i32, (vw * inv).floor() as i32);
+                if packed != 0 {
+                    shade_opaque_texel::<MODE>(fp, ap, zp, cur.z, packed, step.flat_rgb, r_fp, g_fp, b_fp, write_alpha);
+                }
+            }
+            cur.z += step.dz_dx;
+            iw += step.diw_dx;
+            uw += step.duw_dx;
+            vw += step.dvw_dx;
+            if MODE == 2 || MODE == 4 {
+                r_fp = r_fp.wrapping_add(dr_fp);
+                g_fp = g_fp.wrapping_add(dg_fp);
+                b_fp = b_fp.wrapping_add(db_fp);
+            }
+        }
+        idx += n;
+        iw0 = iw_next;
+        uw0 = uw_next;
+        vw0 = vw_next;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_span_tex_decal<const WBUF: bool>(
+fn dispatch_trans_span(
     fb_row: &mut [u16],
     a_row: &mut [u8],
     z_row: &mut [f32],
+    tid_row: &mut [u8],
+    cur: SpanStart,
+    step: &SpanStep,
+    tex_spec: Option<&TexSpec>,
+    cached_tex: Option<&[u32]>,
+    vram: Option<&TextureView<'_>>,
+    wbuf: bool,
+    affine: bool,
+    repeat: bool,
+    flat_col: bool,
+    opaque_clear: bool,
+    pal_lut: &mut [u16; 256],
+    blk_cache: &mut CompressedBlockCache,
+) {
+    if let (Some(spec), Some(texels)) = (tex_spec, cached_tex) {
+        match (wbuf, affine, repeat) {
+            (false, false, true) => draw_span_trans_cached::<false, false, true>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (false, false, false) => draw_span_trans_cached::<false, false, false>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (false, true, true) => draw_span_trans_cached::<false, true, true>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (false, true, false) => draw_span_trans_cached::<false, true, false>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (true, false, true) => draw_span_trans_cached::<true, false, true>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (true, false, false) => draw_span_trans_cached::<true, false, false>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (true, true, true) => draw_span_trans_cached::<true, true, true>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+            (true, true, false) => draw_span_trans_cached::<true, true, false>(fb_row, a_row, z_row, tid_row, cur, step, spec, texels, flat_col, opaque_clear),
+        }
+    } else if tex_spec.is_none() {
+        draw_span_trans_solid(fb_row, a_row, z_row, tid_row, cur, step, wbuf, flat_col, opaque_clear);
+    } else if let Some(view) = vram {
+        draw_span_trans(fb_row, a_row, z_row, tid_row, cur, step, tex_spec, cached_tex, view, wbuf, affine, pal_lut, blk_cache);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shade_trans_pixel(
+    fb_px: &mut u16,
+    a_px: &mut u8,
+    z_px: &mut f32,
+    tid_px: &mut u8,
+    z: f32,
+    r: u32,
+    g: u32,
+    b: u32,
+    alpha: u32,
+    step: &SpanStep,
+    opaque_clear: bool,
+) {
+    if alpha >= 31 {
+        *z_px = z;
+        *fb_px = pack_rgb5(r, g, b);
+        *a_px = 31;
+    } else if alpha > 0 && *tid_px != step.poly_id {
+        *tid_px = step.poly_id;
+        if step.trans_depth_write {
+            *z_px = z;
+        }
+        let dst = if opaque_clear || (*fb_px & 0x8000 != 0) { *fb_px } else { step.clear };
+        let a_q = alpha as u8;
+        if opaque_clear || (dst & 0x8000 != 0) {
+            let d = u32::from(dst & 0x7FFF);
+            let inv_a = 31 - alpha;
+            let rr = div31_round(r * alpha + (d & 0x1F) * inv_a);
+            let gg = div31_round(g * alpha + ((d >> 5) & 0x1F) * inv_a);
+            let bb = div31_round(b * alpha + ((d >> 10) & 0x1F) * inv_a);
+            *fb_px = pack_rgb5(rr, gg, bb);
+            *a_px = (*a_px).max(a_q);
+        } else {
+            *fb_px = pack_rgb5(r, g, b);
+            *a_px = a_q;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shade_trans_texel(
+    fb_px: &mut u16,
+    a_px: &mut u8,
+    z_px: &mut f32,
+    tid_px: &mut u8,
+    z: f32,
+    packed: u32,
+    vr: u32,
+    vg: u32,
+    vb: u32,
+    step: &SpanStep,
+    opaque_clear: bool,
+) {
+    let tc = unpack_texel_color(packed) as u32;
+    let ta = unpack_texel_alpha(packed);
+    let (r, g, b, alpha) = if step.decal {
+        if ta < 31 {
+            let inv_ta = 31 - ta;
+            (
+                div31_round((tc & 0x1F) * ta + vr * inv_ta),
+                div31_round(((tc >> 5) & 0x1F) * ta + vg * inv_ta),
+                div31_round(((tc >> 10) & 0x1F) * ta + vb * inv_ta),
+                step.poly_a_u32,
+            )
+        } else {
+            (tc & 0x1F, (tc >> 5) & 0x1F, (tc >> 10) & 0x1F, step.poly_a_u32)
+        }
+    } else {
+        (
+            mod5(tc & 0x1F, vr),
+            mod5((tc >> 5) & 0x1F, vg),
+            mod5((tc >> 10) & 0x1F, vb),
+            div31_round(step.poly_a_u32 * ta),
+        )
+    };
+    shade_trans_pixel(fb_px, a_px, z_px, tid_px, z, r, g, b, alpha, step, opaque_clear);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_span_trans_solid(
+    fb_row: &mut [u16],
+    a_row: &mut [u8],
+    z_row: &mut [f32],
+    tid_row: &mut [u8],
+    mut cur: SpanStart,
+    step: &SpanStep,
+    wbuf: bool,
+    flat_col: bool,
+    opaque_clear: bool,
+) {
+    let mut r_fp = (cur.r * 65536.0) as i32 + 0x8000;
+    let mut g_fp = (cur.g * 65536.0) as i32 + 0x8000;
+    let mut b_fp = (cur.b * 65536.0) as i32 + 0x8000;
+    let dr_fp = (step.dr_dx * 65536.0).round() as i32;
+    let dg_fp = (step.dg_dx * 65536.0).round() as i32;
+    let db_fp = (step.db_dx * 65536.0).round() as i32;
+    let (fr, fg, fb_c) = step.flat_rgb;
+    for (((zp, fp), ap), tp) in z_row
+        .iter_mut()
+        .zip(fb_row.iter_mut())
+        .zip(a_row.iter_mut())
+        .zip(tid_row.iter_mut())
+    {
+        let pass = if wbuf { cur.z > *zp } else { cur.z < *zp };
+        if pass {
+            let (vr, vg, vb) = if flat_col {
+                (fr, fg, fb_c)
+            } else {
+                (
+                    (r_fp >> 16).clamp(0, 31) as u32,
+                    (g_fp >> 16).clamp(0, 31) as u32,
+                    (b_fp >> 16).clamp(0, 31) as u32,
+                )
+            };
+            shade_trans_pixel(fp, ap, zp, tp, cur.z, vr, vg, vb, step.poly_a_u32, step, opaque_clear);
+        }
+        cur.z += step.dz_dx;
+        if !flat_col {
+            r_fp = r_fp.wrapping_add(dr_fp);
+            g_fp = g_fp.wrapping_add(dg_fp);
+            b_fp = b_fp.wrapping_add(db_fp);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_span_trans_cached<const WBUF: bool, const AFFINE: bool, const REPEAT: bool>(
+    fb_row: &mut [u16],
+    a_row: &mut [u8],
+    z_row: &mut [f32],
+    tid_row: &mut [u8],
     mut cur: SpanStart,
     step: &SpanStep,
     spec: &TexSpec,
     texels: &[u32],
-    affine: bool,
     flat_col: bool,
+    opaque_clear: bool,
 ) {
+    let expected = (spec.w as usize) * (spec.h as usize);
+    if expected == 0 || !expected.is_power_of_two() || texels.len() < expected {
+        return;
+    }
+    let tex = &texels[..expected];
+    let len_mask = expected - 1;
+    let len = fb_row.len();
+    if len == 0 {
+        return;
+    }
+    let mut r_fp = (cur.r * 65536.0) as i32 + 0x8000;
+    let mut g_fp = (cur.g * 65536.0) as i32 + 0x8000;
+    let mut b_fp = (cur.b * 65536.0) as i32 + 0x8000;
+    let dr_fp = (step.dr_dx * 65536.0).round() as i32;
+    let dg_fp = (step.dg_dx * 65536.0).round() as i32;
+    let db_fp = (step.db_dx * 65536.0).round() as i32;
     let (fr, fg, fb_c) = step.flat_rgb;
-    for i in 0..fb_row.len() {
-        if depth_pass::<WBUF>(cur.z, z_row[i]) {
-            let (u, v) = if affine {
-                (cur.uw, cur.vw)
-            } else {
-                let inv_iw = 1.0 / cur.iw;
-                (cur.uw * inv_iw, cur.vw * inv_iw)
-            };
-            let packed = sample_cached(spec, texels, u, v);
-            if packed != 0 {
-                let tc = unpack_texel_color(packed) as u32;
-                let ta = unpack_texel_alpha(packed);
-                z_row[i] = cur.z;
-                if ta < 31 {
+    let skip_same_id = !step.decal && step.poly_a_u32 < 31;
+
+    if AFFINE {
+        let u_end = cur.uw + step.duw_dx * (len as f32);
+        let v_end = cur.vw + step.dvw_dx * (len as f32);
+        if cur.uw.abs().max(u_end.abs()).max(cur.vw.abs().max(v_end.abs())) < 16384.0 {
+            let mut u_fp = (cur.uw * 65536.0) as i32;
+            let mut v_fp = (cur.vw * 65536.0) as i32;
+            let du_fp = (step.duw_dx * 65536.0).round() as i32;
+            let dv_fp = (step.dvw_dx * 65536.0).round() as i32;
+            for (((zp, fp), ap), tp) in z_row.iter_mut().zip(fb_row.iter_mut()).zip(a_row.iter_mut()).zip(tid_row.iter_mut()) {
+                if (!skip_same_id || *tp != step.poly_id) && depth_pass::<WBUF>(cur.z, *zp) {
+                    let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, u_fp >> 16, v_fp >> 16);
+                    if packed != 0 {
+                        let (vr, vg, vb) = if flat_col {
+                            (fr, fg, fb_c)
+                        } else {
+                            (
+                                (r_fp >> 16).clamp(0, 31) as u32,
+                                (g_fp >> 16).clamp(0, 31) as u32,
+                                (b_fp >> 16).clamp(0, 31) as u32,
+                            )
+                        };
+                        shade_trans_texel(fp, ap, zp, tp, cur.z, packed, vr, vg, vb, step, opaque_clear);
+                    }
+                }
+                cur.z += step.dz_dx;
+                u_fp = u_fp.wrapping_add(du_fp);
+                v_fp = v_fp.wrapping_add(dv_fp);
+                if !flat_col {
+                    r_fp = r_fp.wrapping_add(dr_fp);
+                    g_fp = g_fp.wrapping_add(dg_fp);
+                    b_fp = b_fp.wrapping_add(db_fp);
+                }
+            }
+            return;
+        }
+    }
+
+    let mut idx = 0usize;
+    let mut iw0 = cur.iw;
+    let mut uw0 = cur.uw;
+    let mut vw0 = cur.vw;
+    let mut cached_inv0 = -1.0f32;
+    while idx < len {
+        let n = (len - idx).min(SUBSPAN);
+        let z_sub = &mut z_row[idx..idx + n];
+        let fb_sub = &mut fb_row[idx..idx + n];
+        let a_sub = &mut a_row[idx..idx + n];
+        let t_sub = &mut tid_row[idx..idx + n];
+        if AFFINE {
+            let mut uw = uw0;
+            let mut vw = vw0;
+            for (((zp, fp), ap), tp) in z_sub.iter_mut().zip(fb_sub.iter_mut()).zip(a_sub.iter_mut()).zip(t_sub.iter_mut()) {
+                if (!skip_same_id || *tp != step.poly_id) && depth_pass::<WBUF>(cur.z, *zp) {
+                    let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, uw.floor() as i32, vw.floor() as i32);
+                    if packed != 0 {
+                        let (vr, vg, vb) = if flat_col {
+                            (fr, fg, fb_c)
+                        } else {
+                            (
+                                (r_fp >> 16).clamp(0, 31) as u32,
+                                (g_fp >> 16).clamp(0, 31) as u32,
+                                (b_fp >> 16).clamp(0, 31) as u32,
+                            )
+                        };
+                        shade_trans_texel(fp, ap, zp, tp, cur.z, packed, vr, vg, vb, step, opaque_clear);
+                    }
+                }
+                cur.z += step.dz_dx;
+                uw += step.duw_dx;
+                vw += step.dvw_dx;
+                if !flat_col {
+                    r_fp = r_fp.wrapping_add(dr_fp);
+                    g_fp = g_fp.wrapping_add(dg_fp);
+                    b_fp = b_fp.wrapping_add(db_fp);
+                }
+            }
+            idx += n;
+            uw0 = uw;
+            vw0 = vw;
+            continue;
+        }
+        let nf = n as f32;
+        let iw_next = iw0 + step.diw_dx * nf;
+        let uw_next = uw0 + step.duw_dx * nf;
+        let vw_next = vw0 + step.dvw_dx * nf;
+        let iw_diff = (iw_next - iw0).abs();
+        let mild_persp = n >= 4 && iw0 > 0.0 && iw_next > 0.0 && iw_diff <= 0.04 * (iw0 + iw_next);
+        if mild_persp {
+            let inv0 = if cached_inv0 > 0.0 { cached_inv0 } else { 1.0 / iw0 };
+            let inv_next = 1.0 / iw_next;
+            let u0 = uw0 * inv0;
+            let v0 = vw0 * inv0;
+            let u_next = uw_next * inv_next;
+            let v_next = vw_next * inv_next;
+            let uv_ok = ((u_next - u0).abs() + (v_next - v0).abs()) * iw_diff
+                <= 0.01 * (iw0 + iw_next)
+                && u0.abs().max(u_next.abs()).max(v0.abs().max(v_next.abs())) < 16384.0;
+            if uv_ok {
+                let mut u_fp = (u0 * 65536.0) as i32;
+                let mut v_fp = (v0 * 65536.0) as i32;
+                let scale = INV_SUBSPAN_65536[n];
+                let du_fp = ((u_next - u0) * scale).round() as i32;
+                let dv_fp = ((v_next - v0) * scale).round() as i32;
+                for (((zp, fp), ap), tp) in z_sub.iter_mut().zip(fb_sub.iter_mut()).zip(a_sub.iter_mut()).zip(t_sub.iter_mut()) {
+                    if (!skip_same_id || *tp != step.poly_id) && depth_pass::<WBUF>(cur.z, *zp) {
+                        let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, u_fp >> 16, v_fp >> 16);
+                        if packed != 0 {
+                            let (vr, vg, vb) = if flat_col {
+                                (fr, fg, fb_c)
+                            } else {
+                                (
+                                    (r_fp >> 16).clamp(0, 31) as u32,
+                                    (g_fp >> 16).clamp(0, 31) as u32,
+                                    (b_fp >> 16).clamp(0, 31) as u32,
+                                )
+                            };
+                            shade_trans_texel(fp, ap, zp, tp, cur.z, packed, vr, vg, vb, step, opaque_clear);
+                        }
+                    }
+                    cur.z += step.dz_dx;
+                    u_fp = u_fp.wrapping_add(du_fp);
+                    v_fp = v_fp.wrapping_add(dv_fp);
+                    if !flat_col {
+                        r_fp = r_fp.wrapping_add(dr_fp);
+                        g_fp = g_fp.wrapping_add(dg_fp);
+                        b_fp = b_fp.wrapping_add(db_fp);
+                    }
+                }
+                idx += n;
+                iw0 = iw_next;
+                uw0 = uw_next;
+                vw0 = vw_next;
+                cached_inv0 = inv_next;
+                continue;
+            }
+            cached_inv0 = inv_next;
+        } else {
+            cached_inv0 = -1.0;
+        }
+        let mut iw = iw0;
+        let mut uw = uw0;
+        let mut vw = vw0;
+        for (((zp, fp), ap), tp) in z_sub.iter_mut().zip(fb_sub.iter_mut()).zip(a_sub.iter_mut()).zip(t_sub.iter_mut()) {
+            if (!skip_same_id || *tp != step.poly_id) && depth_pass::<WBUF>(cur.z, *zp) {
+                let inv = 1.0 / iw;
+                let packed = sample_cached_fast::<REPEAT>(spec, tex, len_mask, (uw * inv).floor() as i32, (vw * inv).floor() as i32);
+                if packed != 0 {
                     let (vr, vg, vb) = if flat_col {
                         (fr, fg, fb_c)
                     } else {
-                        (quant5_u32(cur.r), quant5_u32(cur.g), quant5_u32(cur.b))
+                        (
+                            (r_fp >> 16).clamp(0, 31) as u32,
+                            (g_fp >> 16).clamp(0, 31) as u32,
+                            (b_fp >> 16).clamp(0, 31) as u32,
+                        )
                     };
-                    let inv_ta = 31 - ta;
-                    fb_row[i] = pack_rgb5(
-                        ((tc & 0x1F) * ta + vr * inv_ta + 15) / 31,
-                        (((tc >> 5) & 0x1F) * ta + vg * inv_ta + 15) / 31,
-                        (((tc >> 10) & 0x1F) * ta + vb * inv_ta + 15) / 31,
-                    );
-                } else {
-                    fb_row[i] = (tc as u16) | 0x8000;
+                    shade_trans_texel(fp, ap, zp, tp, cur.z, packed, vr, vg, vb, step, opaque_clear);
                 }
-                a_row[i] = 31;
+            }
+            cur.z += step.dz_dx;
+            iw += step.diw_dx;
+            uw += step.duw_dx;
+            vw += step.dvw_dx;
+            if !flat_col {
+                r_fp = r_fp.wrapping_add(dr_fp);
+                g_fp = g_fp.wrapping_add(dg_fp);
+                b_fp = b_fp.wrapping_add(db_fp);
             }
         }
-        cur.z += step.dz_dx;
-        cur.iw += step.diw_dx;
-        cur.uw += step.duw_dx;
-        cur.vw += step.dvw_dx;
-        cur.r += step.dr_dx;
-        cur.g += step.dg_dx;
-        cur.b += step.db_dx;
+        idx += n;
+        iw0 = iw_next;
+        uw0 = uw_next;
+        vw0 = vw_next;
     }
 }
 
@@ -2717,7 +4181,7 @@ fn draw_span_general(
     affine: bool,
     tex_spec: Option<&TexSpec>,
     cached_tex: Option<&[u32]>,
-    vram: &TextureView<'_>,
+    vram: Option<&TextureView<'_>>,
     pal_lut: &mut [u16; 256],
     blk_cache: &mut CompressedBlockCache,
     wrote_px: &mut bool,
@@ -2748,7 +4212,10 @@ fn draw_span_general(
                     };
                     let packed = match cached_tex {
                         Some(texels) => sample_cached(spec, texels, u, v),
-                        None => spec.fetch_packed_uncached(vram, u.floor() as i32, v.floor() as i32, pal_lut, blk_cache),
+                        None => match vram {
+                            Some(view) => spec.fetch_packed_uncached(view, u.floor() as i32, v.floor() as i32, pal_lut, blk_cache),
+                            None => 0,
+                        },
                     };
                     if packed == 0 {
                         *clear_texel += 1;
@@ -2946,30 +4413,92 @@ impl GxDecoder {
         self.fifo_params_left = 0;
     }
 
+    #[inline(always)]
+    fn dispatch_cmd1(&mut self, cmd: u8, val: u32) {
+        let idx = (cmd & 0x7F) as usize;
+        self.histo[idx] = self.histo[idx].wrapping_add(1);
+        #[cfg(test)]
+        if self.trace_on && self.trace.len() < TRACE_CAP {
+            self.trace.push((cmd, vec![val]));
+        }
+        match cmd {
+            0x20 => self.engine.exec_color(val),
+            0x21 => self.engine.exec_normal(val),
+            0x22 => self.engine.exec_texcoord(val),
+            0x24 => self.engine.exec_vtx10(val),
+            0x25 => self.engine.exec_vtx_xy(val),
+            0x26 => self.engine.exec_vtx_xz(val),
+            0x27 => self.engine.exec_vtx_yz(val),
+            0x28 => self.engine.exec_vtx_diff(val),
+            0x2A => {
+                let fmt = ((val >> 26) & 7) as usize;
+                self.tex_fmt_histo[fmt] = self.tex_fmt_histo[fmt].wrapping_add(1);
+                self.engine.teximage = val;
+            }
+            0x40 => {
+                let prim = (val & 3) as usize;
+                self.begin_histo[prim] = self.begin_histo[prim].wrapping_add(1);
+                self.engine.prim = val & 3;
+                self.engine.poly_attr_active = self.engine.poly_attr;
+                self.engine.verts.clear();
+                self.engine.strip_odd = false;
+            }
+            0x29 => self.engine.poly_attr = val,
+            0x2B => self.engine.pltt_base = val & 0x1FFF,
+            _ => {
+                let p = [val];
+                self.engine.exec(cmd, &p);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn dispatch_vtx16(&mut self, w0: u32, w1: u32) {
+        self.histo[0x23] = self.histo[0x23].wrapping_add(1);
+        #[cfg(test)]
+        if self.trace_on && self.trace.len() < TRACE_CAP {
+            self.trace.push((0x23, vec![w0, w1]));
+        }
+        self.engine.exec_vtx16(w0, w1);
+    }
+
     pub fn push_fifo_word(&mut self, val: u32) {
         if self.fifo_params_left > 0 {
+            if self.fifo_params_left == 1 {
+                let cmd = self.fifo_cmds[self.fifo_head as usize];
+                self.fifo_head += 1;
+                let plen = self.fifo_plen as usize;
+                self.fifo_plen = 0;
+                self.fifo_params_left = 0;
+                if plen == 0 {
+                    self.dispatch_cmd1(cmd, val);
+                } else if plen == 1 && cmd == 0x23 {
+                    let w0 = self.fifo_params[0];
+                    self.dispatch_vtx16(w0, val);
+                } else {
+                    if plen < 32 {
+                        self.fifo_params[plen] = val;
+                        let total = plen + 1;
+                        Self::commit_parts(
+                            &mut self.histo,
+                            &mut self.tex_fmt_histo,
+                            &mut self.begin_histo,
+                            &mut self.engine,
+                            #[cfg(test)] &mut self.trace,
+                            #[cfg(test)] self.trace_on,
+                            cmd,
+                            &self.fifo_params[..total],
+                        );
+                    }
+                }
+                self.fifo_advance();
+                return;
+            }
             if (self.fifo_plen as usize) < 32 {
                 self.fifo_params[self.fifo_plen as usize] = val;
                 self.fifo_plen += 1;
             }
             self.fifo_params_left -= 1;
-            if self.fifo_params_left == 0 {
-                let cmd = self.fifo_cmds[self.fifo_head as usize];
-                self.fifo_head += 1;
-                let plen = self.fifo_plen as usize;
-                self.fifo_plen = 0;
-                Self::commit_parts(
-                    &mut self.histo,
-                    &mut self.tex_fmt_histo,
-                    &mut self.begin_histo,
-                    &mut self.engine,
-                    #[cfg(test)] &mut self.trace,
-                    #[cfg(test)] self.trace_on,
-                    cmd,
-                    &self.fifo_params[..plen],
-                );
-                self.fifo_advance();
-            }
             return;
         }
         if val == 0 {
@@ -2983,6 +4512,34 @@ impl GxDecoder {
                 0x00,
                 &[],
             );
+            return;
+        }
+        if (val & 0xFFFF_FF00) == 0 {
+            let cmd = val as u8;
+            let need = PARAM_COUNT_LUT[cmd as usize];
+            if need < 0 {
+                self.unknown_cmds = self.unknown_cmds.wrapping_add(1);
+                return;
+            }
+            if need == 0 {
+                Self::commit_parts(
+                    &mut self.histo,
+                    &mut self.tex_fmt_histo,
+                    &mut self.begin_histo,
+                    &mut self.engine,
+                    #[cfg(test)] &mut self.trace,
+                    #[cfg(test)] self.trace_on,
+                    cmd,
+                    &[],
+                );
+            } else {
+                self.fifo_cmds[0] = cmd;
+                self.fifo_cmd_needs[0] = need as u8;
+                self.fifo_head = 0;
+                self.fifo_len = 1;
+                self.fifo_params_left = need as u8;
+                self.fifo_plen = 0;
+            }
             return;
         }
         self.fifo_head = 0;
@@ -3012,6 +4569,10 @@ impl GxDecoder {
             return;
         }
         let need = need_i8 as u8;
+        if need == 1 {
+            self.dispatch_cmd1(cmd, val);
+            return;
+        }
         if need == 0 {
             Self::commit_parts(
                 &mut self.histo,
@@ -3026,6 +4587,13 @@ impl GxDecoder {
             return;
         }
         if self.port_params_left > 0 && self.port_cmd == cmd {
+            if self.port_params_left == 1 && cmd == 0x23 && self.port_plen == 1 {
+                self.port_params_left = 0;
+                self.port_plen = 0;
+                let w0 = self.port_params[0];
+                self.dispatch_vtx16(w0, val);
+                return;
+            }
             if (self.port_plen as usize) < 32 {
                 self.port_params[self.port_plen as usize] = val;
                 self.port_plen += 1;
@@ -3073,7 +4641,9 @@ impl Snap for Gx3d {
         if v.loading() {
             self.front_job = None;
             self.back_job = None;
-            self.tex_cache.clear();
+            if let Some(shared) = Arc::get_mut(&mut self.shared) {
+                shared.tex_cache.clear();
+            }
         } else {
             self.prepare_front();
             if let Some(job) = self.back_job.take() {
@@ -3826,7 +5396,8 @@ mod tests {
         let mut gx = Gx3d::default();
         let view = TextureView::new(&vram);
         let meta = TexSourceMeta::from_vram(&vram);
-        gx.tex_cache.sync_source(&meta);
+        let tex_cache = &mut Arc::get_mut(&mut gx.shared).unwrap().tex_cache;
+        tex_cache.sync_source(&meta);
 
         // Verify decoded cache matches spec.fetch() across all 7 formats & wrap modes.
         let cases = [
@@ -3840,7 +5411,7 @@ mod tests {
         ];
         for (tex, pal_b) in cases {
             let spec = TexSpec::from_params(tex, pal_b);
-            let cached = gx.tex_cache.get_or_decode(&view, &spec, tex, pal_b).unwrap().to_vec();
+            let cached = tex_cache.get_or_decode(&view, &spec, tex, pal_b).unwrap().to_vec();
             for y in -2..10 {
                 for x in -2..10 {
                     let got = sample_cached(&spec, &cached, x as f32, y as f32);
@@ -3851,7 +5422,7 @@ mod tests {
         }
         // Oversized texture bypasses full cache and uses uncached path identically.
         let big_spec = TexSpec::from_params(big_tex, 0);
-        assert!(gx.tex_cache.get_or_decode(&view, &big_spec, big_tex, 0).is_none());
+        assert!(tex_cache.get_or_decode(&view, &big_spec, big_tex, 0).is_none());
         let mut pal_lut = [u16::MAX; 256];
         let mut blk = CompressedBlockCache::default();
         assert_eq!(
@@ -3859,23 +5430,23 @@ mod tests {
             pack_texel(0x03E0, 31)
         );
 
-        // Mutating ONLY bank 0 chunk 1 (0x1000) must invalidate chunk-1 entry while keeping chunk-7 direct tex.
-        let entries_before = gx.tex_cache.entries.len();
+        // Mutating ONLY bank 0 chunk 1 (0x1000) must invalidate chunk-1 entry while keeping chunk-2 direct tex.
+        let entries_before = tex_cache.occupied;
         vram.banks[0].data[0x1000] = 2;
         vram.banks[0].bump_version_at(0x1000);
         let mut snap = TexSnapshot::default();
         snap.capture(&vram);
         let view2 = snap.view();
         let meta2 = TexSourceMeta::from_snapshot(&snap);
-        gx.tex_cache.sync_source(&meta2);
-        assert!(gx.tex_cache.entries.len() < entries_before);
+        tex_cache.sync_source(&meta2);
+        assert!(tex_cache.occupied < entries_before);
         let tex_c1 = 4u32 << 26 | (0x1000 / 8);
         let spec_c1 = TexSpec::from_params(tex_c1, 0);
-        let redec = gx.tex_cache.get_or_decode(&view2, &spec_c1, tex_c1, 0).unwrap();
+        let redec = tex_cache.get_or_decode(&view2, &spec_c1, tex_c1, 0).unwrap();
         assert_eq!(redec[0], pack_texel(0x7C00, 31));
         // Direct-color texture in chunk 2 remained cached untouched.
         let direct_key = u64::from((7u32 << 26 | (0x2000 / 8)) & 0x3FF0_FFFF);
-        assert!(gx.tex_cache.entries.contains_key(&direct_key));
+        assert!(tex_cache.contains_key(direct_key));
     }
 
     #[test]
@@ -4155,5 +5726,263 @@ mod tests {
             }
         }
         assert!(diffs <= 4, "unexpectedly many 1-LSB diffs: {diffs}");
+    }
+
+    #[test]
+    fn div31_round_matches_exact_for_all_valid_inputs() {
+        for x in 0..=961u32 {
+            assert_eq!(div31_round(x), (x + 15) / 31, "mismatch at x={x}");
+        }
+    }
+
+    #[test]
+    fn parallel_4band_matches_single_threaded_bit_for_bit() {
+        let mut vram = tex_vram();
+        vram.banks[1].control = 0x8B; // compressed index bank (slot 1)
+        for i in 0..256usize {
+            let c = (((i * 7 + 3) & 31) as u16)
+                | ((((i * 11 + 5) & 31) as u16) << 5)
+                | ((((i * 13 + 7) & 31) as u16) << 10);
+            vram.banks[4].data[i * 2..i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+        }
+        // Populate all 7 texture formats at disjoint offsets.
+        for i in 0..256usize {
+            vram.banks[0].data[0x0000 + i] = ((i & 7) << 5 | (i & 31)) as u8; // fmt 1 A3I5
+            vram.banks[0].data[0x0800 + i] = (i.wrapping_mul(27)) as u8; // fmt 2 pal4
+            vram.banks[0].data[0x1000 + i] = (i.wrapping_mul(17)) as u8; // fmt 3 pal16
+            vram.banks[0].data[0x1800 + i] = (i.wrapping_mul(9)) as u8; // fmt 4 pal256
+            vram.banks[0].data[0x2800 + i] = ((i & 31) << 3 | (i & 7)) as u8; // fmt 6 A5I3
+        }
+        for i in 0..64usize {
+            let c = if i % 5 == 0 { 0x001Fu16 } else { 0x8000 | (((i * 19) as u16) & 0x7FFF) };
+            vram.banks[0].data[0x3000 + i * 2..0x3000 + i * 2 + 2].copy_from_slice(&c.to_le_bytes()); // fmt 7 direct
+        }
+        for by in 0..2usize {
+            for bx in 0..2usize {
+                let bidx = by * 2 + bx;
+                vram.banks[0].data[0x2000 + bidx * 4..0x2000 + bidx * 4 + 4]
+                    .copy_from_slice(&[0xE4, 0x39, 0x4E, 0x93]);
+                let mode = (bidx as u16) << 14;
+                vram.banks[1].data[0x1000 + bidx * 2..0x1000 + bidx * 2 + 2]
+                    .copy_from_slice(&mode.to_le_bytes());
+            }
+        }
+        let tex_params: [u32; 8] = [
+            0, // untextured
+            (1 << 26) | (1 << 16) | (1 << 17) | (0x0000 / 8), // fmt 1 A3I5 repeat
+            (2 << 26) | (1 << 29) | (0x0800 / 8), // fmt 2 pal4 clamp color0_clear
+            (3 << 26) | (1 << 16) | (1 << 18) | (0x1000 / 8), // fmt 3 pal16 mirror S
+            (4 << 26) | (1 << 16) | (1 << 17) | (0x1800 / 8), // fmt 4 pal256 repeat
+            (5 << 26) | (1 << 16) | (1 << 17) | (0x2000 / 8), // fmt 5 compressed
+            (6 << 26) | (1 << 16) | (1 << 17) | (0x2800 / 8), // fmt 6 A5I3
+            (7 << 26) | (1 << 16) | (1 << 17) | (0x3000 / 8), // fmt 7 direct
+        ];
+
+        // Build >= 320 triangles crossing all 4 horizontal bands (opaque, trans, decal, wireframe, near-clip).
+        let mut tris = Vec::with_capacity(320);
+        for i in 0..320usize {
+            let band = i % 4;
+            let y_base = 0.75 - (band as f32) * 0.5;
+            let x_base = -0.85 + ((i / 4) % 16) as f32 * 0.11;
+            let tex = tex_params[i % tex_params.len()];
+            let is_wire = i % 29 == 0;
+            let is_trans = !is_wire && (i % 7 == 0);
+            let is_decal = !is_wire && (i % 5 == 0);
+            let depth_write = (i % 14 == 0) as u32;
+            let raw_alpha = if is_wire { 0u16 } else if is_trans { 16 } else { 31 };
+            let poly_id = (i % 6) as u8;
+            let attr = 0xC0
+                | (if is_decal { 1 << 4 } else { 0 })
+                | (depth_write << 11)
+                | (u32::from(raw_alpha) << 16)
+                | (u32::from(poly_id) << 24);
+            let w0 = if i % 19 == 0 { 0.7 } else { 1.0 + ((i % 5) as f32) * 0.25 };
+            let w1 = 1.0 + (((i + 2) % 5) as f32) * 0.25;
+            let w2 = 1.0 + (((i + 4) % 5) as f32) * 0.25;
+            let z = -0.5 + ((i % 11) as f32) * 0.1;
+            let col = if i % 3 == 0 {
+                [0x7FFF; 3]
+            } else if i % 3 == 1 {
+                [0x5AD6; 3]
+            } else {
+                [0x001F, 0x03E0, 0x7C00]
+            };
+            tris.push(Tri {
+                v: [
+                    [(x_base - 0.12) * w0, (y_base - 0.18) * w0, z * w0, w0],
+                    [(x_base + 0.14) * w1, (y_base - 0.15) * w1, (z + 0.05) * w1, w1],
+                    [(x_base + 0.02) * w2, (y_base + 0.22) * w2, (z - 0.04) * w2, w2],
+                ],
+                col,
+                uv: [[0.1, 0.2], [7.9, 0.2], [4.0, 7.9]],
+                tex,
+                pal: 0,
+                alpha: if raw_alpha == 0 { 31 } else { raw_alpha },
+                raw_alpha,
+                poly_id,
+                attr,
+            });
+        }
+
+        let view = TextureView::new(&vram);
+        let meta = TexSourceMeta::from_vram(&vram);
+        for wbuf in [false, true] {
+            let state = RasterState {
+                viewport: (0, 0, 255, 191),
+                clear: 0x8421,
+                clear_alpha: 31,
+                wbuffer: wbuf,
+            };
+            let mut seq = Gx3d::default();
+            let mut par = Gx3d::default();
+            seq.rasterize_inner(&tris, &view, &meta, state, false, false);
+            par.rasterize_inner(&tris, &view, &meta, state, false, true);
+            assert!(par.band_pool.is_some(), "parallel pool must activate for >= 256 tris");
+            if let Some((i, (&g, &e))) = par
+                .fb_back
+                .iter()
+                .zip(seq.fb_back.iter())
+                .enumerate()
+                .find(|(_, (g, e))| g != e)
+            {
+                panic!("fb mismatch wbuf={wbuf} at px {i} ({},{}) par={g:#06x} seq={e:#06x} par_a={} seq_a={} par_z={} seq_z={}",
+                    i % 256, i / 256, par.fb_back_alpha[i], seq.fb_back_alpha[i], par.zbuf[i], seq.zbuf[i]);
+            }
+            assert_eq!(par.fb_back_alpha, seq.fb_back_alpha, "alpha mismatch wbuf={wbuf}");
+            assert_eq!(par.zbuf, seq.zbuf, "zbuf mismatch wbuf={wbuf}");
+
+            // Snap round-trip after parallel rasterization preserves exact state & v5 wire format.
+            use crate::snapshot::{Reader, Writer};
+            par.fb_ready = true;
+            par.present();
+            let mut saved = Writer::default();
+            par.snap(&mut saved);
+            let mut restored = Gx3d::default();
+            let mut reader = Reader::new(&saved.out);
+            restored.snap(&mut reader);
+            reader.finish().unwrap();
+            let mut rt = Writer::default();
+            restored.snap(&mut rt);
+            assert_eq!(saved.out, rt.out, "snap round-trip mismatch wbuf={wbuf}");
+            assert_eq!(restored.fb, seq.fb_back, "restored fb mismatch wbuf={wbuf}");
+            assert_eq!(restored.fb_alpha, seq.fb_back_alpha, "restored alpha mismatch wbuf={wbuf}");
+        }
+    }
+
+    #[test]
+    fn gxfifo_fast_paths_match_direct_exec_for_hot_commands() {
+        let mut fast = GxDecoder::new();
+        let mut slow = GxDecoder::new();
+        let setup: &[(u8, &[u32])] = &[
+            (0x10, &[0]),
+            (0x16, &[
+                4096, 0, 0, 0,
+                0, 4096, 0, 0,
+                0, 0, 4096, 4096,
+                0, 0, 0, 12288,
+            ]),
+            (0x10, &[1]),
+            (0x17, &[4096, 0, 0, 0, 4096, 0, 0, 0, 4096, 512, -512i32 as u32, 256]),
+            (0x19, &[4096, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 128, 0]),
+            (0x1A, &[4096, 0, 0, 0, 4096, 0, 0, 0, 4096]),
+            (0x32, &[0x1FF << 20]),
+            (0x33, &[0x7FFF]),
+            (0x30, &[0x7FFF | (0x0842 << 16)]),
+            (0x2A, &[(3 << 26) | (1 << 30)]),
+            (0x29, &[0xC0 | 1 | (31 << 16)]),
+            (0x40, &[0]),
+        ];
+        for &(cmd, params) in setup {
+            for &w in params {
+                fast.push_port_word(cmd, w);
+            }
+            slow.engine.exec(cmd, params);
+        }
+        // Packed FIFO sequence exercising 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28.
+        fast.push_fifo_word(0x2322_2120);
+        fast.push_fifo_word(0x1234); // COLOR
+        fast.push_fifo_word(0x1FF << 20); // NORMAL
+        fast.push_fifo_word(0x0040_0020); // TEXCOORD
+        fast.push_fifo_word(0x0400_F800); // VTX_16 w0
+        fast.push_fifo_word(0x0000_0200); // VTX_16 w1
+        fast.push_fifo_word(0x2726_2524);
+        fast.push_fifo_word(0x0010_0401); // VTX_10
+        fast.push_fifo_word(0x0200_0100); // VTX_XY
+        fast.push_fifo_word(0x0300_0100); // VTX_XZ
+        fast.push_fifo_word(0x0300_0200); // VTX_YZ
+        fast.push_fifo_word(0x28); // single-cmd word VTX_DIFF
+        fast.push_fifo_word(0x0000_1001);
+
+        slow.engine.exec(0x20, &[0x1234]);
+        slow.engine.exec(0x21, &[0x1FF << 20]);
+        slow.engine.exec(0x22, &[0x0040_0020]);
+        slow.engine.exec(0x23, &[0x0400_F800, 0x0000_0200]);
+        slow.engine.exec(0x24, &[0x0010_0401]);
+        slow.engine.exec(0x25, &[0x0200_0100]);
+        slow.engine.exec(0x26, &[0x0300_0100]);
+        slow.engine.exec(0x27, &[0x0300_0200]);
+        slow.engine.exec(0x28, &[0x0000_1001]);
+
+        assert_eq!(fast.engine.color, slow.engine.color);
+        assert_eq!(fast.engine.cur_uv, slow.engine.cur_uv);
+        assert_eq!(fast.engine.last_vtx, slow.engine.last_vtx);
+        assert_eq!(fast.engine.tris.len(), slow.engine.tris.len());
+        for (a, b) in fast.engine.tris.iter().zip(slow.engine.tris.iter()) {
+            assert_eq!(a.v, b.v);
+            assert_eq!(a.col, b.col);
+            assert_eq!(a.uv, b.uv);
+        }
+        assert_eq!(fast.histo[0x23], 1);
+        assert_eq!(fast.histo[0x28], 1);
+        assert_eq!(fast.unknown_cmds, 0);
+    }
+
+    #[test]
+    fn tex_cache_4way_pins_current_frame_and_falls_back_cleanly() {
+        let mut vram = tex_vram();
+        for i in 0..512usize {
+            vram.banks[0].data[i * 64] = (i & 0xF) as u8;
+        }
+        let view = TextureView::new(&vram);
+        let meta = TexSourceMeta::from_vram(&vram);
+        let mut cache = TexDecodeCache::default();
+        cache.sync_source(&meta);
+        cache.begin_frame();
+        // Force > 4 distinct 8x8 textures into the same 4-way set in a single pinned frame.
+        let mut hits_in_set = 0usize;
+        let mut seen_none = false;
+        let target_set = tex_cache_set_base(u64::from((3u32 << 26) & 0x3FF0_FFFF));
+        let mut slot0_first = None;
+        for ofs in 0..512u32 {
+            let tex = (3u32 << 26) | (ofs * 8); // 8x8 pal16 at 64-byte spacing
+            let key = u64::from(tex & 0x3FF0_FFFF);
+            if tex_cache_set_base(key) == target_set {
+                let spec = TexSpec::from_params(tex, 0);
+                let got = cache.get_or_decode_slot(&view, &spec, tex, 0);
+                if hits_in_set == 0 {
+                    slot0_first = got;
+                }
+                if got.is_some() {
+                    hits_in_set += 1;
+                } else {
+                    seen_none = true;
+                    break;
+                }
+            }
+        }
+        assert_eq!(hits_in_set, TEX_CACHE_WAYS);
+        assert!(seen_none);
+        assert!(slot0_first.is_some());
+        // Next frame unpins the 4 slots so a new texture evicts LRU cleanly.
+        cache.begin_frame();
+        for ofs in 0..512u32 {
+            let tex = (3u32 << 26) | (ofs * 8);
+            let key = u64::from(tex & 0x3FF0_FFFF);
+            if tex_cache_set_base(key) == target_set && !cache.contains_key(key) {
+                let spec = TexSpec::from_params(tex, 0);
+                assert!(cache.get_or_decode_slot(&view, &spec, tex, 0).is_some());
+                break;
+            }
+        }
     }
 }
