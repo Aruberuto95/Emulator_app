@@ -176,6 +176,63 @@ impl BoxResampler {
         self.lp_r.reset();
     }
 
+    #[inline(always)]
+    pub fn cycle_accumulator(&self) -> f64 {
+        self.cycle_accumulator
+    }
+
+    #[inline(always)]
+    fn emit_sample(&mut self, cps: f64, audio_buffer: &mut [i16], audio_offset: usize) {
+        let avg_l = self.lp_l.process(self.dc_l.process(self.left_sum / cps));
+        let avg_r = self.lp_r.process(self.dc_r.process(self.right_sum / cps));
+
+        let val_l = (avg_l * 30000.0).clamp(-32768.0, 32767.0) as i16;
+        let val_r = (avg_r * 30000.0).clamp(-32768.0, 32767.0) as i16;
+
+        let buffer_idx = audio_offset + self.sample_count * 2;
+        // Release builds truncate silently (buffer is 4x oversized, never fires
+        // legitimately); surface any regression loudly in debug builds.
+        debug_assert!(
+            buffer_idx + 1 < audio_buffer.len(),
+            "resampler overflow: sample_count={} exceeds audio buffer; output truncated",
+            self.sample_count
+        );
+        if buffer_idx + 1 < audio_buffer.len() {
+            audio_buffer[buffer_idx] = val_l;
+            audio_buffer[buffer_idx + 1] = val_r;
+        }
+        self.sample_count += 1;
+        self.cycle_accumulator = 0.0;
+        self.left_sum = 0.0;
+        self.right_sum = 0.0;
+    }
+
+    /// Add accumulated stereo energy `(left_energy, right_energy)` and emit one output sample.
+    #[inline(always)]
+    pub fn emit_weighted_sample(
+        &mut self,
+        left_energy: f64,
+        right_energy: f64,
+        cycles_per_sample: f64,
+        audio_buffer: &mut [i16],
+        audio_offset: usize,
+    ) {
+        let cps = if cycles_per_sample > 0.0 { cycles_per_sample } else { 1.0 };
+        self.left_sum += left_energy;
+        self.right_sum += right_energy;
+        self.emit_sample(cps, audio_buffer, audio_offset);
+    }
+
+    /// Store sub-sample stereo energy accumulated by a batched caller (e.g. `render_apu`).
+    #[inline(always)]
+    pub fn add_partial(&mut self, cycles: f64, left_energy: f64, right_energy: f64) {
+        if cycles > 0.0 {
+            self.left_sum += left_energy;
+            self.right_sum += right_energy;
+            self.cycle_accumulator += cycles;
+        }
+    }
+
     pub fn tick(
         &mut self,
         cycles: u32,
@@ -205,29 +262,8 @@ impl BoxResampler {
             self.left_sum += curr_left * needed;
             self.right_sum += curr_right * needed;
 
-            let avg_l = self.lp_l.process(self.dc_l.process(self.left_sum / cycles_per_sample));
-            let avg_r = self.lp_r.process(self.dc_r.process(self.right_sum / cycles_per_sample));
-
-            let val_l = (avg_l * 30000.0).clamp(-32768.0, 32767.0) as i16;
-            let val_r = (avg_r * 30000.0).clamp(-32768.0, 32767.0) as i16;
-
-            let buffer_idx = audio_offset + self.sample_count * 2;
-            // Release builds truncate silently (buffer is 4x oversized, never fires
-            // legitimately); surface any regression loudly in debug builds.
-            debug_assert!(
-                buffer_idx + 1 < audio_buffer.len(),
-                "resampler overflow: sample_count={} exceeds audio buffer; output truncated",
-                self.sample_count
-            );
-            if buffer_idx + 1 < audio_buffer.len() {
-                audio_buffer[buffer_idx] = val_l;
-                audio_buffer[buffer_idx + 1] = val_r;
-            }
-            self.sample_count += 1;
+            self.emit_sample(cycles_per_sample, audio_buffer, audio_offset);
             remaining_cycles -= needed;
-            self.cycle_accumulator = 0.0;
-            self.left_sum = 0.0;
-            self.right_sum = 0.0;
         }
 
         if remaining_cycles > 0.0 {

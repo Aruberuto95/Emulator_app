@@ -46,13 +46,11 @@ fn bgr555(r: u8, g: u8, b: u8) -> u16 {
 /// current 5x delivery. The [usage guide](../../README.md#medir-rendimiento-nds)
 /// describes measurement and validation requirements.
 #[inline]
-fn nds_interleave_cycles() -> u32 {
-    static CACHE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        std::env::var("EMU_NDS_SLICE")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .map_or(2048, |v| v.clamp(8, 8192))
+fn nds_interleave_cycles() -> (u32, bool) {
+    static CACHE: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| match std::env::var("EMU_NDS_SLICE").ok().and_then(|s| s.parse::<u32>().ok()) {
+        Some(v) => (v.clamp(8, 8192), true),
+        None => (2048, false),
     })
 }
 
@@ -940,6 +938,7 @@ impl Emulator {
             };
             self.nds_mmu.gx_raster_enabled = self.speed <= 1.0 && is_render_tick;
 
+            let (base_slice, slice_overridden) = nds_interleave_cycles();
             while bus_cycles_run < cycle_budget {
                 // CPU runners return native clocks: ARM9 runs at twice the
                 // 33.513982 MHz bus, ARM7 at the bus rate. Credits retain any
@@ -951,13 +950,26 @@ impl Emulator {
                 let next_boundary = if bus_cycles_run < render_start { render_start }
                     else if bus_cycles_run < render_end { render_end }
                     else { cycle_budget };
-                let slice_bus = nds_interleave_cycles().min(next_boundary - bus_cycles_run);
-                let slice_9 = (slice_bus * 2).saturating_sub(self.nds_arm9_ahead);
 
                 // Skip composition outside the selected frame. VCOUNT, DMA,
                 // timers and both display IRQs still advance on every frame.
                 let in_render_window = bus_cycles_run >= render_start && bus_cycles_run < render_end;
                 let render_pixels = is_render_tick && in_render_window;
+                // On skipped fast-forward frames with no HBlank DMA or display IRQs armed,
+                // widen slices to 2 scanlines (4260 bus cycles); `NdsPpu::tick` loops per line.
+                let d9 = u16::from_le_bytes([self.nds_mmu.arm9_io[4], self.nds_mmu.arm9_io[5]]);
+                let d7 = u16::from_le_bytes([self.nds_mmu.arm7_io[4], self.nds_mmu.arm7_io[5]]);
+                let max_slice = if !slice_overridden
+                    && !in_render_window
+                    && self.nds_mmu.hblank_dma_mask == 0
+                    && ((d9 | d7) & 0x38) == 0
+                {
+                    4260
+                } else {
+                    base_slice
+                };
+                let slice_bus = max_slice.min(next_boundary - bus_cycles_run);
+                let slice_9 = (slice_bus * 2).saturating_sub(self.nds_arm9_ahead);
                 // Keep audio/video parity across `tick_with_video(false)` vs `tick()`:
                 // gate APU fast-forward skipping on `in_render_window`, not `is_render_tick`.
                 let skip_apu_now = is_ff && !in_render_window;
@@ -1013,9 +1025,15 @@ impl Emulator {
 
                 // Timers, audio and PPU keep their original bus clock regardless
                 // of CPU speed or instruction overshoot. One frame is 560190 cycles.
-                self.nds_mmu.tick_nds_timers(bus_elapsed);
-                self.nds_mmu
-                    .tick_apu(bus_elapsed, &mut self.raw_audio_buffer, audio_off, apu_speed);
+                if self.nds_mmu.has_active_timers() {
+                    self.nds_mmu.tick_nds_timers(bus_elapsed);
+                }
+                if self.nds_mmu.apu_skip_mix {
+                    self.nds_mmu.add_apu_pending(bus_elapsed);
+                } else {
+                    self.nds_mmu
+                        .tick_apu(bus_elapsed, &mut self.raw_audio_buffer, audio_off, apu_speed);
+                }
 
                 let vo = self.video_offset;
                 let video_slice = &mut self.raw_video_buffer[vo..vo + 256 * 384];
@@ -2707,7 +2725,7 @@ mod speed_scaling_tests {
         emu.nds_mmu.main_ram[0x1234] = 0xA5;
         emu.nds_mmu.vram.banks[0].data[0x40] = 0x5A;
         emu.nds_mmu.vram.banks[0].control = 0x83;
-        emu.nds_mmu.ipc.fifo_9to7 = vec![0xDEAD_BEEF, 0x0BAD_F00D];
+        emu.nds_mmu.ipc.fifo_9to7 = crate::nds::mmu::IpcFifo::from_slice(&[0xDEAD_BEEF, 0x0BAD_F00D]);
         emu.nds_mmu.timers9.counter[2] = 0x1357;
         emu.nds_mmu.apu.channels[5].cnt = 0x8000_0F7F;
         emu.nds_mmu.apu.channels[5].active = true;
@@ -2758,7 +2776,7 @@ mod speed_scaling_tests {
         // Spot-check through the public fields too, so a payload that matches
         // for the wrong reason (e.g. both sides zeroed) still fails.
         assert_eq!(emu.nds_mmu.main_ram[0x1234], 0xA5);
-        assert_eq!(emu.nds_mmu.ipc.fifo_9to7, vec![0xDEAD_BEEF, 0x0BAD_F00D]);
+        assert_eq!(emu.nds_mmu.ipc.fifo_9to7.to_vec(), vec![0xDEAD_BEEF, 0x0BAD_F00D]);
         assert_eq!(emu.nds_arm9.cpu.registers.gpr[7], 0x0200_1234);
         assert_eq!(emu.nds_mmu.spi.tsc.state, crate::nds::spi::TscState::ExpectData);
         assert_eq!(emu.ticks, 4242);

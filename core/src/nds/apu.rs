@@ -19,8 +19,10 @@ const ADPCM_STEPS: [i32; 89] = [
 
 const ADPCM_INDEX_DELTA: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
 const VOL_DIV_SCALE: [f32; 4] = [1.0, 0.5, 0.25, 0.0625];
+const DIV_MUL16: [i64; 4] = [16, 8, 4, 1];
 const INV_128: f32 = 1.0 / 128.0;
 const INV_32768: f32 = 1.0 / 32768.0;
+const MIX_UNIT_SCALE: f64 = 1.0 / (32768.0 * 128.0 * 16.0 * 128.0 * 128.0);
 
 #[derive(Clone, Copy, Default)]
 pub struct NdsChannel {
@@ -44,6 +46,8 @@ pub struct NdsChannel {
 
     pub psg_phase: u8,
     pub noise_lfsr: u16,
+    /// Cached `period_cycles()` (non-serialized; refreshed on `tmr` writes and snapshot load).
+    pub period: u32,
 }
 
 impl NdsChannel {
@@ -71,6 +75,23 @@ impl NdsChannel {
     #[inline(always)]
     pub fn period_cycles(&self) -> u32 {
         2 * (0x1_0000 - u32::from(self.tmr))
+    }
+
+    #[inline(always)]
+    pub fn refresh_period(&mut self) {
+        self.period = self.period_cycles();
+    }
+
+    #[inline(always)]
+    fn stereo_units(&self, index: usize) -> (i64, i64) {
+        if (!self.active && !self.held) || (self.format() == 3 && index < 8) {
+            return (0, 0);
+        }
+        let vol = i64::from(self.cnt & 0x7F);
+        let div = DIV_MUL16[((self.cnt >> 8) & 3) as usize];
+        let pan = i64::from((self.cnt >> 16) & 0x7F);
+        let s = i64::from(self.sample) * vol * div;
+        (s * (128 - pan), s * pan)
     }
 
     #[inline]
@@ -117,6 +138,15 @@ pub struct NdsApu {
     pub cap_dad: [u32; 2],
     pub cap_len: [u16; 2],
     pub resampler: BoxResampler,
+    // Derived non-serialized mixer/scheduler caches (rebuilt on `new()` and snapshot load).
+    ch_l: [i64; 16],
+    ch_r: [i64; 16],
+    mix_l: i64,
+    mix_r: i64,
+    pub active_mask: u16,
+    pub next_edge: u32,
+    master_on: bool,
+    master_scale: f64,
 }
 
 impl Default for NdsApu {
@@ -127,7 +157,7 @@ impl Default for NdsApu {
 
 impl NdsApu {
     pub fn new() -> Self {
-        Self {
+        let mut apu = Self {
             channels: [NdsChannel::default(); 16],
             soundcnt: 0,
             soundbias: 0,
@@ -135,7 +165,96 @@ impl NdsApu {
             cap_dad: [0; 2],
             cap_len: [0; 2],
             resampler: BoxResampler::new(),
+            ch_l: [0; 16],
+            ch_r: [0; 16],
+            mix_l: 0,
+            mix_r: 0,
+            active_mask: 0,
+            next_edge: u32::MAX,
+            master_on: false,
+            master_scale: 0.0,
+        };
+        apu.rebuild_caches();
+        apu
+    }
+
+    /// Refresh cached master enable and volume scale after a `SOUNDCNT` write.
+    #[inline(always)]
+    pub fn sync_soundcnt(&mut self) {
+        self.master_on = (self.soundcnt & 0x8000) != 0;
+        self.master_scale = f64::from(self.soundcnt & 0x7F) * MIX_UNIT_SCALE;
+    }
+
+    /// Update exact drift-free `i64` stereo contribution for channel `i` without recomputing period.
+    #[inline(always)]
+    pub fn sync_channel_mix(&mut self, i: usize) {
+        let ch = &self.channels[i];
+        let (nl, nr) = ch.stereo_units(i);
+        self.mix_l += nl - self.ch_l[i];
+        self.mix_r += nr - self.ch_r[i];
+        self.ch_l[i] = nl;
+        self.ch_r[i] = nr;
+        let bit = 1u16 << i;
+        if ch.active {
+            self.active_mask |= bit;
+        } else {
+            self.active_mask &= !bit;
         }
+    }
+
+    /// Sync channel `i` period, active mask, and incremental stereo contribution.
+    #[inline(always)]
+    pub fn sync_channel(&mut self, i: usize) {
+        self.channels[i].refresh_period();
+        self.sync_channel_mix(i);
+        self.recompute_next_edge();
+    }
+
+    /// Recompute bus cycles until the earliest active channel overflow.
+    #[inline(always)]
+    pub fn recompute_next_edge(&mut self) {
+        let mut mask = self.active_mask;
+        let mut min_edge = u32::MAX;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let ch = &self.channels[i];
+            let rem = ch.period.saturating_sub(ch.timer_acc);
+            if rem < min_edge {
+                min_edge = rem;
+            }
+        }
+        self.next_edge = min_edge;
+    }
+
+    /// Rebuild all derived mixer and scheduler caches (used on init and snapshot load).
+    pub fn rebuild_caches(&mut self) {
+        self.sync_soundcnt();
+        self.mix_l = 0;
+        self.mix_r = 0;
+        self.active_mask = 0;
+        for i in 0..16 {
+            self.channels[i].refresh_period();
+            let (l, r) = self.channels[i].stereo_units(i);
+            self.ch_l[i] = l;
+            self.ch_r[i] = r;
+            self.mix_l += l;
+            self.mix_r += r;
+            if self.channels[i].active {
+                self.active_mask |= 1u16 << i;
+            }
+        }
+        self.recompute_next_edge();
+    }
+
+    /// O(1) cached stereo mix in `[-1, 1]`. Requires callers to keep caches synced via `sync_*`.
+    #[inline(always)]
+    pub fn mix_cached(&self) -> (f64, f64) {
+        if !self.master_on {
+            return (0.0, 0.0);
+        }
+        let s = self.master_scale;
+        ((self.mix_l as f64 * s).clamp(-1.0, 1.0), (self.mix_r as f64 * s).clamp(-1.0, 1.0))
     }
 
     pub fn read_reg(&self, offset: u32) -> u8 {
@@ -215,6 +334,9 @@ impl Snap for NdsApu {
         self.cap_dad.snap(v);
         self.cap_len.snap(v);
         self.resampler.snap(v);
+        if v.loading() {
+            self.rebuild_caches();
+        }
     }
 }
 

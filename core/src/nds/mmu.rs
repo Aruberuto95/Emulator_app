@@ -6,7 +6,7 @@ use crate::nds::backup::NdsBackup;
 use crate::nds::cpu::Cp15Registers;
 use crate::nds::gx::GxDecoder;
 use crate::nds::spi::SpiController;
-use crate::snapshot::{snap_bytes, snap_capped_vec, Snap, Visitor};
+use crate::snapshot::{snap_bytes, Snap, Visitor};
 
 pub const IO_BYTES: usize = 8 * 1024;
 pub const SHARED_WRAM_BYTES: usize = 32 * 1024;
@@ -80,26 +80,113 @@ impl<'a> VramSlotView<'a> {
     }
 }
 
+/// Fixed-capacity 16-word directional IPC FIFO ring buffer (O(1) push/pop, zero heap alloc).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpcFifo {
+    buf: [u32; 16],
+    head: u8,
+    len: u8,
+}
+
+impl IpcFifo {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { buf: [0; 16], head: 0, len: 0 }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, val: u32) {
+        if self.len < 16 {
+            let idx = (self.head.wrapping_add(self.len)) & 0xF;
+            self.buf[idx as usize] = val;
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let val = self.buf[self.head as usize];
+        self.head = (self.head + 1) & 0xF;
+        self.len -= 1;
+        Some(val)
+    }
+
+    pub fn from_slice(items: &[u32]) -> Self {
+        let mut fifo = Self::new();
+        for &v in items.iter().take(16) {
+            fifo.push(v);
+        }
+        fifo
+    }
+
+    pub fn to_vec(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.len as usize);
+        for i in 0..self.len {
+            out.push(self.buf[((self.head + i) & 0xF) as usize]);
+        }
+        out
+    }
+}
+
+impl Snap for IpcFifo {
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        // Wire-compatible with `snap_capped_vec(v, ..., 16)`.
+        let mut n = self.len as usize;
+        n.snap(v);
+        if v.loading() {
+            if n > 16 {
+                v.fail("vector length over cap");
+                return;
+            }
+            self.head = 0;
+            self.len = n as u8;
+            for i in 0..n {
+                self.buf[i].snap(v);
+            }
+        } else {
+            for i in 0..n {
+                let mut elem = self.buf[(self.head as usize + i) & 0xF];
+                elem.snap(v);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IpcState {
     pub arm9_to_arm7_sync: u8,
     pub arm7_to_arm9_sync: u8,
     pub arm9_sync_irq_enable: bool,
     pub arm7_sync_irq_enable: bool,
-    /// Pre-allocated 16-word directional FIFOs (kept as `Vec<u32>` for caller compatibility).
-    pub fifo_9to7: Vec<u32>,
-    pub fifo_7to9: Vec<u32>,
+    /// Fixed 16-word directional ring buffers (O(1) push/pop).
+    pub fifo_9to7: IpcFifo,
+    pub fifo_7to9: IpcFifo,
     pub fifo_control_arm9: u16,
     pub fifo_control_arm7: u16,
 }
 
 impl IpcState {
     pub fn new() -> Self {
-        Self {
-            fifo_9to7: Vec::with_capacity(16),
-            fifo_7to9: Vec::with_capacity(16),
-            ..Self::default()
-        }
+        Self::default()
     }
 }
 
@@ -177,9 +264,19 @@ const LCDC_BANKS: [(usize, usize); 9] = [
     (640 * 1024, 16 * 1024),
 ];
 
+const UNMAPPED_VRAM_SLOT: (u8, u8) = (0xFF, 0);
+
 #[derive(Clone, Debug)]
 pub struct VramManager {
     pub banks: [VramBank; 9],
+    /// Flat 16 KB-granular `(bank_idx, bank_slot_offset)` LUTs (rebuilt on VRAMCNT writes).
+    lcdc_lut: [(u8, u8); VRAM_SLOTS],
+    bg_a_lut: [(u8, u8); VRAM_SLOTS],
+    obj_a_lut: [(u8, u8); VRAM_SLOTS],
+    bg_b_lut: [(u8, u8); VRAM_SLOTS],
+    obj_b_lut: [(u8, u8); VRAM_SLOTS],
+    /// Control-register snapshot so direct test mutations to `banks[i].control` stay coherent.
+    lut_control_sig: [u8; 9],
 }
 
 impl Default for VramManager {
@@ -190,18 +287,119 @@ impl Default for VramManager {
 
 impl VramManager {
     pub fn new() -> Self {
-        Self {
+        let mut mgr = Self {
             banks: LCDC_BANKS.map(|(_, size)| VramBank {
                 data: vec![0; size],
                 control: 0,
                 version: 1,
                 chunk_versions: [1; VRAM_BANK_CHUNKS],
             }),
+            lcdc_lut: [UNMAPPED_VRAM_SLOT; VRAM_SLOTS],
+            bg_a_lut: [UNMAPPED_VRAM_SLOT; VRAM_SLOTS],
+            obj_a_lut: [UNMAPPED_VRAM_SLOT; VRAM_SLOTS],
+            bg_b_lut: [UNMAPPED_VRAM_SLOT; VRAM_SLOTS],
+            obj_b_lut: [UNMAPPED_VRAM_SLOT; VRAM_SLOTS],
+            lut_control_sig: [0; 9],
+        };
+        mgr.rebuild_luts();
+        mgr
+    }
+
+    #[inline(always)]
+    fn fill_lut(lut: &mut [(u8, u8); VRAM_SLOTS], start_slot: usize, bank_idx: usize, byte_len: usize) {
+        let n_slots = byte_len >> 14;
+        for s in 0..n_slots {
+            if let Some(entry) = lut.get_mut(start_slot + s) {
+                *entry = (bank_idx as u8, s as u8);
+            }
         }
     }
 
-    #[inline]
+    /// Rebuild O(1) VRAM window lookup tables from the 9 bank control registers.
+    pub fn rebuild_luts(&mut self) {
+        self.lcdc_lut = [UNMAPPED_VRAM_SLOT; VRAM_SLOTS];
+        self.bg_a_lut = [UNMAPPED_VRAM_SLOT; VRAM_SLOTS];
+        self.obj_a_lut = [UNMAPPED_VRAM_SLOT; VRAM_SLOTS];
+        self.bg_b_lut = [UNMAPPED_VRAM_SLOT; VRAM_SLOTS];
+        self.obj_b_lut = [UNMAPPED_VRAM_SLOT; VRAM_SLOTS];
+        for i in 0..9 {
+            self.lut_control_sig[i] = self.banks[i].control;
+        }
+
+        for (i, &(start, size)) in LCDC_BANKS.iter().enumerate() {
+            if (self.banks[i].control & 0x87) == 0x80 {
+                Self::fill_lut(&mut self.lcdc_lut, start >> 14, i, size);
+            }
+        }
+
+        // BG A (target 1) & OBJ A (target 2): reverse order so lower banks win overlaps.
+        for (lut, target) in [(&mut self.bg_a_lut, 1u8), (&mut self.obj_a_lut, 2u8)] {
+            for i in (5..7).rev() {
+                let b = &self.banks[i];
+                if b.control & 0x87 == 0x80 | target {
+                    let ofs = usize::from((b.control >> 3) & 3);
+                    Self::fill_lut(lut, (ofs & 1) + (ofs >> 1) * 4, i, b.data.len());
+                }
+            }
+            if self.banks[4].control & 0x87 == 0x80 | target {
+                Self::fill_lut(lut, 0, 4, self.banks[4].data.len());
+            }
+            let limit = if target == 1 { 4 } else { 2 };
+            for i in (0..limit).rev() {
+                let b = &self.banks[i];
+                if b.control & 0x87 == 0x80 | target {
+                    let base_slot = usize::from((b.control >> 3) & 3) * 8;
+                    Self::fill_lut(lut, base_slot, i, b.data.len());
+                }
+            }
+        }
+
+        if self.banks[8].control & 0x87 == 0x81 {
+            Self::fill_lut(&mut self.bg_b_lut, 2, 8, self.banks[8].data.len());
+        }
+        if self.banks[7].control & 0x87 == 0x81 {
+            Self::fill_lut(&mut self.bg_b_lut, 0, 7, self.banks[7].data.len());
+        }
+        if self.banks[2].control & 0x87 == 0x84 {
+            Self::fill_lut(&mut self.bg_b_lut, 0, 2, self.banks[2].data.len());
+        }
+
+        if self.banks[8].control & 0x87 == 0x82 {
+            Self::fill_lut(&mut self.obj_b_lut, 0, 8, self.banks[8].data.len());
+        }
+        if self.banks[3].control & 0x87 == 0x84 {
+            Self::fill_lut(&mut self.obj_b_lut, 0, 3, self.banks[3].data.len());
+        }
+    }
+
+    #[inline(always)]
+    fn luts_fresh(&self) -> bool {
+        self.lut_control_sig[0] == self.banks[0].control
+            && self.lut_control_sig[1] == self.banks[1].control
+            && self.lut_control_sig[2] == self.banks[2].control
+            && self.lut_control_sig[3] == self.banks[3].control
+            && self.lut_control_sig[4] == self.banks[4].control
+            && self.lut_control_sig[5] == self.banks[5].control
+            && self.lut_control_sig[6] == self.banks[6].control
+            && self.lut_control_sig[7] == self.banks[7].control
+            && self.lut_control_sig[8] == self.banks[8].control
+    }
+
+    #[inline(always)]
+    fn lookup_lut(lut: &[(u8, u8); VRAM_SLOTS], offset: u32) -> Option<(usize, usize)> {
+        let slot = (offset as usize) >> 14;
+        let &(bank_idx, bank_slot) = lut.get(slot)?;
+        if bank_idx == 0xFF {
+            return None;
+        }
+        Some((bank_idx as usize, (usize::from(bank_slot) << 14) | ((offset as usize) & 0x3FFF)))
+    }
+
+    #[inline(always)]
     fn lcdc_slot(&self, offset: u32) -> Option<(usize, usize)> {
+        if self.luts_fresh() {
+            return Self::lookup_lut(&self.lcdc_lut, offset);
+        }
         let off = offset as usize;
         for (i, &(start, size)) in LCDC_BANKS.iter().enumerate() {
             if off >= start && off < start + size {
@@ -222,7 +420,10 @@ impl VramManager {
 
     #[inline]
     pub fn write_lcdc(&mut self, offset: u32, val: u8) {
-        if let Some((i, o)) = self.lcdc_slot(offset) {
+        if !self.luts_fresh() {
+            self.rebuild_luts();
+        }
+        if let Some((i, o)) = Self::lookup_lut(&self.lcdc_lut, offset) {
             self.banks[i].data[o] = val;
             self.banks[i].bump_version_at(o);
         }
@@ -239,8 +440,12 @@ impl VramManager {
         view
     }
 
-    #[inline]
+    #[inline(always)]
     fn fg_bank_slot(&self, offset: u32, target: u8) -> Option<(usize, usize)> {
+        if self.luts_fresh() {
+            let lut = if target == 1 { &self.bg_a_lut } else { &self.obj_a_lut };
+            return Self::lookup_lut(lut, offset);
+        }
         let limit = if target == 1 { 4 } else { 2 };
         for i in 0..limit {
             let b = &self.banks[i];
@@ -268,8 +473,11 @@ impl VramManager {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     fn bg_b_slot(&self, offset: u32) -> Option<(usize, usize)> {
+        if self.luts_fresh() {
+            return Self::lookup_lut(&self.bg_b_lut, offset);
+        }
         let c = &self.banks[2];
         if c.control & 0x87 == 0x84 && offset < 0x20000 {
             return Some((2, offset as usize));
@@ -285,8 +493,11 @@ impl VramManager {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     fn obj_b_slot(&self, offset: u32) -> Option<(usize, usize)> {
+        if self.luts_fresh() {
+            return Self::lookup_lut(&self.obj_b_lut, offset);
+        }
         let d = &self.banks[3];
         if d.control & 0x87 == 0x84 && offset < 0x20000 {
             return Some((3, offset as usize));
@@ -405,19 +616,22 @@ impl VramManager {
         }
     }
 
-    /// Resolve a writable contiguous slice inside VRAM for fast halfword/word stores.
+    /// Resolve a writable contiguous slice inside VRAM for fast halfword/word/DMA stores.
     #[inline]
     fn write_slice_mut(&mut self, offset: u32, n: usize) -> Option<&mut [u8]> {
+        if !self.luts_fresh() {
+            self.rebuild_luts();
+        }
         let slot = if (0x800000..=0x8A3FFF).contains(&offset) {
-            self.lcdc_slot(offset - 0x800000)
+            Self::lookup_lut(&self.lcdc_lut, offset - 0x800000)
         } else if offset < 0x200000 {
-            self.fg_bank_slot(offset, 1)
+            Self::lookup_lut(&self.bg_a_lut, offset)
         } else if offset < 0x400000 {
-            self.bg_b_slot(offset - 0x200000)
+            Self::lookup_lut(&self.bg_b_lut, offset - 0x200000)
         } else if offset < 0x600000 {
-            self.fg_bank_slot(offset - 0x400000, 2)
+            Self::lookup_lut(&self.obj_a_lut, offset - 0x400000)
         } else if offset < 0x800000 {
-            self.obj_b_slot(offset - 0x600000)
+            Self::lookup_lut(&self.obj_b_lut, offset - 0x600000)
         } else {
             None
         };
@@ -595,7 +809,33 @@ pub struct NdsTimers {
     acc: [u32; 4],
 }
 
+const PRESCALE_SHIFTS: [u32; 4] = [0, 6, 8, 10];
+
 impl NdsTimers {
+    #[inline(always)]
+    pub fn has_active(&self) -> bool {
+        ((self.control[0] | self.control[1] | self.control[2] | self.control[3]) & 0x80) != 0
+    }
+
+    /// Bus cycles until the earliest enabled non-cascade timer overflows (`u32::MAX` if none).
+    #[inline(always)]
+    pub fn next_overflow(&self) -> u32 {
+        let mut min_cyc = u32::MAX;
+        for ch in 0..4 {
+            let c = self.control[ch];
+            if (c & 0x84) != 0x80 {
+                continue;
+            }
+            let shift = PRESCALE_SHIFTS[(c & 3) as usize];
+            let until_ticks = 0x1_0000u32 - u32::from(self.counter[ch]);
+            let cyc = (until_ticks << shift).saturating_sub(self.acc[ch]).max(1);
+            if cyc < min_cyc {
+                min_cyc = cyc;
+            }
+        }
+        min_cyc
+    }
+
     #[inline]
     fn read_byte(&self, off: u32) -> u8 {
         let ch = (off / 4) as usize;
@@ -650,16 +890,19 @@ impl NdsTimers {
     }
 
     fn tick(&mut self, cycles: u32, iff: &mut u32) {
-        const PRESCALES: [u32; 4] = [1, 64, 256, 1024];
+        if !self.has_active() {
+            return;
+        }
         for ch in 0..4 {
             let c = self.control[ch];
-            if (c & 0x80) == 0 || (c & 0x04) != 0 {
+            if (c & 0x84) != 0x80 {
                 continue;
             }
-            let prescale = PRESCALES[(c & 3) as usize];
+            let shift = PRESCALE_SHIFTS[(c & 3) as usize];
+            let mask = (1u32 << shift) - 1;
             let total = self.acc[ch] + cycles;
-            self.acc[ch] = total % prescale;
-            let ticks = u64::from(total / prescale);
+            self.acc[ch] = total & mask;
+            let ticks = u64::from(total >> shift);
             if ticks > 0 {
                 self.advance(ch, ticks, iff);
             }
@@ -693,6 +936,10 @@ pub struct NdsMmu {
     dtcm_win: TcmWindow,
     apu_pending: u32,
     apu_mix_dirty: bool,
+    tcm_overlaps_main_cached: bool,
+    gxfifo_irq_armed: bool,
+    pub hblank_dma_mask: u8,
+    vblank_dma_mask: u8,
     pub ipc_yield: bool,
     pub spi: SpiController,
     pub backup: NdsBackup,
@@ -805,6 +1052,10 @@ impl NdsMmu {
             dtcm_win: TcmWindow::default(),
             apu_pending: 0,
             apu_mix_dirty: false,
+            tcm_overlaps_main_cached: false,
+            gxfifo_irq_armed: false,
+            hblank_dma_mask: 0,
+            vblank_dma_mask: 0,
             ipc_yield: false,
             spi: SpiController::new(),
             backup: NdsBackup::default(),
@@ -893,6 +1144,9 @@ impl NdsMmu {
         self.apu_pending = 0;
         self.apu_mix_dirty = false;
         self.apu_skip_mix = false;
+        self.gxfifo_irq_armed = false;
+        self.hblank_dma_mask = 0;
+        self.vblank_dma_mask = 0;
         self.ipc_yield = false;
     }
 
@@ -905,6 +1159,7 @@ impl NdsMmu {
         self.arm9_cp15 = regs;
         self.itcm_win = TcmWindow::derive(regs.control, 18, regs.itcm_control);
         self.dtcm_win = TcmWindow::derive(regs.control, 16, regs.dtcm_control);
+        self.tcm_overlaps_main_cached = self.tcm_overlaps_main_ram();
         self.invalidate_all_code();
     }
 
@@ -1174,13 +1429,41 @@ impl NdsMmu {
     }
 
     // --- Timers & Interrupts ---
+    #[inline(always)]
+    pub fn has_active_timers(&self) -> bool {
+        self.timers9.has_active() || self.timers7.has_active()
+    }
+
+    #[inline(always)]
+    pub fn next_timer_event(&self) -> u32 {
+        self.timers9.next_overflow().min(self.timers7.next_overflow())
+    }
+
+    #[inline(always)]
+    pub fn add_apu_pending(&mut self, cycles: u32) {
+        self.apu_pending = self.apu_pending.saturating_add(cycles);
+    }
+
+    #[inline(always)]
+    pub fn next_apu_event(&self) -> u32 {
+        if self.apu_skip_mix || self.apu_mix_dirty {
+            u32::MAX
+        } else {
+            self.apu.next_edge.saturating_sub(self.apu_pending).max(1)
+        }
+    }
+
     pub fn tick_nds_timers(&mut self, cycles: u32) {
-        let mut if9 = self.arm9_if;
-        self.timers9.tick(cycles, &mut if9);
-        self.arm9_if = if9;
-        let mut if7 = self.arm7_if;
-        self.timers7.tick(cycles, &mut if7);
-        self.arm7_if = if7;
+        if self.timers9.has_active() {
+            let mut if9 = self.arm9_if;
+            self.timers9.tick(cycles, &mut if9);
+            self.arm9_if = if9;
+        }
+        if self.timers7.has_active() {
+            let mut if7 = self.arm7_if;
+            self.timers7.tick(cycles, &mut if7);
+            self.arm7_if = if7;
+        }
     }
 
     #[inline(always)]
@@ -1190,7 +1473,7 @@ impl NdsMmu {
 
     #[inline(always)]
     fn maybe_raise_gxfifo_irq(&mut self) {
-        if self.arm9_io[0x603] & 0xC0 != 0 {
+        if self.gxfifo_irq_armed {
             self.trigger_interrupt_arm9(1 << 21);
         }
     }
@@ -1284,39 +1567,53 @@ impl NdsMmu {
 
     // --- APU ---
     pub(crate) fn apu_write_byte(&mut self, offset: u32, val: u8) {
+        // Flush deferred fast-forward cycles before mutating registers so parameter
+        // changes apply at the exact write boundary instead of retroactively.
+        if self.apu_skip_mix && self.apu_pending > 0 {
+            let pending = std::mem::take(&mut self.apu_pending);
+            self.apu_advance_channels_fast(pending);
+        }
         self.apu_mix_dirty = true;
         match offset {
-            0x500 | 0x501 => set_byte_u16(&mut self.apu.soundcnt, offset - 0x500, val),
+            0x500 | 0x501 => {
+                set_byte_u16(&mut self.apu.soundcnt, offset - 0x500, val);
+                self.apu.sync_soundcnt();
+            }
             0x504 | 0x505 => set_byte_u16(&mut self.apu.soundbias, offset - 0x504, val),
             o if (0x400..0x500).contains(&o) => {
                 let i = ((o - 0x400) / 16) as usize;
                 let reg = o & 0xF;
-                let ch = &mut self.apu.channels[i];
-                match reg {
-                    0..=2 => set_byte_u32(&mut ch.cnt, reg, val),
-                    3 => {
-                        let was_started = ch.cnt & (1 << 31) != 0;
-                        set_byte_u32(&mut ch.cnt, 3, val);
-                        if val & 0x80 != 0 {
-                            if !was_started {
-                                self.apu_key_on(i);
+                {
+                    let ch = &mut self.apu.channels[i];
+                    match reg {
+                        0..=2 => set_byte_u32(&mut ch.cnt, reg, val),
+                        3 => {
+                            let was_started = ch.cnt & (1 << 31) != 0;
+                            set_byte_u32(&mut ch.cnt, 3, val);
+                            if val & 0x80 != 0 {
+                                if !was_started {
+                                    self.apu_key_on(i);
+                                    self.apu.sync_channel(i);
+                                    return;
+                                }
+                            } else {
+                                ch.active = false;
+                                ch.held = false;
                             }
-                        } else {
-                            ch.active = false;
-                            ch.held = false;
+                        }
+                        4..=7 => {
+                            set_byte_u32(&mut ch.sad, reg - 4, val);
+                            ch.sad &= 0x07FF_FFFF;
+                        }
+                        8 | 9 => set_byte_u16(&mut ch.tmr, reg - 8, val),
+                        0xA | 0xB => set_byte_u16(&mut ch.pnt, reg - 0xA, val),
+                        _ => {
+                            set_byte_u32(&mut ch.len, reg - 0xC, val);
+                            ch.len &= 0x003F_FFFF;
                         }
                     }
-                    4..=7 => {
-                        set_byte_u32(&mut ch.sad, reg - 4, val);
-                        ch.sad &= 0x07FF_FFFF;
-                    }
-                    8 | 9 => set_byte_u16(&mut ch.tmr, reg - 8, val),
-                    0xA | 0xB => set_byte_u16(&mut ch.pnt, reg - 0xA, val),
-                    _ => {
-                        set_byte_u32(&mut ch.len, reg - 0xC, val);
-                        ch.len &= 0x003F_FFFF;
-                    }
                 }
+                self.apu.sync_channel(i);
             }
             0x508 | 0x509 => {
                 self.apu.cap_cnt[(offset - 0x508) as usize] = val;
@@ -1343,6 +1640,7 @@ impl NdsMmu {
         ch.adpcm_high = false;
         ch.psg_phase = 0;
         ch.noise_lfsr = 0x7FFF;
+        ch.refresh_period();
         if ch.format() == 2 {
             let hdr = self.read_word_arm7(ch.sad);
             ch.adpcm_val = hdr as u16 as i16 as i32;
@@ -1359,10 +1657,9 @@ impl NdsMmu {
     pub fn tick_apu(&mut self, cycles: u32, audio_buffer: &mut [i16], audio_offset: usize, speed: f32) {
         self.apu_pending = self.apu_pending.saturating_add(cycles);
         if self.apu_skip_mix {
-            // Defer fast-forward advancement until flush_apu or the render window.
             return;
         }
-        if !self.apu_mix_dirty && self.apu_pending < self.apu_cycles_to_next_edge() {
+        if !self.apu_mix_dirty && self.apu_pending < self.apu.next_edge {
             return;
         }
         self.flush_apu(audio_buffer, audio_offset, speed);
@@ -1382,27 +1679,60 @@ impl NdsMmu {
     }
 
     fn render_apu(&mut self, cycles: u32, audio_buffer: &mut [i16], audio_offset: usize, speed: f32) {
-        let cycles_per_sample = (NDS_CYCLES_PER_SEC * speed as f64) / self.apu.resampler.output_hz();
+        let cps = ((NDS_CYCLES_PER_SEC * speed as f64) / self.apu.resampler.output_hz()).max(1.0);
+        if self.apu.active_mask == 0 {
+            let (l, r) = self.apu.mix_cached();
+            self.apu.resampler.tick(cycles, l, r, cps, audio_buffer, audio_offset);
+            return;
+        }
         let mut remaining = cycles;
+        let mut needed = (cps - self.apu.resampler.cycle_accumulator()).max(0.0);
+        let mut batch_cyc = 0.0f64;
+        let mut batch_l = 0.0f64;
+        let mut batch_r = 0.0f64;
+
         while remaining > 0 {
-            let span = self.apu_cycles_to_next_edge().clamp(1, remaining);
-            let (l, r) = self.apu.mix();
-            self.apu.resampler.tick(span, l, r, cycles_per_sample, audio_buffer, audio_offset);
+            let span = self.apu.next_edge.clamp(1, remaining);
+            let (l, r) = self.apu.mix_cached();
+            let mut fspan = f64::from(span);
+            while fspan >= needed {
+                batch_l += l * needed;
+                batch_r += r * needed;
+                self.apu.resampler.emit_weighted_sample(batch_l, batch_r, cps, audio_buffer, audio_offset);
+                fspan -= needed;
+                needed = cps;
+                batch_cyc = 0.0;
+                batch_l = 0.0;
+                batch_r = 0.0;
+            }
+            if fspan > 0.0 {
+                batch_l += l * fspan;
+                batch_r += r * fspan;
+                batch_cyc += fspan;
+                needed -= fspan;
+            }
             self.apu_advance_channels(span);
             remaining -= span;
+        }
+        if batch_cyc > 0.0 {
+            self.apu.resampler.add_partial(batch_cyc, batch_l, batch_r);
         }
     }
 
     /// Advance active APU channel state across `cycles` without mixing or resampling.
     /// PCM8/PCM16 and PSG square channels advance analytically in O(1); ADPCM and
-    /// noise preserve exact loop/LFSR state by stepping through timer overflows.
+    /// noise preserve exact loop/LFSR state while bypassing per-byte bus dispatch on Main RAM.
     fn apu_advance_channels_fast(&mut self, cycles: u32) {
-        for i in 0..16 {
-            if !self.apu.channels[i].active {
-                continue;
-            }
+        let mut mask = self.apu.active_mask;
+        if mask == 0 {
+            return;
+        }
+        let mut min_edge = u32::MAX;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let mut ch = self.apu.channels[i];
-            let period = ch.period_cycles();
+            let period = ch.period.max(2);
             let total_acc = u64::from(ch.timer_acc) + u64::from(cycles);
             let steps = total_acc / u64::from(period);
             ch.timer_acc = (total_acc % u64::from(period)) as u32;
@@ -1435,10 +1765,11 @@ impl NdsMmu {
                             ch.cursor = pos as u32;
                         }
                         if ch.active {
+                            let addr = ch.sad.wrapping_add(ch.cursor);
                             ch.sample = if fmt == 0 {
-                                (self.read_byte_arm7(ch.sad.wrapping_add(ch.cursor)) as i8 as i16) << 8
+                                (self.read_byte_arm7(addr) as i8 as i16) << 8
                             } else {
-                                self.read_halfword_arm7(ch.sad.wrapping_add(ch.cursor)) as i16
+                                self.read_halfword_arm7(addr) as i16
                             };
                         }
                     }
@@ -1450,42 +1781,92 @@ impl NdsMmu {
                             ch.sample = if duty == 7 || (phase as u8) < 7 - duty { -0x7FFF } else { 0x7FFF };
                         }
                     }
+                    2 => {
+                        let bounded = steps.min(4096);
+                        let main_ram_ok = (ch.sad >> 24) == 0x02;
+                        let total_bytes = ch.total_bytes();
+                        let loop_start = ch.loop_start_bytes();
+                        let repeat = matches!(ch.repeat_mode(), 1 | 3);
+                        for _ in 0..bounded {
+                            let addr = ch.sad.wrapping_add(ch.cursor);
+                            let b = if main_ram_ok {
+                                self.main_ram[(addr as usize) & (MAIN_RAM_BYTES - 1)]
+                            } else {
+                                self.read_byte_arm7(addr)
+                            };
+                            let nib = if ch.adpcm_high { ch.cursor += 1; b >> 4 } else { b & 0xF };
+                            ch.adpcm_high = !ch.adpcm_high;
+                            ch.adpcm_decode(nib);
+                            if ch.cursor == loop_start && !ch.adpcm_high {
+                                ch.adpcm_loop_val = ch.adpcm_val;
+                                ch.adpcm_loop_idx = ch.adpcm_idx;
+                            }
+                            if ch.cursor >= total_bytes {
+                                if repeat {
+                                    ch.cursor = loop_start;
+                                    ch.adpcm_val = ch.adpcm_loop_val;
+                                    ch.adpcm_idx = ch.adpcm_loop_idx;
+                                    ch.adpcm_high = false;
+                                } else {
+                                    ch.active = false;
+                                    ch.cnt &= !(1 << 31);
+                                    ch.timer_acc = 0;
+                                    if ch.cnt & (1 << 15) != 0 {
+                                        ch.held = true;
+                                    } else {
+                                        ch.sample = 0;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     _ => {
-                        // Cap ADPCM/noise stepping to avoid unbounded loops on extreme dividers.
                         let bounded = steps.min(4096);
                         for _ in 0..bounded {
-                            self.apu_step_channel(i, &mut ch);
-                            if !ch.active {
-                                ch.timer_acc = 0;
-                                break;
-                            }
+                            ch.psg_step(i);
                         }
                     }
                 }
             }
             self.apu.channels[i] = ch;
+            self.apu.sync_channel_mix(i);
+            if ch.active {
+                let rem = period.saturating_sub(ch.timer_acc);
+                if rem < min_edge {
+                    min_edge = rem;
+                }
+            }
         }
-    }
-
-    #[inline]
-    fn apu_cycles_to_next_edge(&self) -> u32 {
-        self.apu
-            .channels
-            .iter()
-            .filter(|ch| ch.active)
-            .map(|ch| ch.period_cycles().saturating_sub(ch.timer_acc))
-            .min()
-            .unwrap_or(u32::MAX)
+        self.apu.next_edge = min_edge;
     }
 
     fn apu_advance_channels(&mut self, cycles: u32) {
-        for i in 0..16 {
-            if !self.apu.channels[i].active {
+        let mut mask = self.apu.active_mask;
+        let mut min_edge = u32::MAX;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (period, new_acc, hit) = {
+                let ch = &mut self.apu.channels[i];
+                let period = ch.period.max(2);
+                let acc = ch.timer_acc.saturating_add(cycles);
+                if acc < period {
+                    ch.timer_acc = acc;
+                    (period, acc, false)
+                } else {
+                    ch.timer_acc = acc;
+                    (period, acc, true)
+                }
+            };
+            if !hit {
+                let rem = period - new_acc;
+                if rem < min_edge {
+                    min_edge = rem;
+                }
                 continue;
             }
             let mut ch = self.apu.channels[i];
-            ch.timer_acc = ch.timer_acc.saturating_add(cycles);
-            let period = ch.period_cycles();
             while ch.timer_acc >= period {
                 ch.timer_acc -= period;
                 self.apu_step_channel(i, &mut ch);
@@ -1495,7 +1876,15 @@ impl NdsMmu {
                 }
             }
             self.apu.channels[i] = ch;
+            self.apu.sync_channel_mix(i);
+            if ch.active {
+                let rem = period.saturating_sub(ch.timer_acc);
+                if rem < min_edge {
+                    min_edge = rem;
+                }
+            }
         }
+        self.apu.next_edge = min_edge;
     }
 
     fn apu_step_channel(&self, i: usize, ch: &mut NdsChannel) {
@@ -1547,6 +1936,70 @@ impl NdsMmu {
     }
 
     // --- DMA Engine (Immediate, VBlank, HBlank, Gamecard, GXFIFO) ---
+    #[inline]
+    fn resolve_arm9_ram_span(&self, addr: u32, byte_len: u32) -> Option<(u8, usize, usize)> {
+        let len = byte_len as usize;
+        if self.in_itcm_arm9(addr) {
+            let off = (addr.wrapping_sub(self.itcm_win.base) as usize) % ITCM_BYTES;
+            return off.checked_add(len).filter(|&e| e <= ITCM_BYTES).map(|e| (0, off, e));
+        }
+        if self.in_dtcm_arm9(addr) {
+            let off = (addr.wrapping_sub(self.dtcm_win.base) as usize) % DTCM_BYTES;
+            return off.checked_add(len).filter(|&e| e <= DTCM_BYTES).map(|e| (1, off, e));
+        }
+        if (addr >> 24) == 0x02 {
+            let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
+            return off.checked_add(len).filter(|&e| e <= MAIN_RAM_BYTES).map(|e| (2, off, e));
+        }
+        None
+    }
+
+    #[inline]
+    fn resolve_arm7_ram_span(&self, addr: u32, byte_len: u32) -> Option<(u8, usize, usize)> {
+        let len = byte_len as usize;
+        match addr >> 24 {
+            0x02 => {
+                let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
+                off.checked_add(len).filter(|&e| e <= MAIN_RAM_BYTES).map(|e| (2, off, e))
+            }
+            0x03 if (addr & 0x00FF_FFFF) >= 0x80_0000 => {
+                let off = (addr as usize) & (ARM7_WRAM_BYTES - 1);
+                off.checked_add(len).filter(|&e| e <= ARM7_WRAM_BYTES).map(|e| (3, off, e))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn update_dma_mask(&mut self, arm9: bool, ch: usize) {
+        let base = 0xB0 + ch * 0x0C;
+        let cnt = read_io_u32(if arm9 { &self.arm9_io } else { &self.arm7_io }, base + 8);
+        let bit = 1u8 << (if arm9 { ch } else { 4 + ch });
+        let enabled = (cnt & 0x8000_0000) != 0;
+        let timing = (cnt >> 27) & 7;
+        if enabled && timing == 1 {
+            self.vblank_dma_mask |= bit;
+        } else {
+            self.vblank_dma_mask &= !bit;
+        }
+        if arm9 {
+            if enabled && timing == 2 {
+                self.hblank_dma_mask |= bit;
+            } else {
+                self.hblank_dma_mask &= !bit;
+            }
+        }
+    }
+
+    fn rebuild_dma_masks(&mut self) {
+        self.hblank_dma_mask = 0;
+        self.vblank_dma_mask = 0;
+        for ch in 0..4 {
+            self.update_dma_mask(true, ch);
+            self.update_dma_mask(false, ch);
+        }
+    }
+
     fn run_dma_transfer(&mut self, arm9: bool, ch: usize, cnt: u32, timing: u32) {
         let (mask, max) = if arm9 {
             (0x001F_FFFF, 0x0020_0000)
@@ -1567,40 +2020,120 @@ impl NdsMmu {
         let step = if word { 4u32 } else { 2u32 };
         let byte_len = count.saturating_mul(step);
 
-        // Fast-path: non-overlapping contiguous RAM -> RAM slice copy.
-        let did_fast = if src_ctl == 0 && dst_ctl == 0 {
+        // Fast-path 1: ARM9 GXFIFO burst (timing=7 or immediate, 32-bit, src inc, dst fixed).
+        let mut did_fast = false;
+        if arm9 && word && src_ctl == 0 && dst_ctl == 2 && (0x0400_0400..0x0400_0440).contains(&dst) {
+            if let Some((kind, off, end)) = self.resolve_arm9_ram_span(src, byte_len) {
+                let NdsMmu { main_ram, dtcm, itcm, gx, vram, gx_raster_enabled, has_3d_activity, .. } = self;
+                let slice: &[u8] = match kind {
+                    0 => &itcm[off..end],
+                    1 => &dtcm[off..end],
+                    _ => &main_ram[off..end],
+                };
+                for chunk in slice.chunks_exact(4) {
+                    gx.push_fifo_word(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    if gx.engine.swap_pending {
+                        gx.engine.swap_buffers(vram, *gx_raster_enabled);
+                    }
+                }
+                *has_3d_activity = true;
+                self.maybe_raise_gxfifo_irq();
+                src = src.wrapping_add(byte_len);
+                did_fast = true;
+            }
+        }
+
+        // Fast-path 2: non-overlapping contiguous RAM -> RAM (zero heap allocation via split-borrow/copy_within).
+        if !did_fast && src_ctl == 0 && dst_ctl == 0 {
             let src_end = src.wrapping_add(byte_len);
             let dst_end = dst.wrapping_add(byte_len);
             let overlaps = (src < dst_end && dst < src_end) || (src == dst);
             if !overlaps {
-                let copy_buf: Option<Vec<u8>> = if arm9 {
-                    self.contiguous_arm9(src, byte_len).map(|s| s.to_vec())
+                let src_span = if arm9 {
+                    self.resolve_arm9_ram_span(src, byte_len)
                 } else {
-                    self.contiguous_arm7(src, byte_len).map(|s| s.to_vec())
+                    self.resolve_arm7_ram_span(src, byte_len)
                 };
-                if let Some(buf) = copy_buf {
-                    let dst_slice = if arm9 {
-                        self.contiguous_arm9_mut(dst, byte_len)
-                    } else {
-                        self.contiguous_arm7_mut(dst, byte_len)
-                    };
-                    if let Some(d) = dst_slice {
-                        d.copy_from_slice(&buf);
-                        src = src.wrapping_add(byte_len);
-                        dst = dst.wrapping_add(byte_len);
-                        true
-                    } else {
-                        false
-                    }
+                let dst_span = if arm9 {
+                    self.resolve_arm9_ram_span(dst, byte_len)
                 } else {
-                    false
+                    self.resolve_arm7_ram_span(dst, byte_len)
+                };
+                if let (Some((sk, so, se)), Some((dk, doff, dend))) = (src_span, dst_span) {
+                    let len = se - so;
+                    match (sk, dk) {
+                        (0, 0) => self.itcm.copy_within(so..se, doff),
+                        (1, 1) => self.dtcm.copy_within(so..se, doff),
+                        (2, 2) => self.main_ram.copy_within(so..se, doff),
+                        (3, 3) => self.arm7_wram.copy_within(so..se, doff),
+                        _ => {
+                            let NdsMmu { main_ram, itcm, dtcm, arm7_wram, .. } = self;
+                            match (sk, dk) {
+                                (0, 1) => dtcm[doff..dend].copy_from_slice(&itcm[so..se]),
+                                (0, 2) => main_ram[doff..dend].copy_from_slice(&itcm[so..se]),
+                                (0, 3) => arm7_wram[doff..dend].copy_from_slice(&itcm[so..se]),
+                                (1, 0) => itcm[doff..dend].copy_from_slice(&dtcm[so..se]),
+                                (1, 2) => main_ram[doff..dend].copy_from_slice(&dtcm[so..se]),
+                                (1, 3) => arm7_wram[doff..dend].copy_from_slice(&dtcm[so..se]),
+                                (2, 0) => itcm[doff..dend].copy_from_slice(&main_ram[so..se]),
+                                (2, 1) => dtcm[doff..dend].copy_from_slice(&main_ram[so..se]),
+                                (2, 3) => arm7_wram[doff..dend].copy_from_slice(&main_ram[so..se]),
+                                (3, 0) => itcm[doff..dend].copy_from_slice(&arm7_wram[so..se]),
+                                (3, 1) => dtcm[doff..dend].copy_from_slice(&arm7_wram[so..se]),
+                                _ => main_ram[doff..dend].copy_from_slice(&arm7_wram[so..se]),
+                            }
+                        }
+                    }
+                    match dk {
+                        0 => self.dirty_range(CODE_PAGES_MAIN, doff, len),
+                        2 => self.dirty_range(0, doff, len),
+                        3 => self.dirty_range(CODE_PAGES_MAIN + CODE_PAGES_ITCM, doff, len),
+                        _ => {}
+                    }
+                    src = src.wrapping_add(byte_len);
+                    dst = dst.wrapping_add(byte_len);
+                    did_fast = true;
+                } else if arm9 {
+                    // Fast-path 3: ARM9 contiguous RAM -> Palette / single VRAM bank slice / OAM (bumps VRAM version once).
+                    if let Some((sk, so, se)) = src_span {
+                        let NdsMmu { main_ram, itcm, dtcm, palette_ram, vram, oam, .. } = self;
+                        let s: &[u8] = match sk {
+                            0 => &itcm[so..se],
+                            1 => &dtcm[so..se],
+                            _ => &main_ram[so..se],
+                        };
+                        let copied = match dst >> 24 {
+                            0x05 => {
+                                let off = (dst as usize) & 0xFFF;
+                                if let Some(d) = off.checked_add(s.len()).and_then(|e| palette_ram.get_mut(off..e)) {
+                                    d.copy_from_slice(s);
+                                    true
+                                } else { false }
+                            }
+                            0x06 => {
+                                if let Some(d) = vram.write_slice_mut(dst & 0x00FF_FFFF, s.len()) {
+                                    d.copy_from_slice(s);
+                                    true
+                                } else { false }
+                            }
+                            0x07 => {
+                                let off = (dst as usize) & 0x7FF;
+                                if let Some(d) = off.checked_add(s.len()).and_then(|e| oam.get_mut(off..e)) {
+                                    d.copy_from_slice(s);
+                                    true
+                                } else { false }
+                            }
+                            _ => false,
+                        };
+                        if copied {
+                            src = src.wrapping_add(byte_len);
+                            dst = dst.wrapping_add(byte_len);
+                            did_fast = true;
+                        }
+                    }
                 }
-            } else {
-                false
             }
-        } else {
-            false
-        };
+        }
 
         if !did_fast {
             for _ in 0..count {
@@ -1653,6 +2186,7 @@ impl NdsMmu {
             let base = 0xB0 + ch * 0x0C;
             let io = if arm9 { &mut self.arm9_io } else { &mut self.arm7_io };
             write_io_u32(io, base + 8, cnt & !0x8000_0000);
+            self.update_dma_mask(arm9, ch);
         }
         if (cnt & 0x4000_0000) != 0 {
             if arm9 { self.trigger_interrupt_arm9(1 << (8 + ch)); }
@@ -1667,6 +2201,7 @@ impl NdsMmu {
             (read_io_u32(io, base) & 0x0FFF_FFFF, read_io_u32(io, base + 4) & 0x0FFF_FFFF, read_io_u32(io, base + 8))
         };
         if cnt & 0x8000_0000 == 0 {
+            self.update_dma_mask(arm9, ch);
             return;
         }
         if arm9 {
@@ -1676,6 +2211,7 @@ impl NdsMmu {
             self.dma7_internal_src[ch] = sad;
             self.dma7_internal_dst[ch] = dad;
         }
+        self.update_dma_mask(arm9, ch);
         let timing = (cnt >> 27) & 0x7;
         if timing == 0 || (arm9 && timing == 7) {
             self.run_dma_transfer(arm9, ch, cnt, timing);
@@ -1685,19 +2221,30 @@ impl NdsMmu {
     }
 
     pub(crate) fn trigger_vblank_dma(&mut self) {
-        for arm9 in [true, false] {
-            for ch in 0..4 {
-                let base = 0xB0 + ch * 0x0C;
-                let cnt = read_io_u32(if arm9 { &self.arm9_io } else { &self.arm7_io }, base + 8);
-                if cnt & 0x8000_0000 != 0 && ((cnt >> 27) & 7) == 1 {
-                    self.run_dma_transfer(arm9, ch, cnt, 1);
-                }
+        let mut mask = self.vblank_dma_mask;
+        if mask == 0 {
+            return;
+        }
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (arm9, ch) = if bit < 4 { (true, bit) } else { (false, bit - 4) };
+            let base = 0xB0 + ch * 0x0C;
+            let cnt = read_io_u32(if arm9 { &self.arm9_io } else { &self.arm7_io }, base + 8);
+            if cnt & 0x8000_0000 != 0 && ((cnt >> 27) & 7) == 1 {
+                self.run_dma_transfer(arm9, ch, cnt, 1);
             }
         }
     }
 
     pub(crate) fn trigger_hblank_dma(&mut self) {
-        for ch in 0..4 {
+        let mut mask = self.hblank_dma_mask;
+        if mask == 0 {
+            return;
+        }
+        while mask != 0 {
+            let ch = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let base = 0xB0 + ch * 0x0C;
             let cnt = read_io_u32(&self.arm9_io, base + 8);
             if cnt & 0x8000_0000 != 0 && ((cnt >> 27) & 7) == 2 {
@@ -1899,11 +2446,13 @@ impl NdsMmu {
         if (*rx_ctrl & (1 << 15)) == 0 {
             return 0;
         }
-        if rx.is_empty() {
-            *rx_ctrl |= 1 << 14;
-            return 0;
-        }
-        let val = rx.remove(0);
+        let val = match rx.pop() {
+            Some(v) => v,
+            None => {
+                *rx_ctrl |= 1 << 14;
+                return 0;
+            }
+        };
         let now_empty = rx.is_empty();
         if now_empty && (tx_ctrl & (1 << 2)) != 0 {
             if arm9 { self.trigger_interrupt_arm7(1 << 17); }
@@ -1927,11 +2476,14 @@ impl NdsMmu {
 
     // --- Byte Memory Accessors ---
     pub fn read_byte_arm9(&self, addr: u32) -> u8 {
+        if !self.tcm_overlaps_main_cached && (addr >> 24) == 0x02 {
+            return self.main_ram[(addr as usize) & (MAIN_RAM_BYTES - 1)];
+        }
         if self.in_itcm_arm9(addr) {
-            return self.itcm[(addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES];
+            return self.itcm[(addr.wrapping_sub(self.itcm_win.base) as usize) % ITCM_BYTES];
         }
         if self.in_dtcm_arm9(addr) {
-            return self.dtcm[(addr.wrapping_sub(self.dtcm_base()) as usize) % DTCM_BYTES];
+            return self.dtcm[(addr.wrapping_sub(self.dtcm_win.base) as usize) % DTCM_BYTES];
         }
         match addr >> 24 {
             0x00 | 0xFF => self.arm9_bios[(addr as usize) & 0x3FFF],
@@ -2001,19 +2553,25 @@ impl NdsMmu {
                 let w = self.gx.engine.vecmtx_word(((offset - 0x680) / 4) as usize);
                 (w >> ((offset & 3) * 8)) as u8
             }
-            _ => self.arm9_io.get(offset as usize).copied().unwrap_or(0),
+            _ => self.arm9_io[(offset as usize) & 0x1FFF],
         }
     }
 
     pub fn write_byte_arm9(&mut self, addr: u32, val: u8) {
+        if !self.tcm_overlaps_main_cached && (addr >> 24) == 0x02 {
+            let idx = (addr as usize) & (MAIN_RAM_BYTES - 1);
+            self.main_ram[idx] = val;
+            self.dirty_range(0, idx, 1);
+            return;
+        }
         if self.in_itcm_arm9(addr) {
-            let idx = (addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES;
+            let idx = (addr.wrapping_sub(self.itcm_win.base) as usize) % ITCM_BYTES;
             self.itcm[idx] = val;
             self.dirty_range(CODE_PAGES_MAIN, idx, 1);
             return;
         }
         if self.in_dtcm_arm9(addr) {
-            let idx = (addr.wrapping_sub(self.dtcm_base()) as usize) % DTCM_BYTES;
+            let idx = (addr.wrapping_sub(self.dtcm_win.base) as usize) % DTCM_BYTES;
             self.dtcm[idx] = val;
             return;
         }
@@ -2049,8 +2607,13 @@ impl NdsMmu {
             0x0000B0..=0x0000DF => {
                 let old = self.arm9_io[offset as usize];
                 self.arm9_io[offset as usize] = val;
-                if matches!(offset, 0xBB | 0xC7 | 0xD3 | 0xDF) && (val & 0x80) != 0 && (old & 0x80) == 0 {
-                    self.on_dma_enable(true, ((offset - 0xBB) / 0x0C) as usize);
+                if matches!(offset, 0xBB | 0xC7 | 0xD3 | 0xDF) {
+                    let ch = ((offset - 0xBB) / 0x0C) as usize;
+                    if (val & 0x80) != 0 && (old & 0x80) == 0 {
+                        self.on_dma_enable(true, ch);
+                    } else {
+                        self.update_dma_mask(true, ch);
+                    }
                 }
             }
             0x000100..=0x00010F => self.timers9.write_byte(offset - 0x100, val),
@@ -2082,14 +2645,26 @@ impl NdsMmu {
                     self.maybe_raise_gxfifo_irq();
                 }
             }
-            0x000240..=0x000246 => self.vram.banks[(offset - 0x240) as usize].control = val,
+            0x000240..=0x000246 => {
+                let idx = (offset - 0x240) as usize;
+                if self.vram.banks[idx].control != val {
+                    self.vram.banks[idx].control = val;
+                    self.vram.rebuild_luts();
+                }
+            }
             0x000247 => {
                 if self.wram_control != val {
                     self.invalidate_all_code();
                 }
                 self.wram_control = val;
             }
-            0x000248 | 0x000249 => self.vram.banks[(offset - 0x248 + 7) as usize].control = val,
+            0x000248 | 0x000249 => {
+                let idx = (offset - 0x248 + 7) as usize;
+                if self.vram.banks[idx].control != val {
+                    self.vram.banks[idx].control = val;
+                    self.vram.rebuild_luts();
+                }
+            }
             0x000280 | 0x000281 => set_byte_u16(&mut self.div_cnt, offset & 1, val),
             0x000290..=0x000297 => {
                 let sh = (offset - 0x290) * 8;
@@ -2112,10 +2687,11 @@ impl NdsMmu {
             0x000600..=0x000602 => {}
             0x000603 => {
                 self.arm9_io[0x603] = val & 0xC0;
+                self.gxfifo_irq_armed = (val & 0xC0) != 0;
                 self.maybe_raise_gxfifo_irq();
             }
             _ => {
-                if let Some(slot) = self.arm9_io.get_mut(offset as usize) { *slot = val; }
+                self.arm9_io[(offset as usize) & 0x1FFF] = val;
             }
         }
     }
@@ -2160,7 +2736,7 @@ impl NdsMmu {
             0x000214..=0x000217 => (self.arm7_if >> ((offset & 3) * 8)) as u8,
             0x000241 => self.wram_control,
             0x000400..=0x00051F => self.apu.read_reg(offset),
-            _ => self.arm7_io.get(offset as usize).copied().unwrap_or(0),
+            _ => self.arm7_io[(offset as usize) & 0x1FFF],
         }
     }
 
@@ -2203,8 +2779,13 @@ impl NdsMmu {
             0x0000B0..=0x0000DF => {
                 let old = self.arm7_io[offset as usize];
                 self.arm7_io[offset as usize] = val;
-                if matches!(offset, 0xBB | 0xC7 | 0xD3 | 0xDF) && (val & 0x80) != 0 && (old & 0x80) == 0 {
-                    self.on_dma_enable(false, ((offset - 0xBB) / 0x0C) as usize);
+                if matches!(offset, 0xBB | 0xC7 | 0xD3 | 0xDF) {
+                    let ch = ((offset - 0xBB) / 0x0C) as usize;
+                    if (val & 0x80) != 0 && (old & 0x80) == 0 {
+                        self.on_dma_enable(false, ch);
+                    } else {
+                        self.update_dma_mask(false, ch);
+                    }
                 }
             }
             0x000100..=0x00010F => self.timers7.write_byte(offset - 0x100, val),
@@ -2248,21 +2829,25 @@ impl NdsMmu {
             0x000214..=0x000217 => self.arm7_if &= !(u32::from(val) << ((offset & 3) * 8)),
             0x000400..=0x00051F => self.apu_write_byte(offset, val),
             _ => {
-                if let Some(slot) = self.arm7_io.get_mut(offset as usize) { *slot = val; }
+                self.arm7_io[(offset as usize) & 0x1FFF] = val;
             }
         }
     }
 
     // --- Contiguous Fast Paths (with safe post-bounds-check dirty marking) ---
-    #[inline]
+    #[inline(always)]
     pub(crate) fn contiguous_arm9(&self, addr: u32, n: u32) -> Option<&[u8]> {
         let len = n as usize;
+        if !self.tcm_overlaps_main_cached && (addr >> 24) == 0x02 {
+            let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
+            return self.main_ram.get(off..off.checked_add(len)?);
+        }
         if self.in_itcm_arm9(addr) {
-            let off = (addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES;
+            let off = (addr.wrapping_sub(self.itcm_win.base) as usize) % ITCM_BYTES;
             return self.itcm.get(off..off.checked_add(len)?);
         }
         if self.in_dtcm_arm9(addr) {
-            let off = (addr.wrapping_sub(self.dtcm_base()) as usize) % DTCM_BYTES;
+            let off = (addr.wrapping_sub(self.dtcm_win.base) as usize) % DTCM_BYTES;
             return self.dtcm.get(off..off.checked_add(len)?);
         }
         if (addr >> 24) == 0x02 {
@@ -2288,18 +2873,25 @@ impl NdsMmu {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn contiguous_arm9_mut(&mut self, addr: u32, n: u32) -> Option<&mut [u8]> {
         let len = n as usize;
+        if !self.tcm_overlaps_main_cached && (addr >> 24) == 0x02 {
+            let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
+            let end = off.checked_add(len)?;
+            if end > MAIN_RAM_BYTES { return None; }
+            self.dirty_range(0, off, len);
+            return self.main_ram.get_mut(off..end);
+        }
         if self.in_itcm_arm9(addr) {
-            let off = (addr.wrapping_sub(self.itcm_base()) as usize) % ITCM_BYTES;
+            let off = (addr.wrapping_sub(self.itcm_win.base) as usize) % ITCM_BYTES;
             let end = off.checked_add(len)?;
             if end > ITCM_BYTES { return None; }
             self.dirty_range(CODE_PAGES_MAIN, off, len);
             return self.itcm.get_mut(off..end);
         }
         if self.in_dtcm_arm9(addr) {
-            let off = (addr.wrapping_sub(self.dtcm_base()) as usize) % DTCM_BYTES;
+            let off = (addr.wrapping_sub(self.dtcm_win.base) as usize) % DTCM_BYTES;
             let end = off.checked_add(len)?;
             return self.dtcm.get_mut(off..end);
         }
@@ -2418,33 +3010,49 @@ impl NdsMmu {
     }
 
     pub fn write_word_arm9(&mut self, addr: u32, val: u32) {
-        if (0x0400_0400..0x0400_0440).contains(&addr) {
-            self.gx.push_fifo_word(val);
-            self.flush_gx_swap();
-            self.has_3d_activity = true;
-            self.maybe_raise_gxfifo_irq();
-            return;
-        }
-        if (0x0400_0440..=0x0400_05C8).contains(&addr) {
-            self.gx.push_port_word(((addr - 0x0400_0400) >> 2) as u8, val);
-            self.flush_gx_swap();
-            self.has_3d_activity = true;
-            self.maybe_raise_gxfifo_irq();
-            return;
-        }
-        if addr == 0x0400_0350 {
-            self.gx.engine.set_clear_color(val);
-        }
-        if self.write_word_auxspicnt(true, addr, val) {
-            return;
-        }
         let b = val.to_le_bytes();
+        // Hot path: Main RAM / DTCM / ITCM checked before IO ranges.
         if let Some(dst) = self.contiguous_arm9_mut(addr, 4) {
             dst.copy_from_slice(&b);
             return;
         }
-        if self.fast_write_gfx_arm9(addr, &b) {
-            return;
+        match addr >> 24 {
+            0x03 => {
+                if let Some(idx) = self.shared_wram_idx_arm9(addr & 0x00FF_FFFF) {
+                    if (idx & 3) == 0 && idx + 4 <= SHARED_WRAM_BYTES {
+                        self.shared_wram[idx..idx + 4].copy_from_slice(&b);
+                        self.dirty_range(CODE_BASE_SHARED, idx, 4);
+                        return;
+                    }
+                }
+            }
+            0x04 => {
+                if (0x0400_0400..0x0400_0440).contains(&addr) {
+                    self.gx.push_fifo_word(val);
+                    self.flush_gx_swap();
+                    self.has_3d_activity = true;
+                    self.maybe_raise_gxfifo_irq();
+                    return;
+                }
+                if (0x0400_0440..=0x0400_05C8).contains(&addr) {
+                    self.gx.push_port_word(((addr - 0x0400_0400) >> 2) as u8, val);
+                    self.flush_gx_swap();
+                    self.has_3d_activity = true;
+                    self.maybe_raise_gxfifo_irq();
+                    return;
+                }
+                if addr == 0x0400_0350 {
+                    self.gx.engine.set_clear_color(val);
+                }
+                if self.write_word_auxspicnt(true, addr, val) {
+                    return;
+                }
+            }
+            _ => {
+                if self.fast_write_gfx_arm9(addr, &b) {
+                    return;
+                }
+            }
         }
         for (i, &byte) in b.iter().enumerate() {
             self.write_byte_arm9(addr.wrapping_add(i as u32), byte);
@@ -2508,12 +3116,30 @@ impl NdsMmu {
     }
 
     pub fn write_word_arm7(&mut self, addr: u32, val: u32) {
-        if self.write_word_auxspicnt(false, addr, val) {
-            return;
-        }
         let b = val.to_le_bytes();
         if let Some(dst) = self.contiguous_arm7_mut(addr, 4) {
             dst.copy_from_slice(&b);
+            return;
+        }
+        if (addr >> 24) == 0x03 {
+            let off = (addr & 0x00FF_FFFF) as usize;
+            let (is_shared, idx) = match self.wram_control & 3 {
+                3 => (true, off & 0x7FFF),
+                2 => (true, 0x4000 + (off & 0x3FFF)),
+                1 => (true, off & 0x3FFF),
+                _ => (false, off & 0xFFFF),
+            };
+            if is_shared && (idx & 3) == 0 && idx + 4 <= SHARED_WRAM_BYTES {
+                self.shared_wram[idx..idx + 4].copy_from_slice(&b);
+                self.dirty_range(CODE_BASE_SHARED, idx, 4);
+                return;
+            } else if !is_shared && (idx & 3) == 0 && idx + 4 <= ARM7_WRAM_BYTES {
+                self.arm7_wram[idx..idx + 4].copy_from_slice(&b);
+                self.dirty_range(CODE_PAGES_MAIN + CODE_PAGES_ITCM, idx, 4);
+                return;
+            }
+        }
+        if self.write_word_auxspicnt(false, addr, val) {
             return;
         }
         for (i, &byte) in b.iter().enumerate() {
@@ -2559,7 +3185,12 @@ impl Snap for VramBank {
 }
 
 impl Snap for VramManager {
-    fn snap(&mut self, v: &mut dyn Visitor) { self.banks.snap(v); }
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        self.banks.snap(v);
+        if v.loading() {
+            self.rebuild_luts();
+        }
+    }
 }
 
 impl Snap for IpcState {
@@ -2568,8 +3199,8 @@ impl Snap for IpcState {
         self.arm7_to_arm9_sync.snap(v);
         self.arm9_sync_irq_enable.snap(v);
         self.arm7_sync_irq_enable.snap(v);
-        snap_capped_vec(v, &mut self.fifo_9to7, 16);
-        snap_capped_vec(v, &mut self.fifo_7to9, 16);
+        self.fifo_9to7.snap(v);
+        self.fifo_7to9.snap(v);
         self.fifo_control_arm9.snap(v);
         self.fifo_control_arm7.snap(v);
     }
@@ -2648,6 +3279,10 @@ impl Snap for NdsMmu {
         self.sqrt_cnt.snap(v);
         self.sqrt_param.snap(v);
         self.aux_txn_core.snap(v);
+        if v.loading() {
+            self.gxfifo_irq_armed = (self.arm9_io[0x603] & 0xC0) != 0;
+            self.rebuild_dma_masks();
+        }
     }
 }
 
@@ -2901,5 +3536,122 @@ mod tests {
         mmu.flush_apu(&mut buf, 0, 1.0);
         assert_eq!(mmu.apu.channels[0].cursor, 0);
         assert_eq!(mmu.apu.channels[0].sample, 0x10 << 8);
+    }
+
+    #[test]
+    fn apu_skip_mix_flushes_pending_before_mid_frame_register_write() {
+        let mut mmu = NdsMmu::new();
+        mmu.write_halfword_arm7(0x0400_0500, 0x807F);
+        mmu.write_word_arm7(0x0200_0000, 0x4030_2010);
+        mmu.write_word_arm7(0x0400_0404, 0x0200_0000);
+        mmu.write_halfword_arm7(0x0400_0408, 0xFF00); // period = 512
+        mmu.write_word_arm7(0x0400_040C, 1);
+        mmu.write_word_arm7(0x0400_0400, 0x8800_007F);
+
+        let mut buf = vec![0i16; 8192];
+        mmu.apu_skip_mix = true;
+        mmu.tick_apu(512 * 2, &mut buf, 0, 1.0);
+        // Mid-frame volume write must flush the 2 pending steps BEFORE overwriting cnt.
+        mmu.write_byte_arm7(0x0400_0400, 0x20);
+        assert_eq!(mmu.apu_pending, 0);
+        assert_eq!(mmu.apu.channels[0].cursor, 2);
+        assert_eq!(mmu.apu.channels[0].cnt & 0x7F, 0x20);
+        // Cached stereo mix must match direct `apu.mix()`.
+        let (cl, cr) = mmu.apu.mix_cached();
+        let (dl, dr) = mmu.apu.mix();
+        assert!((cl - dl).abs() < 1e-5 && (cr - dr).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dma_gxfifo_burst_vram_burst_and_masks() {
+        let mut mmu = NdsMmu::new();
+        // Seed GXFIFO list: BEGIN_VTXS(0), VTX_16 x3, END_VTXS, SWAP_BUFFERS(0).
+        let list: [u32; 11] = [
+            0x0000_0040, 0,
+            0x0023_2323,
+            0x0000_0000, 0,
+            0x0000_1000, 0,
+            0x1000_0000, 0,
+            0x0000_5041, 0,
+        ];
+        for (i, &w) in list.iter().enumerate() {
+            mmu.write_word_arm9(0x0201_0000 + (i as u32) * 4, w);
+        }
+        // Enable GXFIFO IRQ (bit 6/7 of 0x603) and check it fires after burst.
+        mmu.write_byte_arm9(0x0400_0603, 0x40);
+        mmu.write_word_arm9(0x0400_00D4, 0x0201_0000);
+        mmu.write_word_arm9(0x0400_00D8, 0x0400_0400);
+        mmu.write_word_arm9(0x0400_00DC, 0xBC40_0000 | (list.len() as u32));
+        assert_eq!(mmu.gx.engine.swap_count, 1);
+        assert_ne!(mmu.arm9_if & (1 << 21), 0);
+
+        // VRAM burst bumps bank version once for a multi-word DMA transfer.
+        mmu.write_byte_arm9(0x0400_0240, 0x80); // Bank A LCDC
+        let v_before = mmu.vram.banks[0].version;
+        for i in 0..16u32 {
+            mmu.write_word_arm9(0x0202_0000 + i * 4, 0xA500_0000 + i);
+        }
+        mmu.write_word_arm9(0x0400_00D4, 0x0202_0000);
+        mmu.write_word_arm9(0x0400_00D8, 0x0680_0000);
+        mmu.write_word_arm9(0x0400_00DC, 0x8400_0010);
+        assert_eq!(mmu.vram.banks[0].version, v_before.wrapping_add(1));
+        assert_eq!(mmu.read_word_arm9(0x0680_003C), 0xA500_000F);
+
+        // HBlank DMA mask tracks arm/disarm cleanly.
+        assert_eq!(mmu.hblank_dma_mask, 0);
+        mmu.write_word_arm9(0x0400_00BC, 0x0202_0000);
+        mmu.write_word_arm9(0x0400_00C0, 0x0203_0000);
+        mmu.write_word_arm9(0x0400_00C4, 0x9600_0002); // enable, timing=2(HBlank), repeat, 32-bit
+        assert_eq!(mmu.hblank_dma_mask, 1 << 1);
+        mmu.trigger_hblank_dma();
+        assert_eq!(mmu.read_word_arm9(0x0203_0000), 0xA500_0000);
+        mmu.write_word_arm9(0x0400_00C4, 0);
+        assert_eq!(mmu.hblank_dma_mask, 0);
+    }
+
+    #[test]
+    fn ipc_fifo_ring_buffer_wraparound_and_snap_roundtrip() {
+        let mut fifo = IpcFifo::new();
+        for i in 0..10u32 {
+            fifo.push(i);
+        }
+        for i in 0..7u32 {
+            assert_eq!(fifo.pop(), Some(i));
+        }
+        for i in 10..23u32 {
+            fifo.push(i);
+        }
+        assert_eq!(fifo.len(), 16);
+        let expected: Vec<u32> = (7..23).collect();
+        assert_eq!(fifo.to_vec(), expected);
+
+        let mut w = crate::snapshot::Writer::default();
+        fifo.snap(&mut w);
+        let mut loaded = IpcFifo::new();
+        let mut r = crate::snapshot::Reader::new(&w.out);
+        loaded.snap(&mut r);
+        r.finish().unwrap();
+        assert_eq!(loaded.to_vec(), expected);
+    }
+
+    #[test]
+    fn timers_shift_mask_overflow_and_next_overflow() {
+        let mut t = NdsTimers::default();
+        assert!(!t.has_active());
+        assert_eq!(t.next_overflow(), u32::MAX);
+        // Prescale=64 (sel=1), reload=0xFFFE -> 2 ticks = 128 cycles to overflow.
+        t.write_byte(0, 0xFE);
+        t.write_byte(1, 0xFF);
+        t.write_byte(2, 0xC1);
+        assert!(t.has_active());
+        assert_eq!(t.next_overflow(), 128);
+        let mut iff = 0u32;
+        t.tick(127, &mut iff);
+        assert_eq!(iff, 0);
+        assert_eq!(t.next_overflow(), 1);
+        t.tick(1, &mut iff);
+        assert_eq!(iff, 1 << 3);
+        assert_eq!(t.counter[0], 0xFFFE);
+        assert_eq!(t.acc[0], 0);
     }
 }
