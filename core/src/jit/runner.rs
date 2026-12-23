@@ -5135,6 +5135,217 @@ mod tests {
         assert_eq!(jcyc, icyc);
         assert_eq!(jc.cpu.registers.gpr[3], 38);
     }
+
+    /// Regression test for Win64 `emit_block_transfer` (seeds 18 and 34) and
+    /// `emit_thumb_pop_pc`: transfer start addresses must be masked with `!3`
+    /// (matching `GbaCpu::arm_block_transfer` and `GbaCpu::thumb_push_pop`)
+    /// while writeback preserves the unmasked base value.
+    #[test]
+    fn unaligned_ldm_stm_and_thumb_pop_match_interpreter() {
+        // 1. Seed-18 shape: LDMIB r4, {r3,r4,r7,r8,r9,r10,r11} with r4 = 0xFFFF_FFFF
+        //    so `(r4 + 4)` wraps to `0x0000_0003`; slot 6 (r11) must read the
+        //    aligned BIOS IRQ stub word `0xE92D_500F` unrotated, not `0x2D50_0FE9`.
+        let ldm_prog = [
+            0xE3E0_4000u32, // MVN r4, #0 (r4 = 0xFFFF_FFFF)
+            0xE994_0F98,    // LDMIB r4, {r3,r4,r7,r8,r9,r10,r11}
+            0xE1A0_0000,    // NOP
+        ];
+        // Test both ARM9 and ARM7, linked and unlinked.
+        for linked in [false, true] {
+            let mut jm9 = NdsMmu::new();
+            let mut im9 = NdsMmu::new();
+            for (i, &w) in ldm_prog.iter().enumerate() {
+                jm9.write_word_arm9(0x0200_0000 + i as u32 * 4, w);
+                im9.write_word_arm9(0x0200_0000 + i as u32 * 4, w);
+            }
+            let mut jc9 = Arm9Cpu::new();
+            let mut ic9 = Arm9Cpu::new();
+            for (c, m) in [(&mut jc9, &mut jm9), (&mut ic9, &mut im9)] {
+                c.cpu.registers.cpsr = 0x1F;
+                c.cpu.registers.gpr[15] = 0x0200_0000;
+                c.flush_pipeline(m);
+            }
+            let mut jit9 = Arm9Jit::with_min_block_instrs(1);
+            jit9.set_link_enabled(linked);
+            let jcyc = jit9.try_step(&mut jc9, &mut jm9, 16, 64).expect("arm9 ldmib compiled");
+            let icyc: u32 = (0..jit9.compiled_instrs).map(|_| ic9.step(&mut im9)).sum();
+            assert_eq!(jc9.cpu.registers.gpr, ic9.cpu.registers.gpr, "arm9 linked={linked}");
+            assert_eq!(jc9.cpu.registers.gpr[11], 0xE92D_500F);
+            assert_eq!(jc9.cpu.registers.cpsr, ic9.cpu.registers.cpsr);
+            assert_eq!(jcyc, icyc);
+
+            let mut jm7 = NdsMmu::new();
+            let mut im7 = NdsMmu::new();
+            for (i, &w) in ldm_prog.iter().enumerate() {
+                jm7.write_word_arm7(0x0200_0000 + i as u32 * 4, w);
+                im7.write_word_arm7(0x0200_0000 + i as u32 * 4, w);
+            }
+            let mut jc7 = Arm7Cpu::new();
+            let mut ic7 = Arm7Cpu::new();
+            for (c, m) in [(&mut jc7, &mut jm7), (&mut ic7, &mut im7)] {
+                c.cpu.registers.cpsr = 0x1F;
+                c.cpu.registers.gpr[15] = 0x0200_0000;
+                c.flush_pipeline(m);
+            }
+            let mut jit7 = Arm7Jit::with_min_block_instrs(1);
+            jit7.set_link_enabled(linked);
+            let jcyc = jit7.try_step(&mut jc7, &mut jm7, 16, 64).expect("arm7 ldmib compiled");
+            let icyc: u32 = (0..jit7.compiled_instrs).map(|_| ic7.step(&mut im7)).sum();
+            assert_eq!(jc7.cpu.registers.gpr, ic7.cpu.registers.gpr, "arm7 linked={linked}");
+            assert_eq!(jc7.cpu.registers.gpr[11], 0xE92D_500F);
+            assert_eq!(jc7.cpu.registers.cpsr, ic7.cpu.registers.cpsr);
+            assert_eq!(jcyc, icyc);
+        }
+
+        // 2. Seed-34 shape + sibling STM/LDM forms with unaligned base (addr & 3 == 3):
+        //    - STMGTIA r12!, {r3,r4,r5,r7,r10,r12} (rn in rlist, NOT first, W=1)
+        //    - STMIA r12!, {r12,r14} (rn in rlist, FIRST, W=1)
+        //    - STMDB r12!, {r3,r4,r12} (descending pre-indexed, rn in rlist, W=1)
+        //    - LDMDA r12!, {r3,r4,r5} (descending post-indexed)
+        let stm_ldm_cases: &[(u32, u32, &str)] = &[
+            (0xC8AC_14B8, 0x0200_806F, "STMGTIA r12!, {r3,r4,r5,r7,r10,r12}"),
+            (0xE8AC_5000, 0x0200_8043, "STMIA r12!, {r12,r14}"),
+            (0xE92C_1018, 0x0200_8051, "STMDB r12!, {r3,r4,r12}"),
+            (0xE83C_0038, 0x0200_805E, "LDMDA r12!, {r3,r4,r5}"),
+        ];
+        for &(instr, init_r12, label) in stm_ldm_cases {
+            let mut jm9 = NdsMmu::new();
+            let mut im9 = NdsMmu::new();
+            for off in (0..0x100u32).step_by(4) {
+                let pat = 0xA500_0000 ^ off.wrapping_mul(0x0101_0101);
+                jm9.write_word_arm9(0x0200_8000 + off, pat);
+                im9.write_word_arm9(0x0200_8000 + off, pat);
+            }
+            jm9.write_word_arm9(0x0200_0000, instr);
+            im9.write_word_arm9(0x0200_0000, instr);
+            let mut jc9 = Arm9Cpu::new();
+            let mut ic9 = Arm9Cpu::new();
+            for (c, m) in [(&mut jc9, &mut jm9), (&mut ic9, &mut im9)] {
+                c.cpu.registers.cpsr = 0x1F; // Z=0, N=0, V=0 -> GT passes
+                c.cpu.registers.gpr[3] = 0x1122_3344;
+                c.cpu.registers.gpr[4] = 0x5566_7788;
+                c.cpu.registers.gpr[5] = 0x99AA_BBCC;
+                c.cpu.registers.gpr[7] = 0xDDE0_0112;
+                c.cpu.registers.gpr[10] = 0x0BAD_F00D;
+                c.cpu.registers.gpr[12] = init_r12;
+                c.cpu.registers.gpr[14] = 0xCAFE_BABE;
+                c.cpu.registers.gpr[15] = 0x0200_0000;
+                c.flush_pipeline(m);
+            }
+            let mut jit9 = Arm9Jit::with_min_block_instrs(1);
+            let jcyc = jit9.try_step(&mut jc9, &mut jm9, 1, 64).expect(label);
+            let icyc = ic9.step(&mut im9);
+            assert_eq!(jc9.cpu.registers.gpr, ic9.cpu.registers.gpr, "arm9 gpr {label}");
+            assert_eq!(jc9.cpu.registers.cpsr, ic9.cpu.registers.cpsr, "arm9 cpsr {label}");
+            assert_eq!(jcyc, icyc, "arm9 cycles {label}");
+            for off in (0..0x100u32).step_by(4) {
+                assert_eq!(
+                    jm9.read_word_arm9(0x0200_8000 + off),
+                    im9.read_word_arm9(0x0200_8000 + off),
+                    "arm9 mem+{off:#x} {label}"
+                );
+            }
+
+            let mut jm7 = NdsMmu::new();
+            let mut im7 = NdsMmu::new();
+            for off in (0..0x100u32).step_by(4) {
+                let pat = 0xA500_0000 ^ off.wrapping_mul(0x0101_0101);
+                jm7.write_word_arm7(0x0200_8000 + off, pat);
+                im7.write_word_arm7(0x0200_8000 + off, pat);
+            }
+            jm7.write_word_arm7(0x0200_0000, instr);
+            im7.write_word_arm7(0x0200_0000, instr);
+            let mut jc7 = Arm7Cpu::new();
+            let mut ic7 = Arm7Cpu::new();
+            for (c, m) in [(&mut jc7, &mut jm7), (&mut ic7, &mut im7)] {
+                c.cpu.registers.cpsr = 0x1F;
+                c.cpu.registers.gpr[3] = 0x1122_3344;
+                c.cpu.registers.gpr[4] = 0x5566_7788;
+                c.cpu.registers.gpr[5] = 0x99AA_BBCC;
+                c.cpu.registers.gpr[7] = 0xDDE0_0112;
+                c.cpu.registers.gpr[10] = 0x0BAD_F00D;
+                c.cpu.registers.gpr[12] = init_r12;
+                c.cpu.registers.gpr[14] = 0xCAFE_BABE;
+                c.cpu.registers.gpr[15] = 0x0200_0000;
+                c.flush_pipeline(m);
+            }
+            let mut jit7 = Arm7Jit::with_min_block_instrs(1);
+            let jcyc = jit7.try_step(&mut jc7, &mut jm7, 1, 64).expect(label);
+            let icyc = ic7.step(&mut im7);
+            assert_eq!(jc7.cpu.registers.gpr, ic7.cpu.registers.gpr, "arm7 gpr {label}");
+            assert_eq!(jc7.cpu.registers.cpsr, ic7.cpu.registers.cpsr, "arm7 cpsr {label}");
+            assert_eq!(jcyc, icyc, "arm7 cycles {label}");
+            for off in (0..0x100u32).step_by(4) {
+                assert_eq!(
+                    jm7.read_word_arm7(0x0200_8000 + off),
+                    im7.read_word_arm7(0x0200_8000 + off),
+                    "arm7 mem+{off:#x} {label}"
+                );
+            }
+        }
+
+        // 3. Sibling: Thumb POP {r0, r1, pc} with unaligned SP (0x0200_8003).
+        //    GbaCpu::thumb_push_pop reads from `sp & !3` (no rotation) and writes
+        //    back unmasked `sp + 12 = 0x0200_800F`.
+        let thumb_pop: u16 = 0xBD03; // POP {r0, r1, pc}
+        let mut jm9 = NdsMmu::new();
+        let mut im9 = NdsMmu::new();
+        for m in [&mut jm9, &mut im9] {
+            m.write_halfword_arm9(0x0200_0000, thumb_pop);
+            m.write_word_arm9(0x0200_8000, 0x1234_5678);
+            m.write_word_arm9(0x0200_8004, 0x9ABC_DEF0);
+            m.write_word_arm9(0x0200_8008, 0x0200_0041); // Thumb target
+        }
+        let mut jc9 = Arm9Cpu::new();
+        let mut ic9 = Arm9Cpu::new();
+        for (c, m) in [(&mut jc9, &mut jm9), (&mut ic9, &mut im9)] {
+            c.cpu.registers.cpsr = 0x3F; // System + Thumb
+            c.cpu.registers.gpr[13] = 0x0200_8003;
+            c.cpu.registers.gpr[15] = 0x0200_0000;
+            c.flush_pipeline(m);
+        }
+        let mut jit9 = Arm9Jit::with_min_block_instrs(1);
+        jit9.set_thumb_enabled(true);
+        jit9.set_link_enabled(true);
+        jit9.set_dispatch_enabled(true);
+        let jcyc = jit9.try_step(&mut jc9, &mut jm9, 16, 64).expect("arm9 thumb pop compiled");
+        let icyc = ic9.step(&mut im9);
+        assert_eq!(jc9.cpu.registers.gpr, ic9.cpu.registers.gpr, "arm9 thumb pop gpr");
+        assert_eq!(jc9.cpu.registers.gpr[0], 0x1234_5678);
+        assert_eq!(jc9.cpu.registers.gpr[1], 0x9ABC_DEF0);
+        assert_eq!(jc9.cpu.registers.gpr[13], 0x0200_800F);
+        assert_eq!(jc9.cpu.registers.cpsr, ic9.cpu.registers.cpsr, "arm9 thumb pop cpsr");
+        assert_eq!(jcyc, icyc, "arm9 thumb pop cycles");
+
+        let mut jm7 = NdsMmu::new();
+        let mut im7 = NdsMmu::new();
+        for m in [&mut jm7, &mut im7] {
+            m.write_halfword_arm7(0x0200_0000, thumb_pop);
+            m.write_word_arm7(0x0200_8000, 0x1234_5678);
+            m.write_word_arm7(0x0200_8004, 0x9ABC_DEF0);
+            m.write_word_arm7(0x0200_8008, 0x0200_0041);
+        }
+        let mut jc7 = Arm7Cpu::new();
+        let mut ic7 = Arm7Cpu::new();
+        for (c, m) in [(&mut jc7, &mut jm7), (&mut ic7, &mut im7)] {
+            c.cpu.registers.cpsr = 0x3F;
+            c.cpu.registers.gpr[13] = 0x0200_8003;
+            c.cpu.registers.gpr[15] = 0x0200_0000;
+            c.flush_pipeline(m);
+        }
+        let mut jit7 = Arm7Jit::with_min_block_instrs(1);
+        jit7.set_thumb_enabled(true);
+        jit7.set_link_enabled(true);
+        jit7.set_dispatch_enabled(true);
+        let jcyc = jit7.try_step(&mut jc7, &mut jm7, 16, 64).expect("arm7 thumb pop compiled");
+        let icyc = ic7.step(&mut im7);
+        assert_eq!(jc7.cpu.registers.gpr, ic7.cpu.registers.gpr, "arm7 thumb pop gpr");
+        assert_eq!(jc7.cpu.registers.gpr[0], 0x1234_5678);
+        assert_eq!(jc7.cpu.registers.gpr[1], 0x9ABC_DEF0);
+        assert_eq!(jc7.cpu.registers.gpr[13], 0x0200_800F);
+        assert_eq!(jc7.cpu.registers.cpsr, ic7.cpu.registers.cpsr, "arm7 thumb pop cpsr");
+        assert_eq!(jcyc, icyc, "arm7 thumb pop cycles");
+    }
 }
 
 #[cfg(test)]

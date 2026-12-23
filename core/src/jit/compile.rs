@@ -964,34 +964,30 @@ fn emit_instr(e: &mut Emitter, op: &Instr, pc: u32, terminal: bool, cfg: EmitCfg
     }
 }
 
-/// Emit `POP {list, pc}`, mirroring `thumb_push_pop` exactly: one rotating
-/// word read per register (the same bus path the interpreter takes, so an
-/// unaligned SP behaves identically), SP written back **before** the PC, and
-/// the popped value written through the ARMv5 interworking rule. SP itself
-/// cannot appear in `list` (it is not encodable), so re-reading the base
-/// from the register file after each thunk call is exact.
+/// Emit `POP {list, pc}`, mirroring `GbaCpu::thumb_push_pop` exactly: word-align
+/// the starting address (`sp & !3`) and read the list plus PC through a single
+/// `ReadWords` thunk call, write back the raw `sp + (n + 1) * 4` **before** the
+/// PC, and route the popped PC through [`emit_pc_write_load`]. SP itself cannot
+/// appear in `list` (it is not encodable).
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_thumb_pop_pc(e: &mut Emitter, list: u8, cfg: EmitCfg) {
     let regs: Vec<u32> = (0..8u32).filter(|r| (list >> r) & 1 != 0).collect();
-    for (k, &r) in regs.iter().enumerate() {
-        e.mov_rm(VALUE, gpr_slot(13));
-        if k > 0 {
-            e.alu_ri(AluOp::Add, VALUE, (k as u32) * 4);
-        }
-        emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWord), true);
-        e.mov_mr(gpr_slot(r), Reg::Rax);
-    }
     let n = regs.len() as u32;
     e.mov_rm(VALUE, gpr_slot(13));
-    if n > 0 {
-        e.alu_ri(AluOp::Add, VALUE, n * 4);
+    e.alu_ri(AluOp::And, VALUE, !3);
+    e.lea_64(Reg::R8, Mem::new(CTX, CTX_WORDS));
+    e.mov_ri(Reg::R9, n + 1);
+    emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWords), true);
+    for (slot, &r) in regs.iter().enumerate() {
+        e.mov_rm(FLAGS, Mem::new(CTX, CTX_WORDS + (slot as i32) * 4));
+        e.mov_mr(gpr_slot(r), FLAGS);
     }
-    emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWord), true);
-    // SP before PC, the interpreter's order.
+    // SP before PC, the interpreter's order (raw unmasked writeback).
     e.mov_rm(CARRY, gpr_slot(13));
     e.alu_ri(AluOp::Add, CARRY, (n + 1) * 4);
     e.mov_mr(gpr_slot(13), CARRY);
-    emit_pc_write_load(e, Reg::Rax, cfg);
+    e.mov_rm(FLAGS, Mem::new(CTX, CTX_WORDS + (n as i32) * 4));
+    emit_pc_write_load(e, FLAGS, cfg);
 }
 
 /// Emit `MSR CPSR_fields, op` as a thunk call: `(ctx, operand, mask, cpsr)`
@@ -1158,12 +1154,14 @@ fn emit_exchange(e: &mut Emitter, x: Exchange, pc: u32) {
 /// the whole list, which is the same reason the interpreter grew
 /// `CpuBus::read_words`.
 ///
-/// # The three rules that are easy to get wrong
+/// # The four rules that are easy to get wrong
 ///
 /// * the lowest-numbered register always takes the **lowest address**, whatever
 ///   the direction bit says;
 /// * `up == pre` means the first access is offset by a word (the `IB`/`DB`
 ///   forms), which is why the address fix-up is a comparison and not a constant;
+/// * the starting transfer address is word-aligned (`addr &= !3`), matching
+///   `GbaCpu::arm_block_transfer`, while writeback keeps the unmasked base;
 /// * an `STM` that stores its own base **after** the first slot stores the
 ///   *written-back* value, not the register — the interpreter's `first` rule.
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1215,6 +1213,10 @@ fn emit_block_transfer(e: &mut Emitter, b: BlockTransfer, pc: u32, cfg: EmitCfg)
     if b.up == b.pre {
         e.alu_ri(AluOp::Add, VALUE, 4);
     }
+    // Mirror `GbaCpu::arm_block_transfer`: `read_words`/`write_words` assume a
+    // word-aligned start address (contiguous RAM slices do not mask, and the
+    // fallback rotates unaligned reads). Writeback below stays unmasked.
+    e.alu_ri(AluOp::And, VALUE, !3);
 
     e.lea_64(Reg::R8, Mem::new(CTX, CTX_WORDS));
     e.mov_ri(Reg::R9, count);
