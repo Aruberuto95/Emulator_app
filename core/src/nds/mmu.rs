@@ -1159,7 +1159,9 @@ impl NdsMmu {
         self.arm9_cp15 = regs;
         self.itcm_win = TcmWindow::derive(regs.control, 18, regs.itcm_control);
         self.dtcm_win = TcmWindow::derive(regs.control, 16, regs.dtcm_control);
-        self.tcm_overlaps_main_cached = self.tcm_overlaps_main_ram();
+        // Must cover the entire 0x02xx_xxxx mirror space (not just 0x0200_0000..0x0240_0000)
+        // because read/write/contiguous fast paths check `(addr >> 24) == 0x02` before TCM.
+        self.tcm_overlaps_main_cached = self.tcm_overlaps_region(0x0200_0000, 0x0300_0000);
         self.invalidate_all_code();
     }
 
