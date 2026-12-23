@@ -1,18 +1,314 @@
 // core/src/nds/ppu.rs
 //
-// Dual-engine NDS 2D PPU with resolved per-scanline VRAM views, OAM scanline bucketing
-// keyed by `oam_version`, 8px tile-span text BGs, cached affine/extended BGs,
-// regular/affine/bitmap/semi-transparent/OBJ-window sprites, windows, mosaic,
-// BLDCNT, MASTER_BRIGHT, 3D BG0 alpha compositing, and zero-copy output.
+// Dual-engine NDS 2D PPU with direct per-scanline bank-to-slot VRAM tables,
+// pre-decoded palette LUTs, compact OAM scanline bucketing keyed by `oam_version`,
+// packed priority coverage early-outs, specialized 4bpp/8bpp/bitmap regular and
+// affine sprite loops, span-clipped affine/extended BGs, lean top-to-bottom
+// early-out composition with decoupled packed RGB555 BLDCNT/MASTER_BRIGHT,
+// 3D BG0 alpha compositing, bitset windows, and zero-copy output.
 
-use crate::nds::mmu::{NdsMmu, VramSlotView};
+use crate::nds::mmu::{NdsMmu, VramManager};
 use crate::snapshot::{Snap, Visitor};
 
-const OBJ_SIZES: [(u32, u32); 12] = [
+const OBJ_SIZES: [(u8, u8); 12] = [
     (8, 8), (16, 16), (32, 32), (64, 64),
     (16, 8), (32, 8), (32, 16), (64, 32),
     (8, 16), (8, 32), (16, 32), (32, 64),
 ];
+
+const OBJ_FLAG_ACTIVE: u8 = 1 << 0;
+const OBJ_FLAG_ROTSCALE: u8 = 1 << 1;
+const OBJ_FLAG_COLOR256: u8 = 1 << 2;
+const OBJ_FLAG_HFLIP: u8 = 1 << 3;
+const OBJ_FLAG_VFLIP: u8 = 1 << 4;
+
+const SLOT_SIZE: usize = 0x4000;
+const BG_TABLE_SLOTS: usize = 32;
+const OBJ_TABLE_SLOTS: usize = 17; // max addressable OBJ VRAM offset is 0x41EFF (slot 16)
+
+const ST_OPEN: u8 = 0xFF;
+const ST_DONE: u8 = 0xFE;
+const ST_SEMI_OBJ: u8 = 0x84;
+
+/// Packed `[p0, p1, p2, p3]` open-pixel counters (16 bits per priority, initially 256 each).
+const OPEN_PRIO_INIT: u64 = 256 | (256 << 16) | (256 << 32) | (256 << 48);
+
+/// Precomputed per-lane decrement masks for `open_prio` indexed by `[old_p.min(4)][new_p]`.
+const OPEN_PRIO_DEC: [[u64; 4]; 5] = {
+    let mut t = [[0u64; 4]; 5];
+    let mut old = 0usize;
+    while old <= 4 {
+        let mut new = 0usize;
+        while new < 4 {
+            let mut acc = 0u64;
+            let mut p = new;
+            while p < old {
+                acc |= 1u64 << (p * 16);
+                p += 1;
+            }
+            t[old][new] = acc;
+            new += 1;
+        }
+        old += 1;
+    }
+    t
+};
+
+/// Shared zero-filled 16 KB slot used for unmapped VRAM slots so inner loops
+/// can index `&[u8; 0x4000]` without `Option` branches or bounds checks.
+static EMPTY_SLOT: [u8; SLOT_SIZE] = [0u8; SLOT_SIZE];
+
+/// Flat array of non-null 16 KB slot pointers populated directly from `VramManager` banks.
+struct SlotTable<'a, const N: usize> {
+    slots: [&'a [u8; SLOT_SIZE]; N],
+    any_mapped: bool,
+}
+
+impl<'a, const N: usize> SlotTable<'a, N> {
+    #[inline]
+    fn fill_bank(&mut self, start_slot: usize, data: &'a [u8]) {
+        for (i, chunk) in data.chunks_exact(SLOT_SIZE).enumerate() {
+            if let (Some(dst), Ok(arr)) = (
+                self.slots.get_mut(start_slot + i),
+                <&[u8; SLOT_SIZE]>::try_from(chunk),
+            ) {
+                *dst = arr;
+                self.any_mapped = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn from_bg(vram: &'a VramManager, engine_b: bool) -> Self {
+        let mut tbl = Self {
+            slots: [&EMPTY_SLOT; N],
+            any_mapped: false,
+        };
+        if engine_b {
+            if vram.banks[8].control & 0x87 == 0x81 {
+                tbl.fill_bank(2, &vram.banks[8].data);
+            }
+            if vram.banks[7].control & 0x87 == 0x81 {
+                tbl.fill_bank(0, &vram.banks[7].data);
+            }
+            if vram.banks[2].control & 0x87 == 0x84 {
+                tbl.fill_bank(0, &vram.banks[2].data);
+            }
+        } else {
+            // Reverse bank order so lower-numbered banks win overlaps, matching `VramManager`.
+            for i in (5..7).rev() {
+                let b = &vram.banks[i];
+                if b.control & 0x87 == 0x81 {
+                    let ofs = usize::from((b.control >> 3) & 3);
+                    tbl.fill_bank((ofs & 1) + (ofs >> 1) * 4, &b.data);
+                }
+            }
+            if vram.banks[4].control & 0x87 == 0x81 {
+                tbl.fill_bank(0, &vram.banks[4].data);
+            }
+            for i in (0..4).rev() {
+                let b = &vram.banks[i];
+                if b.control & 0x87 == 0x81 {
+                    let base_slot = usize::from((b.control >> 3) & 3) * 8;
+                    tbl.fill_bank(base_slot, &b.data);
+                }
+            }
+        }
+        tbl
+    }
+
+    #[inline(always)]
+    fn slot_u8(&self, offset: usize) -> u8 {
+        self.slots[(offset >> 14) & (N - 1)][offset & 0x3FFF]
+    }
+
+    #[inline(always)]
+    fn slot_u8_checked(&self, offset: usize) -> u8 {
+        self.slots.get(offset >> 14).map_or(0, |s| s[offset & 0x3FFF])
+    }
+
+    #[inline(always)]
+    fn slot_u16_even(&self, offset: usize) -> u16 {
+        let s = self.slots[(offset >> 14) & (N - 1)];
+        let b = offset & 0x3FFE;
+        u16::from_le_bytes(s[b..b + 2].try_into().expect("u16 slot slice"))
+    }
+
+    #[inline(always)]
+    fn slot_u16_checked(&self, offset: usize) -> u16 {
+        let Some(s) = self.slots.get(offset >> 14) else {
+            return 0;
+        };
+        let b = offset & 0x3FFE;
+        u16::from_le_bytes(s[b..b + 2].try_into().expect("u16 slot slice"))
+    }
+
+    #[inline(always)]
+    fn slot_u32_checked(&self, offset: usize) -> u32 {
+        let Some(s) = self.slots.get(offset >> 14) else {
+            return 0;
+        };
+        let b = offset & 0x3FFC;
+        u32::from_le_bytes(s[b..b + 4].try_into().expect("u32 slot slice"))
+    }
+
+    #[inline(always)]
+    fn slot_row8_checked(&self, offset: usize) -> Option<&'a [u8; 8]> {
+        let s = self.slots.get(offset >> 14)?;
+        let b = offset & 0x3FF8;
+        s[b..b + 8].try_into().ok()
+    }
+
+    #[inline(always)]
+    fn tile_64(&self, offset: usize) -> &'a [u8; 64] {
+        let s = self.slots[(offset >> 14) & (N - 1)];
+        let b = offset & 0x3FC0;
+        s[b..b + 64].try_into().expect("64B aligned tile slice")
+    }
+
+    #[inline(always)]
+    fn row_8(&self, offset: usize) -> &'a [u8; 8] {
+        let s = self.slots[(offset >> 14) & (N - 1)];
+        let b = offset & 0x3FF8;
+        s[b..b + 8].try_into().expect("8B aligned row slice")
+    }
+
+    #[inline(always)]
+    fn bmp_u16_even(&self, base_slot: usize, rel_off: usize, in_bounds: bool) -> u16 {
+        let slot_idx = base_slot + (rel_off >> 14);
+        let s = if in_bounds {
+            self.slots[slot_idx & (N - 1)]
+        } else {
+            self.slots.get(slot_idx).copied().unwrap_or(&EMPTY_SLOT)
+        };
+        let b = rel_off & 0x3FFE;
+        u16::from_le_bytes(s[b..b + 2].try_into().expect("bmp u16 slice"))
+    }
+
+    #[inline(always)]
+    fn bmp_u8(&self, base_slot: usize, rel_off: usize, in_bounds: bool) -> u8 {
+        let slot_idx = base_slot + (rel_off >> 14);
+        let s = if in_bounds {
+            self.slots[slot_idx & (N - 1)]
+        } else {
+            self.slots.get(slot_idx).copied().unwrap_or(&EMPTY_SLOT)
+        };
+        s[rel_off & 0x3FFF]
+    }
+}
+
+/// Non-power-of-two slot table sized specifically for OBJ VRAM (`0..17` slots).
+struct ObjSlotTable<'a> {
+    slots: [&'a [u8; SLOT_SIZE]; OBJ_TABLE_SLOTS],
+    any_mapped: bool,
+}
+
+impl<'a> ObjSlotTable<'a> {
+    #[inline]
+    fn fill_bank(&mut self, start_slot: usize, data: &'a [u8]) {
+        for (i, chunk) in data.chunks_exact(SLOT_SIZE).enumerate() {
+            if let (Some(dst), Ok(arr)) = (
+                self.slots.get_mut(start_slot + i),
+                <&[u8; SLOT_SIZE]>::try_from(chunk),
+            ) {
+                *dst = arr;
+                self.any_mapped = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn from_obj(vram: &'a VramManager, engine_b: bool) -> Self {
+        let mut tbl = Self {
+            slots: [&EMPTY_SLOT; OBJ_TABLE_SLOTS],
+            any_mapped: false,
+        };
+        if engine_b {
+            if vram.banks[8].control & 0x87 == 0x82 {
+                tbl.fill_bank(0, &vram.banks[8].data);
+            }
+            if vram.banks[3].control & 0x87 == 0x84 {
+                tbl.fill_bank(0, &vram.banks[3].data);
+            }
+        } else {
+            for i in (5..7).rev() {
+                let b = &vram.banks[i];
+                if b.control & 0x87 == 0x82 {
+                    let ofs = usize::from((b.control >> 3) & 3);
+                    tbl.fill_bank((ofs & 1) + (ofs >> 1) * 4, &b.data);
+                }
+            }
+            if vram.banks[4].control & 0x87 == 0x82 {
+                tbl.fill_bank(0, &vram.banks[4].data);
+            }
+            for i in (0..2).rev() {
+                let b = &vram.banks[i];
+                if b.control & 0x87 == 0x82 {
+                    let base_slot = usize::from((b.control >> 3) & 3) * 8;
+                    tbl.fill_bank(base_slot, &b.data);
+                }
+            }
+        }
+        tbl
+    }
+
+    #[inline(always)]
+    fn slot(&self, idx: usize) -> &'a [u8; SLOT_SIZE] {
+        self.slots.get(idx).copied().unwrap_or(&EMPTY_SLOT)
+    }
+
+    /// Borrow a 64-byte slice at any 32-byte-aligned offset within one 16 KB slot.
+    /// Returns `None` if an unaligned 1D `boundary=0` tile straddles a 16 KB slot edge.
+    #[inline(always)]
+    fn tile_64_opt(&self, offset: usize) -> Option<&'a [u8; 64]> {
+        let s = self.slot(offset >> 14);
+        let b = offset & 0x3FFF;
+        s.get(b..b + 64).and_then(|sl| sl.try_into().ok())
+    }
+
+    #[inline(always)]
+    fn read_u8(&self, offset: usize) -> u8 {
+        self.slot(offset >> 14)[offset & 0x3FFF]
+    }
+
+    #[inline(always)]
+    fn tile_32(&self, offset: usize) -> &'a [u8; 32] {
+        let s = self.slot(offset >> 14);
+        let b = offset & 0x3FE0;
+        s[b..b + 32].try_into().expect("32B aligned obj tile")
+    }
+
+    #[inline(always)]
+    fn row_8(&self, offset: usize) -> &'a [u8; 8] {
+        let s = self.slot(offset >> 14);
+        let b = offset & 0x3FF8;
+        s[b..b + 8].try_into().expect("8B aligned obj row")
+    }
+
+    #[inline(always)]
+    fn row_u32(&self, offset: usize) -> u32 {
+        let s = self.slot(offset >> 14);
+        let b = offset & 0x3FFC;
+        u32::from_le_bytes(s[b..b + 4].try_into().expect("u32 obj row"))
+    }
+
+    #[inline(always)]
+    fn read_u16_even(&self, offset: usize) -> u16 {
+        let s = self.slot(offset >> 14);
+        let b = offset & 0x3FFE;
+        u16::from_le_bytes(s[b..b + 2].try_into().expect("u16 obj bmp"))
+    }
+}
+
+#[inline]
+fn load_pal256(palette_ram: &[u8], base: usize) -> [u16; 256] {
+    let mut out = [0u16; 256];
+    let src = &palette_ram[base..base + 512];
+    for (dst, pair) in out.iter_mut().zip(src.chunks_exact(2)) {
+        *dst = u16::from_le_bytes([pair[0], pair[1]]) & 0x7FFF;
+    }
+    out
+}
 
 #[inline(always)]
 fn vcount_setting(dispstat: u16) -> u16 {
@@ -25,41 +321,127 @@ fn rd16(buf: &[u8], off: usize) -> u16 {
 }
 
 #[inline(always)]
-fn rd32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
 fn sign_ext_28(v: u32) -> i32 {
     ((v & 0x0FFF_FFFF) as i32) << 4 >> 4
 }
 
+/// Unpack affine matrix + reference point in a single slice bounds check.
+#[inline(always)]
+fn read_affine_regs(arm9_io: &[u8], reg: usize, ly: u16) -> (i32, i32, i32, i32, i32, i32) {
+    let r: &[u8; 16] = arm9_io[reg..reg + 16].try_into().expect("affine regs");
+    let pa = i16::from_le_bytes([r[0], r[1]]) as i32;
+    let pb = i16::from_le_bytes([r[2], r[3]]) as i32;
+    let pc = i16::from_le_bytes([r[4], r[5]]) as i32;
+    let pd = i16::from_le_bytes([r[6], r[7]]) as i32;
+    let ref_x = sign_ext_28(u32::from_le_bytes([r[8], r[9], r[10], r[11]]));
+    let ref_y = sign_ext_28(u32::from_le_bytes([r[12], r[13], r[14], r[15]]));
+    let ly_i = i32::from(ly);
+    (
+        pa,
+        pb,
+        pc,
+        pd,
+        ref_x.wrapping_add(pb * ly_i),
+        ref_y.wrapping_add(pd * ly_i),
+    )
+}
+
+/// Analytically clip integer span `[lo, hi)` so `0 <= (r0 + dx * (x - lo)) >> 8 < limit`.
+#[inline(always)]
+fn clip_affine_axis(lo: i32, hi: i32, rx0: i32, dx: i32, limit: i32) -> Option<(i32, i32)> {
+    if lo >= hi {
+        return None;
+    }
+    let max_fp = (limit as i64) * 256 - 1;
+    let r0 = rx0 as i64;
+    let step = dx as i64;
+    let span = (hi - lo - 1) as i64;
+    let r_end = r0 + step * span;
+    if r0 >= 0 && r0 <= max_fp && r_end >= 0 && r_end <= max_fp {
+        return Some((lo, hi));
+    }
+    if step == 0 {
+        return None;
+    }
+    let (t_min, t_max) = if step > 0 {
+        let t0 = if r0 < 0 { (-r0 + step - 1) / step } else { 0 };
+        let t1 = if r0 > max_fp {
+            return None;
+        } else {
+            (max_fp - r0) / step
+        };
+        (t0, t1)
+    } else {
+        let p = -step;
+        let t0 = if r0 > max_fp { (r0 - max_fp + p - 1) / p } else { 0 };
+        let t1 = if r0 < 0 {
+            return None;
+        } else {
+            r0 / p
+        };
+        (t0, t1)
+    };
+    let t_min = t_min.max(0);
+    let t_max = t_max.min(span);
+    if t_min > t_max {
+        return None;
+    }
+    Some((lo + t_min as i32, lo + t_max as i32 + 1))
+}
+
+#[inline(always)]
+fn clip_affine_2d(
+    lo: i32,
+    hi: i32,
+    rx0: i32,
+    ry0: i32,
+    pa: i32,
+    pc: i32,
+    w: i32,
+    h: i32,
+) -> Option<(i32, i32)> {
+    let (x0, x1) = clip_affine_axis(lo, hi, rx0, pa, w)?;
+    let (y0, y1) = clip_affine_axis(lo, hi, ry0, pc, h)?;
+    let a = x0.max(y0);
+    let b = x1.min(y1);
+    (a < b).then_some((a, b))
+}
+
+/// Compact pre-decoded OAM entry (24 bytes; 128 entries = 3 KB, fits inside L1 cache).
 #[derive(Clone, Copy, Default)]
 struct OamEntry {
-    active: bool,
-    y0: u32,
-    x0: i32,
-    w: u32,
-    h: u32,
-    aw: u32,
-    ah: u32,
-    sx_start: u32,
-    sx_end: u32,
-    mode: u16,
-    rotscale: bool,
-    color256: bool,
-    tile: u32,
+    tile: u16,
+    x0: i16,
+    pa: i16,
+    pb: i16,
+    pc: i16,
+    pd: i16,
+    y0: u8,
+    w: u8,
+    h: u8,
+    aw: u8,
+    ah: u8,
+    sx_start: u8,
+    sx_end: u8,
+    tpr_shift: u8,
+    mode: u8,
+    flags: u8,
     oprio: u8,
-    pal16: usize,
-    hflip: bool,
-    vflip: bool,
-    pa: i32,
-    pb: i32,
-    pc: i32,
-    pd: i32,
+    pal16_base: u8,
 }
 
 impl OamEntry {
+    #[inline(always)]
+    fn active(&self) -> bool { self.flags & OBJ_FLAG_ACTIVE != 0 }
+    #[inline(always)]
+    fn rotscale(&self) -> bool { self.flags & OBJ_FLAG_ROTSCALE != 0 }
+    #[inline(always)]
+    fn color256(&self) -> bool { self.flags & OBJ_FLAG_COLOR256 != 0 }
+    #[inline(always)]
+    fn hflip(&self) -> bool { self.flags & OBJ_FLAG_HFLIP != 0 }
+    #[inline(always)]
+    fn vflip(&self) -> bool { self.flags & OBJ_FLAG_VFLIP != 0 }
+
     #[inline]
     fn decode(oam: &[u8], oam_base: usize, idx: usize) -> Self {
         let at = oam_base + idx * 8;
@@ -79,40 +461,56 @@ impl OamEntry {
             let x = (a1 & 0x1FF) as i32;
             if x >= 256 { x - 512 } else { x }
         };
-        if x0 >= 256 || x0 + aw as i32 <= 0 {
+        if x0 >= 256 || x0 + i32::from(aw) <= 0 {
             return Self::default();
         }
         let (pa, pb, pc, pd) = if rotscale {
             let g = oam_base + (((a1 >> 9) & 0x1F) as usize) * 32;
-            let p = |o: usize| i16::from_le_bytes([oam[g + o], oam[g + o + 1]]) as i32;
+            let p = |o: usize| i16::from_le_bytes([oam[g + o], oam[g + o + 1]]);
             (p(6), p(14), p(22), p(30))
         } else {
             (0x100, 0, 0, 0x100)
         };
         let a2 = rd16(oam, at + 4);
+        let mut flags = OBJ_FLAG_ACTIVE;
+        if rotscale { flags |= OBJ_FLAG_ROTSCALE; }
+        if a0 & 0x2000 != 0 { flags |= OBJ_FLAG_COLOR256; }
+        if !rotscale && a1 & 0x1000 != 0 { flags |= OBJ_FLAG_HFLIP; }
+        if !rotscale && a1 & 0x2000 != 0 { flags |= OBJ_FLAG_VFLIP; }
+        let sx_start = if x0 < 0 { (-x0) as u8 } else { 0 };
+        let sx_end = u32::from(aw).min((256 - x0) as u32) as u8;
         Self {
-            active: true,
-            y0: u32::from(a0 & 0xFF),
-            x0,
-            w,
-            h,
-            aw,
-            ah,
-            sx_start: if x0 < 0 { (-x0) as u32 } else { 0 },
-            sx_end: aw.min((256 - x0) as u32),
-            mode: (a0 >> 10) & 3,
-            rotscale,
-            color256: a0 & 0x2000 != 0,
-            tile: u32::from(a2 & 0x3FF),
-            oprio: ((a2 >> 10) & 3) as u8,
-            pal16: ((a2 >> 12) & 0xF) as usize,
-            hflip: !rotscale && a1 & 0x1000 != 0,
-            vflip: !rotscale && a1 & 0x2000 != 0,
+            tile: a2 & 0x3FF,
+            x0: x0 as i16,
             pa,
             pb,
             pc,
             pd,
+            y0: (a0 & 0xFF) as u8,
+            w,
+            h,
+            aw,
+            ah,
+            sx_start,
+            sx_end,
+            tpr_shift: (w >> 3).trailing_zeros() as u8,
+            mode: ((a0 >> 10) & 3) as u8,
+            flags,
+            oprio: ((a2 >> 10) & 3) as u8,
+            pal16_base: (((a2 >> 12) & 0xF) as u8) << 4,
         }
+    }
+}
+
+/// Compute the 1 or 2 contiguous visible scanline intervals in `0..192` covered by `[y0, y0 + ah) mod 256`.
+#[inline(always)]
+fn obj_y_ranges(y0: u8, ah: u8) -> (usize, usize, usize, usize) {
+    let start = usize::from(y0);
+    let end = start + usize::from(ah);
+    if end <= 256 {
+        (start.min(192), end.min(192), 0, 0)
+    } else {
+        (0, (end - 256).min(192), start.min(192), 192)
     }
 }
 
@@ -153,13 +551,15 @@ impl OamEngineCache {
         for (i, slot) in self.entries.iter_mut().enumerate() {
             let e = OamEntry::decode(oam, oam_base, i);
             *slot = e;
-            if !e.active {
+            if !e.active() {
                 continue;
             }
-            for y in 0..192u32 {
-                if y.wrapping_sub(e.y0) & 0xFF < e.ah {
-                    line_counts[y as usize] = line_counts[y as usize].saturating_add(1);
-                }
+            let (a0, a1, b0, b1) = obj_y_ranges(e.y0, e.ah);
+            for cnt in &mut line_counts[a0..a1] {
+                *cnt += 1;
+            }
+            for cnt in &mut line_counts[b0..b1] {
+                *cnt += 1;
             }
         }
 
@@ -172,31 +572,33 @@ impl OamEngineCache {
         self.buckets.resize(total, 0);
         let mut cursors = self.starts;
         for (i, e) in self.entries.iter().enumerate() {
-            if !e.active {
+            if !e.active() {
                 continue;
             }
-            for y in 0..192u32 {
-                if y.wrapping_sub(e.y0) & 0xFF < e.ah {
-                    let yi = y as usize;
-                    let pos = cursors[yi] as usize;
-                    if pos < self.buckets.len() {
-                        self.buckets[pos] = i as u8;
-                        cursors[yi] += 1;
-                    }
-                }
+            let idx = i as u8;
+            let (a0, a1, b0, b1) = obj_y_ranges(e.y0, e.ah);
+            for cur in &mut cursors[a0..a1] {
+                self.buckets[*cur as usize] = idx;
+                *cur += 1;
+            }
+            for cur in &mut cursors[b0..b1] {
+                self.buckets[*cur as usize] = idx;
+                *cur += 1;
             }
         }
     }
 }
 
+/// Compact per-scanline OBJ composition buffer.
+/// Bit 15 of `color[x]` stores the semi-transparent flag, `objwin` is a 256-bit mask,
+/// and `open_prio` packs four 16-bit open-pixel counts (one per priority `0..=3`).
 struct ObjLine {
     color: [u16; 256],
     prio: [u8; 256],
-    semi: [bool; 256],
-    objwin: [bool; 256],
-    prio_mask: u8,
-    min_x: usize,
-    max_x: usize,
+    objwin: [u64; 4],
+    open_prio: u64,
+    min_x: [u16; 4],
+    max_x: [u16; 4],
     has_semi: bool,
     has_objwin: bool,
 }
@@ -207,32 +609,128 @@ impl ObjLine {
         Self {
             color: [0; 256],
             prio: [0xFF; 256],
-            semi: [false; 256],
-            objwin: [false; 256],
-            prio_mask: 0,
-            min_x: 256,
-            max_x: 0,
+            objwin: [0; 4],
+            open_prio: OPEN_PRIO_INIT,
+            min_x: [256; 4],
+            max_x: [0; 4],
             has_semi: false,
             has_objwin: false,
         }
     }
 
     #[inline(always)]
-    fn record_px(&mut self, x: usize, color: u16, oprio: u8, semi: bool) {
-        self.color[x] = color;
+    fn is_prio_full(&self, oprio: u8) -> bool {
+        ((self.open_prio >> (u32::from(oprio) << 4)) & 0xFFFF) == 0
+    }
+
+    #[inline(always)]
+    fn is_prio0_full(&self) -> bool {
+        (self.open_prio & 0xFFFF) == 0
+    }
+
+    #[inline(always)]
+    fn record_px(&mut self, x: usize, color_and_semi: u16, oprio: u8) {
+        let old_p = self.prio[x];
+        self.color[x] = color_and_semi;
         self.prio[x] = oprio;
-        self.semi[x] = semi;
-        self.prio_mask |= 1 << oprio;
-        if semi {
-            self.has_semi = true;
+        self.open_prio -= OPEN_PRIO_DEC[usize::from(old_p.min(4))][usize::from(oprio)];
+    }
+
+    #[inline(always)]
+    fn note_span(&mut self, oprio: u8, lo: u16, hi_inclusive: u16) {
+        let p_idx = usize::from(oprio);
+        if lo < self.min_x[p_idx] {
+            self.min_x[p_idx] = lo;
         }
-        if x < self.min_x {
-            self.min_x = x;
-        }
-        if x > self.max_x {
-            self.max_x = x;
+        if hi_inclusive > self.max_x[p_idx] {
+            self.max_x[p_idx] = hi_inclusive;
         }
     }
+
+    #[inline(always)]
+    fn set_objwin(&mut self, x: usize) {
+        self.objwin[x >> 6] |= 1u64 << (x & 63);
+        self.has_objwin = true;
+    }
+
+    #[inline(always)]
+    fn is_objwin_set(&self, x: usize) -> bool {
+        (self.objwin[x >> 6] & (1u64 << (x & 63))) != 0
+    }
+}
+
+/// Optional decoupled under-layer capture buffers used only when `needs_blend` is true.
+/// Keeps ALL blend math out of BG/OBJ inner loops for minimal I-cache footprint and zero spills.
+struct BlendPairBufs {
+    top_state: [u8; 256],   // `ST_DONE` = no blend needed; else `0..=4`, `ST_SEMI_OBJ`, or `0x40|a`
+    under_col: [u16; 256],
+    under_layer: [u8; 256],
+}
+
+impl BlendPairBufs {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            top_state: [ST_DONE; 256],
+            under_col: [0; 256],
+            under_layer: [5; 256],
+        }
+    }
+}
+
+/// Tiny per-pixel emit descriptor shared across all BG kernels (zero blend math inside BG loops!).
+#[derive(Clone, Copy)]
+struct LayerTarget {
+    /// State tag stored on first opaque write when blending applies:
+    /// `ST_DONE` = finalized, `0..=4` = alpha top awaiting under, `0x20 | bg` = bright/dark top.
+    open_tag: u8,
+    /// Whether `top_state` recording is active on this scanline.
+    capture_pair: bool,
+    /// Whether `wmask` window checks are active.
+    has_win: bool,
+}
+
+#[inline(always)]
+fn emit_top_down_px(
+    x: usize,
+    col: u16,
+    bg_u8: u8,
+    st: u8,
+    wm: u8,
+    tgt: LayerTarget,
+    line: &mut [u16; 256],
+    state: &mut [u8; 256],
+    pair: Option<&mut BlendPairBufs>,
+) {
+    if st == ST_OPEN {
+        line[x] = col;
+        let tag = tgt.open_tag;
+        if tag == ST_DONE || (tgt.has_win && wm & 0x20 == 0) {
+            state[x] = ST_DONE;
+        } else if (tag & 0x20) != 0 {
+            if let Some(p) = pair {
+                p.top_state[x] = tag;
+            }
+            state[x] = ST_DONE;
+        } else {
+            state[x] = tag;
+        }
+    } else if tgt.capture_pair {
+        if let Some(p) = pair {
+            p.top_state[x] = st;
+            p.under_col[x] = col;
+            p.under_layer[x] = bg_u8;
+        }
+        state[x] = ST_DONE;
+    }
+}
+
+#[inline(always)]
+fn all_pixels_done(state: &[u8; 256]) -> bool {
+    state.chunks_exact(16).all(|c| {
+        u128::from_le_bytes(c.try_into().expect("16B state"))
+            == 0xFEFE_FEFE_FEFE_FEFE_FEFE_FEFE_FEFE_FEFE
+    })
 }
 
 pub struct NdsPpu {
@@ -410,14 +908,13 @@ impl NdsPpu {
         line: &mut [u16; 256],
     ) {
         let io = if engine_b { 0x1000usize } else { 0 };
-        let dispcnt = rd32(&mmu.arm9_io, io);
+        let dispcnt = u32::from_le_bytes(mmu.arm9_io[io..io + 4].try_into().expect("dispcnt"));
         let pal_base = if engine_b { 0x400usize } else { 0 };
         let backdrop = rd16(&mmu.palette_ram, pal_base) & 0x7FFF;
 
         match (dispcnt >> 16) & 3 {
             0 => line.fill(0x7FFF),
             1 => {
-                line.fill(backdrop);
                 let objs = if dispcnt & 0x1000 != 0 {
                     Self::draw_objs(engine_b, ly, dispcnt, mmu, oam_cache)
                 } else {
@@ -425,27 +922,38 @@ impl NdsPpu {
                 };
 
                 let has_win = (dispcnt >> 13) & 7 != 0;
-                let wmask = if has_win {
+                let (wmask, win_union, win_and) = if has_win {
                     Self::build_window_mask(io, ly, dispcnt, mmu, objs.as_ref())
                 } else {
-                    [0x3F; 256]
+                    ([0x3F; 256], 0x3F, 0x3F)
                 };
+                let obj_has_win = has_win && (win_and & 0x10) == 0;
+                let bld_has_win = has_win && (win_and & 0x20) == 0;
 
                 let bldcnt = rd16(&mmu.arm9_io, io + 0x50);
-                let effect = (bldcnt >> 6) & 3;
+                let raw_effect = (bldcnt >> 6) & 3;
                 let has_semi = objs.as_ref().is_some_and(|o| o.has_semi);
                 let has_3d_enabled = !engine_b && (dispcnt & 0x8) != 0;
-                let needs_under = effect != 0 || has_semi || has_3d_enabled;
+                let effect = if !has_win || win_union & 0x20 != 0 { raw_effect } else { 0 };
+                let first = u32::from(bldcnt) & 0x3F;
+                let second = (u32::from(bldcnt) >> 8) & 0x3F;
+                let needs_pair = effect != 0 || has_semi || has_3d_enabled;
 
-                let mut layer = [5u8; 256];
-                let mut under = [backdrop; 256];
-                let mut under_layer = [5u8; 256];
-                let mut top_alpha = [31u8; 256];
-                let mut obj_semi = [false; 256];
-                let mut has_3d_trans = false;
+                let mut state = [ST_OPEN; 256];
+                let mut pair = needs_pair.then(BlendPairBufs::new);
+                let mut all_open = true;
+                let mut all_done = false;
+                if !needs_pair {
+                    line.fill(backdrop);
+                }
 
-                let bg_view = if engine_b { mmu.vram.bg_b_view() } else { mmu.vram.bg_a_view() };
-                let bg_mode = (dispcnt & 7) as usize;
+                let bg_enable_bits = (dispcnt >> 8) & 0xF;
+                let disp_mode = (dispcnt & 7) as usize;
+                let any_2d_bg =
+                    bg_enable_bits & if !engine_b && (dispcnt & 0x8) != 0 { 0xE } else { 0xF } != 0;
+                let bg_slots = any_2d_bg.then(|| SlotTable::<BG_TABLE_SLOTS>::from_bg(&mmu.vram, engine_b));
+                let mut bg_pal_cache: Option<[u16; 256]> = None;
+
                 let mosaic = rd16(&mmu.arm9_io, io + 0x4C);
                 let bg_mos_h = (mosaic as usize & 0xF) + 1;
                 let bg_mos_v = ((mosaic >> 4) as usize & 0xF) + 1;
@@ -462,12 +970,104 @@ impl NdsPpu {
                     [0, 0, 0, 0], // mode 7
                 ];
 
-                for prio in (0..4u32).rev() {
-                    for bg in (0..4usize).rev() {
-                        if (dispcnt >> (8 + bg)) & 1 == 0 {
+                // Top-to-bottom priority order: OBJ beats BG0 beats BG1 beats BG2 beats BG3.
+                // Blend/brighten math is completely decoupled into `apply_bldcnt_post`!
+                for prio in 0..4u32 {
+                    if all_done {
+                        break;
+                    }
+                    if let Some(o) = &objs {
+                        let p_idx = prio as usize;
+                        let lo = o.min_x[p_idx] as usize;
+                        let hi = o.max_x[p_idx] as usize;
+                        if lo <= hi && (!obj_has_win || win_union & 0x10 != 0) {
+                            let prio_u8 = prio as u8;
+                            let mut touched = false;
+                            if !needs_pair {
+                                if obj_has_win {
+                                    for x in lo..=hi {
+                                        if state[x] == ST_OPEN && o.prio[x] == prio_u8 && wmask[x] & 0x10 != 0 {
+                                            line[x] = o.color[x] & 0x7FFF;
+                                            state[x] = ST_DONE;
+                                            touched = true;
+                                        }
+                                    }
+                                } else {
+                                    for x in lo..=hi {
+                                        if state[x] == ST_OPEN && o.prio[x] == prio_u8 {
+                                            line[x] = o.color[x] & 0x7FFF;
+                                            state[x] = ST_DONE;
+                                            touched = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let obj_skip = effect == 0 || (first >> 4) & 1 == 0;
+                                let obj_tag = if effect == 1 {
+                                    4u8
+                                } else if effect == 2 || effect == 3 {
+                                    // Record winner for brighten/darken post-pass (no under needed).
+                                    4u8 | 0x20
+                                } else {
+                                    ST_DONE
+                                };
+                                for x in lo..=hi {
+                                    let st = state[x];
+                                    if st == ST_DONE || o.prio[x] != prio_u8 {
+                                        continue;
+                                    }
+                                    let wm = if obj_has_win || bld_has_win { wmask[x] } else { 0x3F };
+                                    if obj_has_win && wm & 0x10 == 0 {
+                                        continue;
+                                    }
+                                    let raw = o.color[x];
+                                    let col = raw & 0x7FFF;
+                                    touched = true;
+                                    if st == ST_OPEN {
+                                        line[x] = col;
+                                        if raw & 0x8000 != 0 {
+                                            state[x] = ST_SEMI_OBJ;
+                                        } else if obj_skip || (bld_has_win && wm & 0x20 == 0) {
+                                            state[x] = ST_DONE;
+                                        } else if effect == 1 {
+                                            state[x] = 4;
+                                        } else {
+                                            if let Some(p) = pair.as_mut() {
+                                                p.top_state[x] = obj_tag;
+                                            }
+                                            state[x] = ST_DONE;
+                                        }
+                                    } else {
+                                        if let Some(p) = pair.as_mut() {
+                                            p.top_state[x] = st;
+                                            p.under_col[x] = col;
+                                            p.under_layer[x] = 4;
+                                        }
+                                        state[x] = ST_DONE;
+                                    }
+                                }
+                            }
+                            if touched {
+                                all_open = false;
+                                all_done = all_pixels_done(&state);
+                            }
+                        }
+                    }
+
+                    if bg_enable_bits == 0 || all_done {
+                        continue;
+                    }
+                    for bg in 0..4usize {
+                        if all_done {
+                            break;
+                        }
+                        if (bg_enable_bits >> bg) & 1 == 0 {
                             continue;
                         }
-                        if bg_mode == 6 && bg != 0 && bg != 2 {
+                        if has_win && (win_union & (1u8 << bg)) == 0 {
+                            continue;
+                        }
+                        if disp_mode == 6 && bg != 0 && bg != 2 {
                             continue;
                         }
                         let is_3d = !engine_b && bg == 0 && (dispcnt & 0x8) != 0;
@@ -479,131 +1079,131 @@ impl NdsPpu {
                             let base = ly as usize * 256;
                             let fb_row = &mmu.gx.engine.fb[base..base + 256];
                             let fa_row = &mmu.gx.engine.fb_alpha[base..base + 256];
-                            if has_win {
-                                for x in 0..256usize {
-                                    if wmask[x] & 1 == 0 {
-                                        continue;
-                                    }
-                                    let px = fb_row[x];
-                                    if px & 0x8000 != 0 {
-                                        let a = fa_row[x];
-                                        if a < 31 {
-                                            has_3d_trans = true;
-                                        }
-                                        under[x] = line[x];
-                                        under_layer[x] = layer[x];
-                                        layer[x] = 0;
-                                        line[x] = px & 0x7FFF;
-                                        top_alpha[x] = a;
-                                    }
+                            let bld_0 = effect != 0 && (first & 1) != 0;
+                            let mut touched = false;
+                            for x in 0..256usize {
+                                let st = state[x];
+                                if st == ST_DONE {
+                                    continue;
                                 }
-                            } else {
-                                for x in 0..256usize {
-                                    let px = fb_row[x];
-                                    if px & 0x8000 != 0 {
-                                        let a = fa_row[x];
-                                        if a < 31 {
-                                            has_3d_trans = true;
-                                        }
-                                        under[x] = line[x];
-                                        under_layer[x] = layer[x];
-                                        layer[x] = 0;
-                                        line[x] = px & 0x7FFF;
-                                        top_alpha[x] = a;
-                                    }
+                                let wm = if has_win { wmask[x] } else { 0x3F };
+                                if has_win && wm & 1 == 0 {
+                                    continue;
                                 }
+                                let px = fb_row[x];
+                                if px & 0x8000 == 0 {
+                                    continue;
+                                }
+                                let col = px & 0x7FFF;
+                                let alpha = fa_row[x];
+                                touched = true;
+                                if st == ST_OPEN {
+                                    line[x] = col;
+                                    let win_bld = !has_win || wm & 0x20 != 0;
+                                    if alpha < 31 && win_bld {
+                                        state[x] = 0x40 | alpha;
+                                    } else if bld_0 && win_bld {
+                                        if effect == 1 {
+                                            state[x] = 0;
+                                        } else {
+                                            if let Some(p) = pair.as_mut() {
+                                                p.top_state[x] = 0x20;
+                                            }
+                                            state[x] = ST_DONE;
+                                        }
+                                    } else {
+                                        state[x] = ST_DONE;
+                                    }
+                                } else {
+                                    if let Some(p) = pair.as_mut() {
+                                        p.top_state[x] = st;
+                                        p.under_col[x] = col;
+                                        p.under_layer[x] = 0;
+                                    }
+                                    state[x] = ST_DONE;
+                                }
+                            }
+                            if touched {
+                                all_open = false;
+                                all_done = all_pixels_done(&state);
                             }
                             continue;
                         }
+                        let Some(slots) = bg_slots.as_ref().filter(|s| s.any_mapped) else {
+                            continue;
+                        };
                         let use_ly = if bgcnt & 0x40 != 0 && bg_mos_v > 1 {
                             (ly as usize / bg_mos_v * bg_mos_v) as u16
                         } else {
                             ly
                         };
-                        match BG_KIND[bg_mode.min(7)][bg] {
-                            0 => Self::draw_text_bg(
-                                engine_b, bg, dispcnt, bgcnt, use_ly, mmu, &bg_view,
-                                has_win, &wmask, needs_under, bg_mos_h,
-                                line, &mut layer, &mut under, &mut under_layer,
-                            ),
-                            1 => Self::draw_affine_bg(
-                                io, bg, bgcnt, use_ly, mmu, &bg_view, pal_base,
-                                has_win, &wmask, needs_under,
-                                line, &mut layer, &mut under, &mut under_layer,
-                            ),
-                            2 => Self::draw_ext_bg(
-                                io, bg, bgcnt, use_ly, mmu, &bg_view, pal_base,
-                                has_win, &wmask, needs_under,
-                                line, &mut layer, &mut under, &mut under_layer,
-                            ),
-                            3 => Self::draw_large_bitmap(
-                                bgcnt, use_ly, mmu, &bg_view, pal_base,
-                                has_win, &wmask, needs_under,
-                                line, &mut layer, &mut under, &mut under_layer,
-                            ),
-                            _ => {}
-                        }
-                    }
-
-                    if let Some(o) = &objs {
-                        if o.prio_mask & (1 << prio) != 0 && o.min_x <= o.max_x {
-                            let prio_u8 = prio as u8;
-                            if needs_under {
-                                for x in o.min_x..=o.max_x {
-                                    if o.prio[x] == prio_u8 && (!has_win || wmask[x] & 0x10 != 0) {
-                                        under[x] = line[x];
-                                        under_layer[x] = layer[x];
-                                        layer[x] = 4;
-                                        line[x] = o.color[x];
-                                        obj_semi[x] = o.semi[x];
-                                        top_alpha[x] = 31;
-                                    }
-                                }
-                            } else {
-                                for x in o.min_x..=o.max_x {
-                                    if o.prio[x] == prio_u8 && (!has_win || wmask[x] & 0x10 != 0) {
-                                        line[x] = o.color[x];
-                                    }
+                        let bg_has_win = has_win && (win_and & (1u8 << bg)) == 0;
+                        let bld_bg = effect != 0 && (first >> bg) & 1 != 0;
+                        let open_tag = if !needs_pair || !bld_bg {
+                            ST_DONE
+                        } else if effect == 1 {
+                            bg as u8
+                        } else {
+                            0x20 | bg as u8
+                        };
+                        let tgt = LayerTarget {
+                            open_tag,
+                            capture_pair: needs_pair,
+                            has_win: bg_has_win || (bld_has_win && open_tag != ST_DONE),
+                        };
+                        match BG_KIND[disp_mode.min(7)][bg] {
+                            0 => {
+                                let pal = bg_pal_cache
+                                    .get_or_insert_with(|| load_pal256(&mmu.palette_ram, pal_base));
+                                Self::draw_text_bg(
+                                    engine_b, bg, dispcnt, bgcnt, use_ly, mmu, slots, pal,
+                                    tgt, &wmask, bg_mos_h, line, &mut state, pair.as_mut(), &mut all_open,
+                                );
+                            }
+                            1 => {
+                                let pal = bg_pal_cache
+                                    .get_or_insert_with(|| load_pal256(&mmu.palette_ram, pal_base));
+                                Self::draw_affine_bg(
+                                    io, bg, bgcnt, use_ly, mmu, slots, pal,
+                                    tgt, &wmask, line, &mut state, pair.as_mut(), &mut all_open,
+                                );
+                            }
+                            2 => {
+                                if (bgcnt & 0x84) == 0x84 {
+                                    Self::draw_ext_direct_bitmap(
+                                        io, bg, bgcnt, use_ly, mmu, slots,
+                                        tgt, &wmask, line, &mut state, pair.as_mut(), &mut all_open,
+                                    );
+                                } else {
+                                    let pal = bg_pal_cache
+                                        .get_or_insert_with(|| load_pal256(&mmu.palette_ram, pal_base));
+                                    Self::draw_ext_paletted_bg(
+                                        io, bg, bgcnt, use_ly, mmu, slots, pal,
+                                        tgt, &wmask, line, &mut state, pair.as_mut(), &mut all_open,
+                                    );
                                 }
                             }
+                            3 => {
+                                let pal = bg_pal_cache
+                                    .get_or_insert_with(|| load_pal256(&mmu.palette_ram, pal_base));
+                                Self::draw_large_bitmap(
+                                    bgcnt, use_ly, mmu, slots, pal,
+                                    tgt, &wmask, line, &mut state, pair.as_mut(), &mut all_open,
+                                );
+                            }
+                            _ => {}
+                        }
+                        if !all_open {
+                            all_done = all_pixels_done(&state);
                         }
                     }
                 }
 
-                // BLDCNT color effects + forced semi-transparent OBJ + translucent 3D alpha.
-                if effect != 0 || has_semi || has_3d_trans {
-                    let first = bldcnt as u32 & 0x3F;
-                    let second = (bldcnt as u32 >> 8) & 0x3F;
-                    let bldalpha = rd16(&mmu.arm9_io, io + 0x52);
-                    let eva = (bldalpha as u32 & 0x1F).min(16);
-                    let evb = ((bldalpha as u32 >> 8) & 0x1F).min(16);
-                    let evy = (mmu.arm9_io[io + 0x54] as u32 & 0x1F).min(16);
-
-                    for x in 0..256usize {
-                        if layer[x] == 0 && top_alpha[x] < 31 && (!has_win || wmask[x] & 0x20 != 0) {
-                            let a = u32::from(top_alpha[x]);
-                            line[x] = Self::alpha_blend_31(line[x], under[x], a, 31 - a);
-                            continue;
-                        }
-                        if layer[x] == 4 && obj_semi[x] && (second >> under_layer[x]) & 1 != 0 {
-                            line[x] = Self::alpha_blend(line[x], under[x], eva, evb);
-                            continue;
-                        }
-                        if effect == 0
-                            || (first >> layer[x]) & 1 == 0
-                            || (has_win && wmask[x] & 0x20 == 0)
-                        {
-                            continue;
-                        }
-                        line[x] = match effect {
-                            1 if (second >> under_layer[x]) & 1 != 0 => {
-                                Self::alpha_blend(line[x], under[x], eva, evb)
-                            }
-                            2 => Self::brighten(line[x], evy),
-                            3 => Self::darken(line[x], evy),
-                            _ => line[x],
-                        };
-                    }
+                if let Some(p) = pair.as_ref() {
+                    Self::apply_bldcnt_post(
+                        io, effect, first, second, mmu, backdrop, bld_has_win, &wmask,
+                        &state, p, line,
+                    );
                 }
             }
             2 => {
@@ -627,35 +1227,175 @@ impl NdsPpu {
         let f = (bright as u32 & 0x1F).min(16);
         if f > 0 {
             match (bright >> 14) & 3 {
-                1 => line.iter_mut().for_each(|p| *p = Self::brighten(*p, f)),
-                2 => line.iter_mut().for_each(|p| *p = Self::darken(*p, f)),
+                1 if f == 16 => line.fill(0x7FFF),
+                1 => {
+                    for p in line.iter_mut() {
+                        *p = Self::brighten(*p, f);
+                    }
+                }
+                2 if f == 16 => line.fill(0),
+                2 => {
+                    for p in line.iter_mut() {
+                        *p = Self::darken(*p, f);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn apply_bldcnt_post(
+        io: usize,
+        effect: u16,
+        first: u32,
+        second: u32,
+        mmu: &NdsMmu,
+        backdrop: u16,
+        has_win: bool,
+        wmask: &[u8; 256],
+        state: &[u8; 256],
+        p: &BlendPairBufs,
+        line: &mut [u16; 256],
+    ) {
+        let bldalpha = rd16(&mmu.arm9_io, io + 0x52);
+        let eva = (u32::from(bldalpha) & 0x1F).min(16);
+        let evb = ((u32::from(bldalpha) >> 8) & 0x1F).min(16);
+        let evy = (u32::from(mmu.arm9_io[io + 0x54]) & 0x1F).min(16);
+        let no_clamp = eva + evb <= 16;
+        let bd_effect = effect != 0 && (first >> 5) & 1 != 0;
+        let bd_alpha = effect == 1 && bd_effect && (second >> 5) & 1 != 0;
+
+        // Fast specialized pass for the dominant alpha-blend case (also covers semi-OBJ identically).
+        if effect == 1 && no_clamp {
+            let bd_out = if bd_alpha {
+                Self::alpha_blend_noclamp(backdrop, backdrop, eva, evb)
+            } else {
+                backdrop
+            };
+            for x in 0..256usize {
+                let st = state[x];
+                let (top_st, under_col, under_layer) = if st != ST_DONE {
+                    (st, backdrop, 5u8)
+                } else {
+                    let ts = p.top_state[x];
+                    if ts == ST_DONE {
+                        continue;
+                    }
+                    (ts, p.under_col[x], p.under_layer[x])
+                };
+                if top_st == ST_OPEN {
+                    line[x] = if !has_win || (wmask[x] & 0x20) != 0 {
+                        bd_out
+                    } else {
+                        backdrop
+                    };
+                } else if (top_st & 0x40) != 0 {
+                    let a = u32::from(top_st & 0x1F);
+                    line[x] = Self::alpha_blend_31_unit(line[x], under_col, a, 31 - a);
+                } else if (second >> under_layer) & 1 != 0 {
+                    line[x] = Self::alpha_blend_noclamp(line[x], under_col, eva, evb);
+                }
+            }
+            return;
+        }
+
+        for x in 0..256usize {
+            let st = state[x];
+            let (top_st, under_col, under_layer) = if st != ST_DONE {
+                (st, backdrop, 5u8)
+            } else {
+                let ts = p.top_state[x];
+                if ts == ST_DONE {
+                    continue;
+                }
+                (ts, p.under_col[x], p.under_layer[x])
+            };
+
+            if top_st == ST_OPEN {
+                let win_bld = !has_win || (wmask[x] & 0x20) != 0;
+                line[x] = if win_bld && bd_effect {
+                    match effect {
+                        1 if bd_alpha => {
+                            if no_clamp { Self::alpha_blend_noclamp(backdrop, backdrop, eva, evb) }
+                            else { Self::alpha_blend(backdrop, backdrop, eva, evb) }
+                        }
+                        2 => Self::brighten(backdrop, evy),
+                        3 => Self::darken(backdrop, evy),
+                        _ => backdrop,
+                    }
+                } else {
+                    backdrop
+                };
+            } else if (top_st & 0x20) != 0 && (top_st & 0xC0) == 0 {
+                // Brighten/darken top pixel recorded directly during top-down pass.
+                if !has_win || (wmask[x] & 0x20) != 0 {
+                    line[x] = if effect == 2 {
+                        Self::brighten(line[x], evy)
+                    } else {
+                        Self::darken(line[x], evy)
+                    };
+                }
+            } else if (top_st & 0x40) != 0 {
+                let a = u32::from(top_st & 0x1F);
+                line[x] = Self::alpha_blend_31_unit(line[x], under_col, a, 31 - a);
+            } else if top_st == ST_SEMI_OBJ {
+                if (second >> under_layer) & 1 != 0 {
+                    line[x] = if no_clamp {
+                        Self::alpha_blend_noclamp(line[x], under_col, eva, evb)
+                    } else {
+                        Self::alpha_blend(line[x], under_col, eva, evb)
+                    };
+                } else if effect != 0 && (!has_win || (wmask[x] & 0x20) != 0) && (first >> 4) & 1 != 0 {
+                    line[x] = match effect {
+                        2 => Self::brighten(line[x], evy),
+                        3 => Self::darken(line[x], evy),
+                        _ => line[x],
+                    };
+                }
+            } else if (second >> under_layer) & 1 != 0 {
+                line[x] = if no_clamp {
+                    Self::alpha_blend_noclamp(line[x], under_col, eva, evb)
+                } else {
+                    Self::alpha_blend(line[x], under_col, eva, evb)
+                };
+            }
+        }
+    }
+
+    /// Build the per-pixel window control mask plus conservative `(union, and)` bitmasks across the scanline.
     fn build_window_mask(
         io: usize,
         ly: u16,
         dispcnt: u32,
         mmu: &NdsMmu,
         objs: Option<&ObjLine>,
-    ) -> [u8; 256] {
+    ) -> ([u8; 256], u8, u8) {
         let win_enable = (dispcnt >> 13) & 7;
         if win_enable == 0 {
-            return [0x3F; 256];
+            return ([0x3F; 256], 0x3F, 0x3F);
         }
         let winin = rd16(&mmu.arm9_io, io + 0x48);
         let winout = rd16(&mmu.arm9_io, io + 0x4A);
-        let mut m = [(winout & 0x3F) as u8; 256];
+        let out_bits = (winout & 0x3F) as u8;
+        let mut m = [out_bits; 256];
+        let mut union = out_bits;
+        let mut and_mask = out_bits;
 
         if (win_enable & 4) != 0 {
             if let Some(o) = objs {
                 if o.has_objwin {
                     let objw = ((winout >> 8) & 0x3F) as u8;
-                    for x in 0..256 {
-                        if o.objwin[x] {
-                            m[x] = objw;
+                    union |= objw;
+                    and_mask &= objw;
+                    for (wi, &word) in o.objwin.iter().enumerate() {
+                        let mut bits = word;
+                        let base = wi << 6;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            m[base + bit] = objw;
+                            bits &= bits - 1;
                         }
                     }
                 }
@@ -675,43 +1415,87 @@ impl NdsPpu {
             let bits = (if w == 0 { winin } else { winin >> 8 }) as u8 & 0x3F;
             let (x1, x2) = ((h >> 8) as usize, (h & 0xFF) as usize);
             if x1 <= x2 {
-                m[x1..x2.min(256)].fill(bits);
+                let end = x2.min(256);
+                if x1 < end {
+                    m[x1..end].fill(bits);
+                    union |= bits;
+                    and_mask &= bits;
+                }
             } else {
-                m[x1.min(256)..].fill(bits);
-                m[..x2.min(256)].fill(bits);
+                let s = x1.min(256);
+                if s < 256 {
+                    m[s..].fill(bits);
+                    union |= bits;
+                    and_mask &= bits;
+                }
+                let e = x2.min(256);
+                if e > 0 {
+                    m[..e].fill(bits);
+                    union |= bits;
+                    and_mask &= bits;
+                }
             }
         }
-        m
+        (m, union, and_mask)
     }
 
+    /// Exact packed RGB555 brighten matching `v + (31 - v) * f / 16` for all `f` in `0..=16`.
     #[inline(always)]
     fn brighten(c: u16, f: u32) -> u16 {
-        let ch = |v: u32| v + (31 - v) * f / 16;
-        (ch(c as u32 & 31) | (ch((c as u32 >> 5) & 31) << 5) | (ch((c as u32 >> 10) & 31) << 10))
-            as u16
+        let cu = u32::from(c);
+        let rb = cu & 0x7C1F;
+        let g = cu & 0x03E0;
+        let rb_out = (rb + (((0x7C1F - rb) * f) >> 4)) & 0x7C1F;
+        let g_out = (g + (((0x03E0 - g) * f) >> 4)) & 0x03E0;
+        (rb_out | g_out) as u16
     }
 
+    /// Exact packed RGB555 darken matching `v - v * f / 16` for all `f` in `0..=16`.
     #[inline(always)]
     fn darken(c: u16, f: u32) -> u16 {
-        let ch = |v: u32| v - v * f / 16;
-        (ch(c as u32 & 31) | (ch((c as u32 >> 5) & 31) << 5) | (ch((c as u32 >> 10) & 31) << 10))
-            as u16
+        let cu = u32::from(c);
+        let rb = cu & 0x7C1F;
+        let g = cu & 0x03E0;
+        let rb_out = rb - (((rb * f) >> 4) & 0x7C1F);
+        let g_out = g - (((g * f) >> 4) & 0x03E0);
+        (rb_out | g_out) as u16
     }
 
+    /// Exact packed RGB555 alpha blend when `eva + evb <= 16` (no per-channel saturation needed).
+    #[inline(always)]
+    fn alpha_blend_noclamp(top: u16, under: u16, eva: u32, evb: u32) -> u16 {
+        let t = u32::from(top);
+        let u = u32::from(under);
+        let rb = (((t & 0x7C1F) * eva + (u & 0x7C1F) * evb) >> 4) & 0x7C1F;
+        let g = (((t & 0x03E0) * eva + (u & 0x03E0) * evb) >> 4) & 0x03E0;
+        (rb | g) as u16
+    }
+
+    /// Exact RGB555 alpha blend matching `((t * eva + u * evb) / 16).min(31)` for all `eva, evb` in `0..=16`.
     #[inline(always)]
     fn alpha_blend(top: u16, under: u16, eva: u32, evb: u32) -> u16 {
-        let ch = |t: u32, u: u32| ((t * eva + u * evb) / 16).min(31);
-        (ch(top as u32 & 31, under as u32 & 31)
-            | (ch((top as u32 >> 5) & 31, (under as u32 >> 5) & 31) << 5)
-            | (ch((top as u32 >> 10) & 31, (under as u32 >> 10) & 31) << 10)) as u16
+        if eva + evb <= 16 {
+            return Self::alpha_blend_noclamp(top, under, eva, evb);
+        }
+        let ch = |t: u32, u: u32| ((t * eva + u * evb) >> 4).min(31);
+        let t = u32::from(top);
+        let u = u32::from(under);
+        (ch(t & 31, u & 31)
+            | (ch((t >> 5) & 31, (u >> 5) & 31) << 5)
+            | (ch((t >> 10) & 31, (u >> 10) & 31) << 10)) as u16
     }
 
+    /// Exact packed RGB555 alpha blend for unit-sum 3D alpha (`a + b == 31`).
+    /// Uses `(x + 1 + (x >> 5)) >> 5`, which equals `x / 31` for all `x` in `0..=961`.
     #[inline(always)]
-    fn alpha_blend_31(top: u16, under: u16, a: u32, b: u32) -> u16 {
-        let ch = |t: u32, u: u32| ((t * a + u * b) / 31).min(31);
-        (ch(top as u32 & 31, under as u32 & 31)
-            | (ch((top as u32 >> 5) & 31, (under as u32 >> 5) & 31) << 5)
-            | (ch((top as u32 >> 10) & 31, (under as u32 >> 10) & 31) << 10)) as u16
+    fn alpha_blend_31_unit(top: u16, under: u16, a: u32, b: u32) -> u16 {
+        let t = u32::from(top);
+        let u = u32::from(under);
+        let rb = (t & 0x7C1F) * a + (u & 0x7C1F) * b;
+        let g = ((t >> 5) & 31) * a + ((u >> 5) & 31) * b;
+        let rb_out = ((rb + 0x0401 + ((rb >> 5) & 0x7C1F)) >> 5) & 0x7C1F;
+        let g_out = ((g + 1 + (g >> 5)) >> 5) << 5;
+        (rb_out | g_out) as u16
     }
 
     fn draw_objs(
@@ -726,8 +1510,8 @@ impl NdsPpu {
         let boundary = (dispcnt >> 20) & 3;
         let bmp_1d = dispcnt & 0x40 != 0;
         let bmp_bound = (dispcnt >> 22) & 1;
+        let winobj_en = (dispcnt >> 13) & 4 != 0;
         let pal_base = if engine_b { 0x600usize } else { 0x200 };
-        let view = if engine_b { mmu.vram.obj_b_view() } else { mmu.vram.obj_a_view() };
         let ly_u32 = u32::from(ly);
 
         if let Some(cache) = oam_cache {
@@ -736,32 +1520,62 @@ impl NdsPpu {
             if count == 0 {
                 return None;
             }
+            let slots = ObjSlotTable::from_obj(&mmu.vram, engine_b);
+            if !slots.any_mapped {
+                return None;
+            }
+            let obj_pal = load_pal256(&mmu.palette_ram, pal_base);
             let start = cache.starts[ly as usize] as usize;
             let mut out = ObjLine::empty();
             for &idx in &cache.buckets[start..start + count] {
                 let e = &cache.entries[idx as usize];
-                let row = ly_u32.wrapping_sub(e.y0) & 0xFF;
+                if e.mode == 2 {
+                    if !winobj_en {
+                        continue;
+                    }
+                } else if out.is_prio_full(e.oprio) {
+                    continue;
+                }
+                let row = ly_u32.wrapping_sub(u32::from(e.y0)) & 0xFF;
                 Self::draw_single_obj(
-                    e, row, map_1d, boundary, bmp_1d, bmp_bound, pal_base, mmu, &view, &mut out,
+                    e, row, map_1d, boundary, bmp_1d, bmp_bound, &obj_pal, &slots, &mut out,
                 );
+                if !winobj_en && out.is_prio0_full() {
+                    break;
+                }
             }
             return Some(out);
         }
 
+        let slots = ObjSlotTable::from_obj(&mmu.vram, engine_b);
+        if !slots.any_mapped {
+            return None;
+        }
+        let mut obj_pal_cache: Option<[u16; 256]> = None;
         let mut out: Option<ObjLine> = None;
         for i in 0..128usize {
             let e = OamEntry::decode(&mmu.oam, oam_base, i);
-            if !e.active {
+            if !e.active() {
                 continue;
             }
-            let row = ly_u32.wrapping_sub(e.y0) & 0xFF;
-            if row >= e.ah {
+            let row = ly_u32.wrapping_sub(u32::from(e.y0)) & 0xFF;
+            if row >= u32::from(e.ah) {
+                continue;
+            }
+            if e.mode == 2 && !winobj_en {
                 continue;
             }
             let dst = out.get_or_insert_with(ObjLine::empty);
+            if e.mode != 2 && dst.is_prio_full(e.oprio) {
+                continue;
+            }
+            let obj_pal = obj_pal_cache.get_or_insert_with(|| load_pal256(&mmu.palette_ram, pal_base));
             Self::draw_single_obj(
-                &e, row, map_1d, boundary, bmp_1d, bmp_bound, pal_base, mmu, &view, dst,
+                &e, row, map_1d, boundary, bmp_1d, bmp_bound, obj_pal, &slots, dst,
             );
+            if !winobj_en && dst.is_prio0_full() {
+                break;
+            }
         }
         out
     }
@@ -774,188 +1588,472 @@ impl NdsPpu {
         boundary: u32,
         bmp_1d: bool,
         bmp_bound: u32,
-        pal_base: usize,
-        mmu: &NdsMmu,
-        view: &VramSlotView<'_>,
+        obj_pal: &[u16; 256],
+        slots: &ObjSlotTable<'_>,
         out: &mut ObjLine,
     ) {
-        if e.mode == 3 {
-            // Bitmap OBJ (16bpp direct BGR555).
-            let stride = if bmp_1d { e.w } else if bmp_bound != 0 { 256 } else { 128 };
-            let base = if bmp_1d {
-                e.tile * (128 << bmp_bound)
-            } else {
-                let mask_x = if bmp_bound != 0 { 0x1F } else { 0x0F };
-                ((e.tile & mask_x) * 16) + ((e.tile & !mask_x) * 128)
-            };
-            if e.rotscale {
-                let dx0 = e.sx_start as i32 - (e.aw / 2) as i32;
-                let dy = row as i32 - (e.ah / 2) as i32;
-                let mut rx = e.pa * dx0 + e.pb * dy + (((e.w / 2) as i32) << 8);
-                let mut ry = e.pc * dx0 + e.pd * dy + (((e.h / 2) as i32) << 8);
-                for sx in e.sx_start..e.sx_end {
-                    let tx = rx >> 8;
-                    let ty = ry >> 8;
-                    rx = rx.wrapping_add(e.pa);
-                    ry = ry.wrapping_add(e.pc);
-                    let x = (e.x0 + sx as i32) as usize;
-                    if e.oprio >= out.prio[x] {
-                        continue;
-                    }
-                    if tx < 0 || ty < 0 || tx >= e.w as i32 || ty >= e.h as i32 {
-                        continue;
-                    }
-                    let off = (base + (ty as u32 * stride + tx as u32) * 2) as usize;
-                    let col = view.read_u16(off);
-                    if col & 0x8000 != 0 {
-                        out.record_px(x, col & 0x7FFF, e.oprio, false);
-                    }
-                }
-            } else {
-                let py = if e.vflip { e.h - 1 - row } else { row };
-                let row_off = base + py * stride * 2;
-                for sx in e.sx_start..e.sx_end {
-                    let x = (e.x0 + sx as i32) as usize;
-                    if e.oprio >= out.prio[x] {
-                        continue;
-                    }
-                    let px = if e.hflip { e.w - 1 - sx } else { sx };
-                    let col = view.read_u16((row_off + px * 2) as usize);
-                    if col & 0x8000 != 0 {
-                        out.record_px(x, col & 0x7FFF, e.oprio, false);
-                    }
-                }
-            }
-            return;
-        }
-
+        let w = u32::from(e.w);
+        let h = u32::from(e.h);
+        let sx_start = u32::from(e.sx_start);
+        let sx_end = u32::from(e.sx_end);
+        let x0 = i32::from(e.x0);
+        let oprio = e.oprio;
         let is_objwin = e.mode == 2;
-        let is_semi = e.mode == 1;
-        let tiles_per_row = e.w / 8;
+        let old_open = out.open_prio;
 
-        if e.rotscale {
-            let dx0 = e.sx_start as i32 - (e.aw / 2) as i32;
-            let dy = row as i32 - (e.ah / 2) as i32;
-            let mut rx = e.pa * dx0 + e.pb * dy + (((e.w / 2) as i32) << 8);
-            let mut ry = e.pc * dx0 + e.pd * dy + (((e.h / 2) as i32) << 8);
-            let base_1d = e.tile * (32 << boundary);
-            for sx in e.sx_start..e.sx_end {
-                let tx_px = rx >> 8;
-                let ty_px = ry >> 8;
-                rx = rx.wrapping_add(e.pa);
-                ry = ry.wrapping_add(e.pc);
-                let x = (e.x0 + sx as i32) as usize;
-                if !is_objwin && e.oprio >= out.prio[x] {
-                    continue;
-                }
-                if tx_px < 0 || ty_px < 0 || tx_px >= e.w as i32 || ty_px >= e.h as i32 {
-                    continue;
-                }
-                let (px, py) = (tx_px as u32, ty_px as u32);
-                let (tx, ty, ipx, ipy) = (px / 8, py / 8, px & 7, py & 7);
-                let ci = if e.color256 {
-                    let t = if map_1d {
-                        base_1d + (ty * tiles_per_row + tx) * 64
-                    } else {
-                        (e.tile + ty * 32 + tx * 2) * 32
-                    };
-                    view.read((t + ipy * 8 + ipx) as usize) as usize
-                } else {
-                    let t = if map_1d {
-                        base_1d + (ty * tiles_per_row + tx) * 32
-                    } else {
-                        (e.tile + ty * 32 + tx) * 32
-                    };
-                    let raw = view.read((t + ipy * 4 + ipx / 2) as usize);
-                    (if ipx & 1 != 0 { raw >> 4 } else { raw & 0xF }) as usize
-                };
-                if ci == 0 {
-                    continue;
-                }
-                if is_objwin {
-                    out.objwin[x] = true;
-                    out.has_objwin = true;
-                } else {
-                    let pi = if e.color256 { ci } else { e.pal16 * 16 + ci };
-                    let col = rd16(&mmu.palette_ram, pal_base + pi * 2) & 0x7FFF;
-                    out.record_px(x, col, e.oprio, is_semi);
-                }
+        if e.mode == 3 {
+            Self::draw_bitmap_obj(e, row, w, h, sx_start, sx_end, x0, oprio, bmp_1d, bmp_bound, slots, out);
+            if out.open_prio != old_open {
+                out.note_span(oprio, (x0 + sx_start as i32) as u16, (x0 + sx_end as i32 - 1) as u16);
             }
             return;
         }
 
-        // Non-rotscale tiled OBJ with 8px tile-row caching.
-        let py = if e.vflip { e.h - 1 - row } else { row };
-        let ty = py / 8;
-        let ipy = py & 7;
-        let base_1d = e.tile * (32 << boundary);
-        let mut cached_tx = u32::MAX;
-        let mut row_base = 0usize;
-        let mut row_u32 = 0u32;
+        let is_semi = e.mode == 1;
+        let semi_bit = if is_semi { 0x8000u16 } else { 0u16 };
+        let base_1d = usize::from(e.tile) * (32usize << boundary);
+        let tpr_shift = usize::from(e.tpr_shift);
 
-        if e.color256 {
-            for sx in e.sx_start..e.sx_end {
-                let x = (e.x0 + sx as i32) as usize;
-                if !is_objwin && e.oprio >= out.prio[x] {
-                    continue;
-                }
-                let px = if e.hflip { e.w - 1 - sx } else { sx };
-                let tx = px / 8;
-                if tx != cached_tx {
-                    cached_tx = tx;
-                    let t = if map_1d {
-                        base_1d + (ty * tiles_per_row + tx) * 64
-                    } else {
-                        (e.tile + ty * 32 + tx * 2) * 32
-                    };
-                    row_base = (t + ipy * 8) as usize;
-                }
-                let ci = view.read(row_base + (px & 7) as usize) as usize;
-                if ci == 0 {
-                    continue;
-                }
-                if is_objwin {
-                    out.objwin[x] = true;
-                    out.has_objwin = true;
+        if e.rotscale() {
+            Self::draw_affine_obj(
+                e, row, w, h, sx_start, sx_end, x0, oprio, semi_bit, is_objwin,
+                map_1d, base_1d, tpr_shift, obj_pal, slots, out,
+            );
+        } else {
+            let py = if e.vflip() { h - 1 - row } else { row } as usize;
+            let ty = py >> 3;
+            let ipy = py & 7;
+            let hflip = e.hflip();
+            if e.color256() {
+                let row_base = if map_1d {
+                    base_1d + ((ty << tpr_shift) << 6) + (ipy << 3)
                 } else {
-                    let col = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
-                    out.record_px(x, col, e.oprio, is_semi);
+                    (usize::from(e.tile) + (ty << 5)) * 32 + (ipy << 3)
+                };
+                Self::draw_reg_obj_8bpp(
+                    w as usize, sx_start as usize, sx_end as usize, x0, oprio, semi_bit,
+                    is_objwin, hflip, row_base, obj_pal, slots, out,
+                );
+            } else {
+                let row_base = if map_1d {
+                    base_1d + ((ty << tpr_shift) << 5) + (ipy << 2)
+                } else {
+                    (usize::from(e.tile) + (ty << 5)) * 32 + (ipy << 2)
+                };
+                let pbase = usize::from(e.pal16_base);
+                let sub_pal: &[u16; 16] = obj_pal[pbase..pbase + 16]
+                    .try_into()
+                    .expect("16-color obj sub-palette");
+                Self::draw_reg_obj_4bpp(
+                    w as usize, sx_start as usize, sx_end as usize, x0, oprio, semi_bit,
+                    is_objwin, hflip, row_base, sub_pal, slots, out,
+                );
+            }
+        }
+        if !is_objwin && out.open_prio != old_open {
+            if is_semi {
+                out.has_semi = true;
+            }
+            out.note_span(oprio, (x0 + sx_start as i32) as u16, (x0 + sx_end as i32 - 1) as u16);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bitmap_obj(
+        e: &OamEntry,
+        row: u32,
+        w: u32,
+        h: u32,
+        sx_start: u32,
+        sx_end: u32,
+        x0: i32,
+        oprio: u8,
+        bmp_1d: bool,
+        bmp_bound: u32,
+        slots: &ObjSlotTable<'_>,
+        out: &mut ObjLine,
+    ) {
+        let stride = if bmp_1d { w } else if bmp_bound != 0 { 256 } else { 128 };
+        let base = if bmp_1d {
+            u32::from(e.tile) * (128 << bmp_bound)
+        } else {
+            let mask_x = if bmp_bound != 0 { 0x1Fu32 } else { 0x0Fu32 };
+            let t = u32::from(e.tile);
+            ((t & mask_x) * 16) + ((t & !mask_x) * 128)
+        } as usize;
+
+        if e.rotscale() {
+            let pa = i32::from(e.pa);
+            let pb = i32::from(e.pb);
+            let pc = i32::from(e.pc);
+            let pd = i32::from(e.pd);
+            let orig_lo = sx_start as i32;
+            let orig_hi = sx_end as i32;
+            let dx0 = orig_lo - i32::from(e.aw / 2);
+            let dy = row as i32 - i32::from(e.ah / 2);
+            let rx0 = pa * dx0 + pb * dy + ((w as i32 / 2) << 8);
+            let ry0 = pc * dx0 + pd * dy + ((h as i32 / 2) << 8);
+            let Some((lo, hi)) = clip_affine_2d(orig_lo, orig_hi, rx0, ry0, pa, pc, w as i32, h as i32) else {
+                return;
+            };
+            let shift = lo - orig_lo;
+            let mut rx = rx0.wrapping_add(pa.wrapping_mul(shift));
+            let mut ry = ry0.wrapping_add(pc.wrapping_mul(shift));
+            let stride_us = stride as usize;
+            let mut x = (x0 + lo) as usize;
+            for _ in lo..hi {
+                let cur_rx = rx;
+                let cur_ry = ry;
+                rx = rx.wrapping_add(pa);
+                ry = ry.wrapping_add(pc);
+                if oprio < out.prio[x] {
+                    let tx = (cur_rx >> 8) as usize;
+                    let ty = (cur_ry >> 8) as usize;
+                    let col = slots.read_u16_even(base + (ty * stride_us + tx) * 2);
+                    if col & 0x8000 != 0 {
+                        out.record_px(x, col & 0x7FFF, oprio);
+                    }
+                }
+                x += 1;
+            }
+            return;
+        }
+
+        let py = if e.vflip() { h - 1 - row } else { row };
+        let row_off = base + (py * stride * 2) as usize;
+        let x_start = (x0 + sx_start as i32) as usize;
+        let count = (sx_end - sx_start) as usize;
+        if e.hflip() {
+            let mut px = (w - 1 - sx_start) as usize;
+            for k in 0..count {
+                let x = x_start + k;
+                if oprio < out.prio[x] {
+                    let col = slots.read_u16_even(row_off + px * 2);
+                    if col & 0x8000 != 0 {
+                        out.record_px(x, col & 0x7FFF, oprio);
+                    }
+                }
+                px = px.wrapping_sub(1);
+            }
+        } else {
+            let mut px = sx_start as usize;
+            for k in 0..count {
+                let x = x_start + k;
+                if oprio < out.prio[x] {
+                    let col = slots.read_u16_even(row_off + px * 2);
+                    if col & 0x8000 != 0 {
+                        out.record_px(x, col & 0x7FFF, oprio);
+                    }
+                }
+                px += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_affine_obj(
+        e: &OamEntry,
+        row: u32,
+        w: u32,
+        h: u32,
+        sx_start: u32,
+        sx_end: u32,
+        x0: i32,
+        oprio: u8,
+        semi_bit: u16,
+        is_objwin: bool,
+        map_1d: bool,
+        base_1d: usize,
+        tpr_shift: usize,
+        obj_pal: &[u16; 256],
+        slots: &ObjSlotTable<'_>,
+        out: &mut ObjLine,
+    ) {
+        let pa = i32::from(e.pa);
+        let pb = i32::from(e.pb);
+        let pc = i32::from(e.pc);
+        let pd = i32::from(e.pd);
+        let orig_lo = sx_start as i32;
+        let orig_hi = sx_end as i32;
+        let dx0 = orig_lo - i32::from(e.aw / 2);
+        let dy = row as i32 - i32::from(e.ah / 2);
+        let rx0 = pa * dx0 + pb * dy + ((w as i32 / 2) << 8);
+        let ry0 = pc * dx0 + pd * dy + ((h as i32 / 2) << 8);
+        let Some((lo, hi)) = clip_affine_2d(orig_lo, orig_hi, rx0, ry0, pa, pc, w as i32, h as i32) else {
+            return;
+        };
+        let shift = lo - orig_lo;
+        let mut rx = rx0.wrapping_add(pa.wrapping_mul(shift));
+        let mut ry = ry0.wrapping_add(pc.wrapping_mul(shift));
+        let mut x = (x0 + lo) as usize;
+        let tile_base_2d = usize::from(e.tile);
+
+        if e.color256() {
+            let mut cached_key = usize::MAX;
+            let mut tile_data: Option<&[u8; 64]> = None;
+            let mut tile_off_base = 0usize;
+            if is_objwin {
+                for _ in lo..hi {
+                    let cur_rx = rx;
+                    let cur_ry = ry;
+                    rx = rx.wrapping_add(pa);
+                    ry = ry.wrapping_add(pc);
+                    if out.is_objwin_set(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let px = (cur_rx >> 8) as usize;
+                    let py = (cur_ry >> 8) as usize;
+                    let tx = px >> 3;
+                    let ty = py >> 3;
+                    let key = (ty << 3) | tx;
+                    if key != cached_key {
+                        cached_key = key;
+                        let t = if map_1d {
+                            base_1d + (((ty << tpr_shift) + tx) << 6)
+                        } else {
+                            (tile_base_2d + (ty << 5) + (tx << 1)) << 5
+                        };
+                        tile_off_base = t;
+                        tile_data = slots.tile_64_opt(t);
+                    }
+                    let rel = ((py & 7) << 3) | (px & 7);
+                    let ci = match tile_data {
+                        Some(td) => td[rel],
+                        None => slots.read_u8(tile_off_base + rel),
+                    };
+                    if ci != 0 {
+                        out.set_objwin(x);
+                    }
+                    x += 1;
+                }
+            } else {
+                for _ in lo..hi {
+                    let cur_rx = rx;
+                    let cur_ry = ry;
+                    rx = rx.wrapping_add(pa);
+                    ry = ry.wrapping_add(pc);
+                    if oprio >= out.prio[x] {
+                        x += 1;
+                        continue;
+                    }
+                    let px = (cur_rx >> 8) as usize;
+                    let py = (cur_ry >> 8) as usize;
+                    let tx = px >> 3;
+                    let ty = py >> 3;
+                    let key = (ty << 3) | tx;
+                    if key != cached_key {
+                        cached_key = key;
+                        let t = if map_1d {
+                            base_1d + (((ty << tpr_shift) + tx) << 6)
+                        } else {
+                            (tile_base_2d + (ty << 5) + (tx << 1)) << 5
+                        };
+                        tile_off_base = t;
+                        tile_data = slots.tile_64_opt(t);
+                    }
+                    let rel = ((py & 7) << 3) | (px & 7);
+                    let ci = match tile_data {
+                        Some(td) => td[rel],
+                        None => slots.read_u8(tile_off_base + rel),
+                    } as usize;
+                    if ci != 0 {
+                        out.record_px(x, obj_pal[ci] | semi_bit, oprio);
+                    }
+                    x += 1;
                 }
             }
         } else {
-            let obj_pal = pal_base + e.pal16 * 32;
-            for sx in e.sx_start..e.sx_end {
-                let x = (e.x0 + sx as i32) as usize;
-                if !is_objwin && e.oprio >= out.prio[x] {
-                    continue;
+            let pbase = usize::from(e.pal16_base);
+            let sub_pal: &[u16; 16] = obj_pal[pbase..pbase + 16]
+                .try_into()
+                .expect("16-color obj sub-palette");
+            let mut cached_key = usize::MAX;
+            let mut tile_data: &[u8; 32] = &[0; 32];
+            if is_objwin {
+                for _ in lo..hi {
+                    let cur_rx = rx;
+                    let cur_ry = ry;
+                    rx = rx.wrapping_add(pa);
+                    ry = ry.wrapping_add(pc);
+                    if out.is_objwin_set(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let px = (cur_rx >> 8) as usize;
+                    let py = (cur_ry >> 8) as usize;
+                    let tx = px >> 3;
+                    let ty = py >> 3;
+                    let key = (ty << 3) | tx;
+                    if key != cached_key {
+                        cached_key = key;
+                        let t = if map_1d {
+                            base_1d + (((ty << tpr_shift) + tx) << 5)
+                        } else {
+                            (tile_base_2d + (ty << 5) + tx) << 5
+                        };
+                        tile_data = slots.tile_32(t);
+                    }
+                    let raw = tile_data[((py & 7) << 2) | ((px & 7) >> 1)];
+                    if ((raw >> ((px & 1) << 2)) & 0xF) != 0 {
+                        out.set_objwin(x);
+                    }
+                    x += 1;
                 }
-                let px = if e.hflip { e.w - 1 - sx } else { sx };
-                let tx = px / 8;
-                if tx != cached_tx {
-                    cached_tx = tx;
-                    let t = if map_1d {
-                        base_1d + (ty * tiles_per_row + tx) * 32
-                    } else {
-                        (e.tile + ty * 32 + tx) * 32
-                    };
-                    row_u32 = view.read_u32((t + ipy * 4) as usize);
-                }
-                let ci = ((row_u32 >> ((px & 7) * 4)) & 0xF) as usize;
-                if ci == 0 {
-                    continue;
-                }
-                if is_objwin {
-                    out.objwin[x] = true;
-                    out.has_objwin = true;
-                } else {
-                    let col = rd16(&mmu.palette_ram, obj_pal + ci * 2) & 0x7FFF;
-                    out.record_px(x, col, e.oprio, is_semi);
+            } else {
+                for _ in lo..hi {
+                    let cur_rx = rx;
+                    let cur_ry = ry;
+                    rx = rx.wrapping_add(pa);
+                    ry = ry.wrapping_add(pc);
+                    if oprio >= out.prio[x] {
+                        x += 1;
+                        continue;
+                    }
+                    let px = (cur_rx >> 8) as usize;
+                    let py = (cur_ry >> 8) as usize;
+                    let tx = px >> 3;
+                    let ty = py >> 3;
+                    let key = (ty << 3) | tx;
+                    if key != cached_key {
+                        cached_key = key;
+                        let t = if map_1d {
+                            base_1d + (((ty << tpr_shift) + tx) << 5)
+                        } else {
+                            (tile_base_2d + (ty << 5) + tx) << 5
+                        };
+                        tile_data = slots.tile_32(t);
+                    }
+                    let raw = tile_data[((py & 7) << 2) | ((px & 7) >> 1)];
+                    let ci = ((raw >> ((px & 1) << 2)) & 0xF) as usize;
+                    if ci != 0 {
+                        out.record_px(x, sub_pal[ci] | semi_bit, oprio);
+                    }
+                    x += 1;
                 }
             }
         }
     }
 
-    /// Text BG using aligned 8-pixel tile spans with `read_u16`/`read_u32`/`row8` fast paths.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn draw_reg_obj_8bpp(
+        w: usize,
+        sx_start: usize,
+        sx_end: usize,
+        x0: i32,
+        oprio: u8,
+        semi_bit: u16,
+        is_objwin: bool,
+        hflip: bool,
+        row_base: usize,
+        obj_pal: &[u16; 256],
+        slots: &ObjSlotTable<'_>,
+        out: &mut ObjLine,
+    ) {
+        let mut sx = sx_start;
+        while sx < sx_end {
+            let rem = sx_end - sx;
+            let px0 = if hflip { w - 1 - sx } else { sx };
+            let tx = px0 >> 3;
+            let sub_x = px0 & 7;
+            let span = if hflip { sub_x + 1 } else { 8 - sub_x }.min(rem);
+            let row8 = slots.row_8(row_base + (tx << 6));
+            if u64::from_le_bytes(*row8) != 0 {
+                let x_base = (x0 + sx as i32) as usize;
+                if is_objwin {
+                    for k in 0..span {
+                        let px = if hflip { sub_x - k } else { sub_x + k };
+                        if row8[px] != 0 {
+                            out.set_objwin(x_base + k);
+                        }
+                    }
+                } else if hflip {
+                    for k in 0..span {
+                        let x = x_base + k;
+                        if oprio < out.prio[x] {
+                            let ci = row8[sub_x - k] as usize;
+                            if ci != 0 {
+                                out.record_px(x, obj_pal[ci] | semi_bit, oprio);
+                            }
+                        }
+                    }
+                } else {
+                    for k in 0..span {
+                        let x = x_base + k;
+                        if oprio < out.prio[x] {
+                            let ci = row8[sub_x + k] as usize;
+                            if ci != 0 {
+                                out.record_px(x, obj_pal[ci] | semi_bit, oprio);
+                            }
+                        }
+                    }
+                }
+            }
+            sx += span;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn draw_reg_obj_4bpp(
+        w: usize,
+        sx_start: usize,
+        sx_end: usize,
+        x0: i32,
+        oprio: u8,
+        semi_bit: u16,
+        is_objwin: bool,
+        hflip: bool,
+        row_base: usize,
+        sub_pal: &[u16; 16],
+        slots: &ObjSlotTable<'_>,
+        out: &mut ObjLine,
+    ) {
+        let mut sx = sx_start;
+        while sx < sx_end {
+            let rem = sx_end - sx;
+            let px0 = if hflip { w - 1 - sx } else { sx };
+            let tx = px0 >> 3;
+            let sub_x = px0 & 7;
+            let span = if hflip { sub_x + 1 } else { 8 - sub_x }.min(rem);
+            let row_u32 = slots.row_u32(row_base + (tx << 5));
+            if row_u32 != 0 {
+                let x_base = (x0 + sx as i32) as usize;
+                if is_objwin {
+                    for k in 0..span {
+                        let px = if hflip { sub_x - k } else { sub_x + k };
+                        if ((row_u32 >> (px << 2)) & 0xF) != 0 {
+                            out.set_objwin(x_base + k);
+                        }
+                    }
+                } else if hflip {
+                    for k in 0..span {
+                        let x = x_base + k;
+                        if oprio < out.prio[x] {
+                            let ci = ((row_u32 >> ((sub_x - k) << 2)) & 0xF) as usize;
+                            if ci != 0 {
+                                out.record_px(x, sub_pal[ci] | semi_bit, oprio);
+                            }
+                        }
+                    }
+                } else {
+                    let mut bits = row_u32 >> (sub_x << 2);
+                    for k in 0..span {
+                        let x = x_base + k;
+                        let ci = (bits & 0xF) as usize;
+                        bits >>= 4;
+                        if ci != 0 && oprio < out.prio[x] {
+                            out.record_px(x, sub_pal[ci] | semi_bit, oprio);
+                        }
+                    }
+                }
+            }
+            sx += span;
+        }
+    }
+
+    /// Text BG using aligned 8-pixel tile spans, direct `SlotTable`, and lean top-down writes.
     #[allow(clippy::too_many_arguments)]
     fn draw_text_bg(
         engine_b: bool,
@@ -964,15 +2062,15 @@ impl NdsPpu {
         bgcnt: u16,
         ly: u16,
         mmu: &NdsMmu,
-        view: &VramSlotView<'_>,
-        has_win: bool,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
         wmask: &[u8; 256],
-        needs_under: bool,
         mos_h: usize,
         line: &mut [u16; 256],
-        layer: &mut [u8; 256],
-        under: &mut [u16; 256],
-        under_layer: &mut [u8; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+        all_open: &mut bool,
     ) {
         let io = if engine_b { 0x1000usize } else { 0 };
         let (gchar, gscreen) = if engine_b {
@@ -995,7 +2093,6 @@ impl NdsPpu {
         };
         let hofs = u32::from(rd16(&mmu.arm9_io, io + 0x10 + bg * 4) & 0x1FF);
         let vofs = u32::from(rd16(&mmu.arm9_io, io + 0x12 + bg * 4) & 0x1FF);
-        let pal_base = if engine_b { 0x400usize } else { 0 };
         let use_mos = (bgcnt & 0x40 != 0) && mos_h > 1;
         let y = (u32::from(ly) + vofs) & h_mask;
         let tile_y = (y >> 3) & 31;
@@ -1004,8 +2101,10 @@ impl NdsPpu {
             3 => (y >> 8) << 1,
             _ => 0,
         };
+        let has_win = tgt.has_win;
         let win_bit = 1u8 << bg;
         let bg_u8 = bg as u8;
+        let mut touched = false;
 
         if !use_mos {
             let mut xi = 0usize;
@@ -1019,81 +2118,87 @@ impl NdsPpu {
                     _ => sbb_y,
                 };
                 let map_off = screen_base + (sbb * 0x800 + (tile_y * 32 + ((xx0 >> 3) & 31)) * 2) as usize;
-                let entry = view.read_u16(map_off);
+                let entry = slots.slot_u16_checked(map_off);
                 let tile = (entry & 0x3FF) as usize;
                 let py = if entry & 0x800 != 0 { 7 - (y & 7) } else { y & 7 } as usize;
                 let hflip = entry & 0x400 != 0;
 
                 if color256 {
-                    let row_base = char_base + tile * 64 + py * 8;
-                    if let Some(row8) = view.row8(row_base) {
-                        if u64::from_le_bytes(row8.try_into().expect("row8 len")) == 0 {
-                            xi += span_len;
-                            continue;
-                        }
-                        for k in 0..span_len {
-                            let x = xi + k;
-                            if has_win && wmask[x] & win_bit == 0 {
-                                continue;
+                    if let Some(r) = slots.slot_row8_checked(char_base + tile * 64 + py * 8) {
+                        if u64::from_le_bytes(*r) != 0 {
+                            if hflip {
+                                for k in 0..span_len {
+                                    let x = xi + k;
+                                    let st = state[x];
+                                    if st == ST_DONE { continue; }
+                                    let wm = if has_win { wmask[x] } else { 0x3F };
+                                    if has_win && wm & win_bit == 0 { continue; }
+                                    let ci = r[7 - (sub_x + k)] as usize;
+                                    if ci != 0 {
+                                        emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                        touched = true;
+                                    }
+                                }
+                            } else {
+                                for k in 0..span_len {
+                                    let x = xi + k;
+                                    let st = state[x];
+                                    if st == ST_DONE { continue; }
+                                    let wm = if has_win { wmask[x] } else { 0x3F };
+                                    if has_win && wm & win_bit == 0 { continue; }
+                                    let ci = r[sub_x + k] as usize;
+                                    if ci != 0 {
+                                        emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                        touched = true;
+                                    }
+                                }
                             }
-                            let px = if hflip { 7 - (sub_x + k) } else { sub_x + k };
-                            let ci = row8[px] as usize;
-                            if ci == 0 {
-                                continue;
-                            }
-                            if needs_under {
-                                under[x] = line[x];
-                                under_layer[x] = layer[x];
-                                layer[x] = bg_u8;
-                            }
-                            line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
-                        }
-                    } else {
-                        for k in 0..span_len {
-                            let x = xi + k;
-                            if has_win && wmask[x] & win_bit == 0 {
-                                continue;
-                            }
-                            let px = if hflip { 7 - (sub_x + k) } else { sub_x + k };
-                            let ci = view.read(row_base + px) as usize;
-                            if ci == 0 {
-                                continue;
-                            }
-                            if needs_under {
-                                under[x] = line[x];
-                                under_layer[x] = layer[x];
-                                layer[x] = bg_u8;
-                            }
-                            line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
                         }
                     }
                 } else {
-                    let row_u32 = view.read_u32(char_base + tile * 32 + py * 4);
-                    if row_u32 == 0 {
-                        xi += span_len;
-                        continue;
-                    }
-                    let pal_off = pal_base + ((entry >> 12) & 0xF) as usize * 32;
-                    for k in 0..span_len {
-                        let x = xi + k;
-                        if has_win && wmask[x] & win_bit == 0 {
-                            continue;
+                    let row_u32 = slots.slot_u32_checked(char_base + tile * 32 + py * 4);
+                    if row_u32 != 0 {
+                        let pbase = ((entry >> 12) & 0xF) as usize * 16;
+                        let sub_pal: &[u16; 16] = pal[pbase..pbase + 16]
+                            .try_into()
+                            .expect("16-color bg sub-palette");
+                        if hflip {
+                            for k in 0..span_len {
+                                let x = xi + k;
+                                let st = state[x];
+                                if st == ST_DONE { continue; }
+                                let wm = if has_win { wmask[x] } else { 0x3F };
+                                if has_win && wm & win_bit == 0 { continue; }
+                                let px = 7 - (sub_x + k);
+                                let ci = ((row_u32 >> (px << 2)) & 0xF) as usize;
+                                if ci != 0 {
+                                    emit_top_down_px(x, sub_pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                    touched = true;
+                                }
+                            }
+                        } else {
+                            let mut bits = row_u32 >> (sub_x << 2);
+                            for k in 0..span_len {
+                                let x = xi + k;
+                                let ci = (bits & 0xF) as usize;
+                                bits >>= 4;
+                                if ci != 0 {
+                                    let st = state[x];
+                                    if st != ST_DONE {
+                                        let wm = if has_win { wmask[x] } else { 0x3F };
+                                        if !has_win || wm & win_bit != 0 {
+                                            emit_top_down_px(x, sub_pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                            touched = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        let px = if hflip { 7 - (sub_x + k) } else { sub_x + k };
-                        let ci = ((row_u32 >> (px * 4)) & 0xF) as usize;
-                        if ci == 0 {
-                            continue;
-                        }
-                        if needs_under {
-                            under[x] = line[x];
-                            under_layer[x] = layer[x];
-                            layer[x] = bg_u8;
-                        }
-                        line[x] = rd16(&mmu.palette_ram, pal_off + ci * 2) & 0x7FFF;
                     }
                 }
                 xi += span_len;
             }
+            if touched { *all_open = false; }
             return;
         }
 
@@ -1113,7 +2218,7 @@ impl NdsPpu {
             let map_off = screen_base + (sbb * 0x800 + (tile_y * 32 + ((xx >> 3) & 31)) * 2) as usize;
             if map_off != cached_map_off {
                 cached_map_off = map_off;
-                let entry = view.read_u16(map_off);
+                let entry = slots.slot_u16_checked(map_off);
                 let tile = (entry & 0x3FF) as usize;
                 let py = if entry & 0x800 != 0 { 7 - (y & 7) } else { y & 7 } as usize;
                 hflip = entry & 0x400 != 0;
@@ -1124,27 +2229,23 @@ impl NdsPpu {
                 };
                 pal_bank = ((entry >> 12) & 0xF) as usize * 16;
             }
-            if has_win && wmask[xi] & win_bit == 0 {
-                continue;
-            }
+            let st = state[xi];
+            if st == ST_DONE { continue; }
+            let wm = if has_win { wmask[xi] } else { 0x3F };
+            if has_win && wm & win_bit == 0 { continue; }
             let px = if hflip { 7 - (xx & 7) } else { xx & 7 } as usize;
             let color_idx = if color256 {
-                view.read(row_base + px) as usize
+                slots.slot_u8_checked(row_base + px) as usize
             } else {
-                let b = view.read(row_base + px / 2);
+                let b = slots.slot_u8_checked(row_base + (px >> 1));
                 (if px & 1 != 0 { b >> 4 } else { b & 0xF }) as usize
             };
-            if color_idx == 0 {
-                continue;
-            }
+            if color_idx == 0 { continue; }
             let pal_idx = if color256 { color_idx } else { pal_bank + color_idx };
-            if needs_under {
-                under[xi] = line[xi];
-                under_layer[xi] = layer[xi];
-                layer[xi] = bg_u8;
-            }
-            line[xi] = rd16(&mmu.palette_ram, pal_base + pal_idx * 2) & 0x7FFF;
+            emit_top_down_px(xi, pal[pal_idx], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+            touched = true;
         }
+        if touched { *all_open = false; }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1154,293 +2255,589 @@ impl NdsPpu {
         bgcnt: u16,
         ly: u16,
         mmu: &NdsMmu,
-        view: &VramSlotView<'_>,
-        pal_base: usize,
-        has_win: bool,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
         wmask: &[u8; 256],
-        needs_under: bool,
         line: &mut [u16; 256],
-        layer: &mut [u8; 256],
-        under: &mut [u16; 256],
-        under_layer: &mut [u8; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+        all_open: &mut bool,
     ) {
         let reg = io + if bg == 2 { 0x20usize } else { 0x30usize };
-        let pa = rd16(&mmu.arm9_io, reg) as i16 as i32;
-        let pb = rd16(&mmu.arm9_io, reg + 2) as i16 as i32;
-        let pc = rd16(&mmu.arm9_io, reg + 4) as i16 as i32;
-        let pd = rd16(&mmu.arm9_io, reg + 6) as i16 as i32;
-        let mut rx = sign_ext_28(rd32(&mmu.arm9_io, reg + 8)).wrapping_add(pb * i32::from(ly));
-        let mut ry = sign_ext_28(rd32(&mmu.arm9_io, reg + 12)).wrapping_add(pd * i32::from(ly));
-        let size_px = 128i32 << ((bgcnt >> 14) & 3);
+        let (pa, pb, pc, _pd, rx0, ry0) = read_affine_regs(&mmu.arm9_io, reg, ly);
+        let size_idx = ((bgcnt >> 14) & 3) as usize;
+        let size_px = 128i32 << size_idx;
         let size_mask = size_px - 1;
-        let tiles_per_row = (size_px / 8) as usize;
+        let tpr_shift = 4 + size_idx;
         let wrap = (bgcnt & (1 << 13)) != 0;
         let char_base = ((bgcnt as usize >> 2) & 0xF) * 0x4000;
         let screen_base = ((bgcnt as usize >> 8) & 0x1F) * 0x800;
+        let has_win = tgt.has_win;
         let win_bit = 1u8 << bg;
         let bg_u8 = bg as u8;
 
-        // Identity / pure-translate fast path: `ty` constant across the entire scanline.
         if pb == 0 && pc == 0 && pa == 0x100 {
-            let mut tx = rx >> 8;
-            let mut ty = ry >> 8;
+            let mut ty = ry0 >> 8;
             if wrap {
                 ty &= size_mask;
             } else if ty < 0 || ty >= size_px {
                 return;
             }
-            let row_map = screen_base + (ty as usize / 8) * tiles_per_row;
-            let py = ty as usize & 7;
-            let mut cached_tx_tile = usize::MAX;
-            let mut row_base = 0usize;
-            for x in 0..256usize {
-                let mut cur_tx = tx;
-                tx = tx.wrapping_add(1);
-                if has_win && wmask[x] & win_bit == 0 {
-                    continue;
+            let (lo, hi) = if wrap {
+                (0usize, 256usize)
+            } else {
+                let Some((a, b)) = clip_affine_axis(0, 256, rx0, pa, size_px) else { return; };
+                (a as usize, b as usize)
+            };
+            let row_map = screen_base + (((ty as usize) >> 3) << tpr_shift);
+            let py_off = (ty as usize & 7) << 3;
+            let mut tx_cur = (rx0 >> 8).wrapping_add(lo as i32);
+            let mut xi = lo;
+            let mut touched = false;
+            while xi < hi {
+                let tx = if wrap { tx_cur & size_mask } else { tx_cur } as usize;
+                let sub_x = tx & 7;
+                let span = (8 - sub_x).min(hi - xi);
+                let tile = slots.slot_u8(row_map + (tx >> 3)) as usize;
+                let row8 = slots.row_8(char_base + (tile << 6) + py_off);
+                if u64::from_le_bytes(*row8) != 0 {
+                    for k in 0..span {
+                        let x = xi + k;
+                        let st = state[x];
+                        if st == ST_DONE { continue; }
+                        let wm = if has_win { wmask[x] } else { 0x3F };
+                        if has_win && wm & win_bit == 0 { continue; }
+                        let ci = row8[sub_x + k] as usize;
+                        if ci != 0 {
+                            emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                            touched = true;
+                        }
+                    }
                 }
-                if wrap {
-                    cur_tx &= size_mask;
-                } else if cur_tx < 0 || cur_tx >= size_px {
-                    continue;
-                }
-                let tx_tile = cur_tx as usize / 8;
-                if tx_tile != cached_tx_tile {
-                    cached_tx_tile = tx_tile;
-                    let tile = view.read(row_map + tx_tile) as usize;
-                    row_base = char_base + tile * 64 + py * 8;
-                }
-                let ci = view.read(row_base + (cur_tx as usize & 7)) as usize;
-                if ci == 0 {
-                    continue;
-                }
-                if needs_under {
-                    under[x] = line[x];
-                    under_layer[x] = layer[x];
-                    layer[x] = bg_u8;
-                }
-                line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
+                tx_cur = tx_cur.wrapping_add(span as i32);
+                xi += span;
             }
+            if touched { *all_open = false; }
             return;
         }
 
-        let mut cached_tile_key = usize::MAX;
-        let mut tile_char_base = 0usize;
-        for x in 0..256usize {
-            let (mut tx, mut ty) = (rx >> 8, ry >> 8);
-            rx = rx.wrapping_add(pa);
-            ry = ry.wrapping_add(pc);
-            if has_win && wmask[x] & win_bit == 0 {
-                continue;
-            }
-            if wrap {
-                tx &= size_mask;
-                ty &= size_mask;
-            } else if tx < 0 || ty < 0 || tx >= size_px || ty >= size_px {
-                continue;
-            }
-            let tile_key = (ty as usize / 8) * tiles_per_row + (tx as usize / 8);
-            if tile_key != cached_tile_key {
-                cached_tile_key = tile_key;
-                let tile = view.read(screen_base + tile_key) as usize;
-                tile_char_base = char_base + tile * 64;
-            }
-            let ci = view.read(tile_char_base + (ty as usize & 7) * 8 + (tx as usize & 7)) as usize;
-            if ci == 0 {
-                continue;
-            }
-            if needs_under {
-                under[x] = line[x];
-                under_layer[x] = layer[x];
-                layer[x] = bg_u8;
-            }
-            line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
-        }
+        let (lo, hi, rx, ry) = if wrap {
+            (0usize, 256usize, rx0, ry0)
+        } else {
+            let Some((a, b)) = clip_affine_2d(0, 256, rx0, ry0, pa, pc, size_px, size_px) else { return; };
+            (a as usize, b as usize, rx0.wrapping_add(pa.wrapping_mul(a)), ry0.wrapping_add(pc.wrapping_mul(a)))
+        };
+
+        let touched = match (wrap, has_win) {
+            (true, false) => Self::affine_tile8_kernel::<true, false>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (true, true) => Self::affine_tile8_kernel::<true, true>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, false) => Self::affine_tile8_kernel::<false, false>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, true) => Self::affine_tile8_kernel::<false, true>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+        };
+        if touched { *all_open = false; }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_ext_bg(
+    fn affine_tile8_kernel<const WRAP: bool, const HAS_WIN: bool>(
+        lo: usize,
+        hi: usize,
+        mut rx: i32,
+        mut ry: i32,
+        pa: i32,
+        pc: i32,
+        size_mask: i32,
+        tpr_shift: usize,
+        char_base: usize,
+        screen_base: usize,
+        win_bit: u8,
+        bg_u8: u8,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
+        wmask: &[u8; 256],
+        line: &mut [u16; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+    ) -> bool {
+        let mut cached_key = usize::MAX;
+        let mut tile_data: &[u8; 64] = &[0; 64];
+        let mut touched = false;
+        let hi = hi.min(256);
+        let lo = lo.min(hi);
+        for x in lo..hi {
+            let (tx, ty) = if WRAP {
+                (((rx >> 8) & size_mask) as usize, ((ry >> 8) & size_mask) as usize)
+            } else {
+                ((rx >> 8) as usize, (ry >> 8) as usize)
+            };
+            rx = rx.wrapping_add(pa);
+            ry = ry.wrapping_add(pc);
+            let st = state[x];
+            if st == ST_DONE { continue; }
+            let wm = if HAS_WIN { wmask[x] } else { 0x3F };
+            if HAS_WIN && wm & win_bit == 0 { continue; }
+            let key = ((ty >> 3) << tpr_shift) | (tx >> 3);
+            if key != cached_key {
+                cached_key = key;
+                let tile = slots.slot_u8(screen_base + key) as usize;
+                tile_data = slots.tile_64(char_base + (tile << 6));
+            }
+            let ci = tile_data[((ty & 7) << 3) | (tx & 7)] as usize;
+            if ci != 0 {
+                emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ext_direct_bitmap(
         io: usize,
         bg: usize,
         bgcnt: u16,
         ly: u16,
         mmu: &NdsMmu,
-        view: &VramSlotView<'_>,
-        pal_base: usize,
-        has_win: bool,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        tgt: LayerTarget,
         wmask: &[u8; 256],
-        needs_under: bool,
         line: &mut [u16; 256],
-        layer: &mut [u8; 256],
-        under: &mut [u16; 256],
-        under_layer: &mut [u8; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+        all_open: &mut bool,
     ) {
+        const DIMS: [(i32, i32, usize); 4] = [
+            (128, 128, 7),
+            (256, 256, 8),
+            (512, 256, 9),
+            (512, 512, 9),
+        ];
         let reg = io + if bg == 2 { 0x20usize } else { 0x30usize };
-        let pa = rd16(&mmu.arm9_io, reg) as i16 as i32;
-        let pb = rd16(&mmu.arm9_io, reg + 2) as i16 as i32;
-        let pc = rd16(&mmu.arm9_io, reg + 4) as i16 as i32;
-        let pd = rd16(&mmu.arm9_io, reg + 6) as i16 as i32;
-        let mut rx = sign_ext_28(rd32(&mmu.arm9_io, reg + 8)).wrapping_add(pb * i32::from(ly));
-        let mut ry = sign_ext_28(rd32(&mmu.arm9_io, reg + 12)).wrapping_add(pd * i32::from(ly));
+        let (pa, pb, pc, _pd, rx0, ry0) = read_affine_regs(&mmu.arm9_io, reg, ly);
         let wrap = (bgcnt & (1 << 13)) != 0;
         let size_idx = ((bgcnt >> 14) & 3) as usize;
-        let is_bitmap = (bgcnt & 0x80) != 0;
-        let is_direct = (bgcnt & 0x04) != 0;
+        let (w, h, w_shift) = DIMS[size_idx];
+        let (w_mask, h_mask) = (w - 1, h - 1);
+        let base_slot = (bgcnt as usize >> 8) & 0x1F;
+        let n_slots = ((w as usize * h as usize) << 1) >> 14;
+        let in_bounds = base_slot + n_slots <= BG_TABLE_SLOTS;
+        let has_win = tgt.has_win;
         let win_bit = 1u8 << bg;
         let bg_u8 = bg as u8;
 
-        if is_bitmap {
-            const DIMS: [(i32, i32); 4] = [(128, 128), (256, 256), (512, 256), (512, 512)];
-            let (w, h) = DIMS[size_idx];
-            let (w_mask, h_mask) = (w - 1, h - 1);
-            let base = ((bgcnt as usize >> 8) & 0x1F) * 0x4000;
-            if is_direct {
-                for x in 0..256usize {
-                    let (mut tx, mut ty) = (rx >> 8, ry >> 8);
-                    rx = rx.wrapping_add(pa);
-                    ry = ry.wrapping_add(pc);
-                    if has_win && wmask[x] & win_bit == 0 {
-                        continue;
-                    }
-                    if wrap {
-                        tx &= w_mask;
-                        ty &= h_mask;
-                    } else if tx < 0 || ty < 0 || tx >= w || ty >= h {
-                        continue;
-                    }
-                    let c = view.read_u16(base + (ty as usize * w as usize + tx as usize) * 2);
-                    if c & 0x8000 == 0 {
-                        continue;
-                    }
-                    if needs_under {
-                        under[x] = line[x];
-                        under_layer[x] = layer[x];
-                        layer[x] = bg_u8;
-                    }
-                    line[x] = c & 0x7FFF;
-                }
+        if pb == 0 && pc == 0 && pa == 0x100 {
+            let mut ty = ry0 >> 8;
+            if wrap {
+                ty &= h_mask;
+            } else if ty < 0 || ty >= h {
+                return;
+            }
+            let (lo, hi) = if wrap {
+                (0usize, 256usize)
             } else {
-                for x in 0..256usize {
-                    let (mut tx, mut ty) = (rx >> 8, ry >> 8);
-                    rx = rx.wrapping_add(pa);
-                    ry = ry.wrapping_add(pc);
-                    if has_win && wmask[x] & win_bit == 0 {
-                        continue;
-                    }
-                    if wrap {
-                        tx &= w_mask;
-                        ty &= h_mask;
-                    } else if tx < 0 || ty < 0 || tx >= w || ty >= h {
-                        continue;
-                    }
-                    let ci = view.read(base + ty as usize * w as usize + tx as usize) as usize;
-                    if ci == 0 {
-                        continue;
-                    }
-                    if needs_under {
-                        under[x] = line[x];
-                        under_layer[x] = layer[x];
-                        layer[x] = bg_u8;
-                    }
-                    line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
+                let Some((a, b)) = clip_affine_axis(0, 256, rx0, pa, w) else { return; };
+                (a as usize, b as usize)
+            };
+            let row_off = ((ty as usize) << w_shift) << 1;
+            let mut tx_cur = (rx0 >> 8).wrapping_add(lo as i32);
+            let mut touched = false;
+            for x in lo..hi {
+                let tx = if wrap { tx_cur & w_mask } else { tx_cur } as usize;
+                tx_cur = tx_cur.wrapping_add(1);
+                let st = state[x];
+                if st == ST_DONE { continue; }
+                let wm = if has_win { wmask[x] } else { 0x3F };
+                if has_win && wm & win_bit == 0 { continue; }
+                let c = slots.bmp_u16_even(base_slot, row_off + (tx << 1), in_bounds);
+                if c & 0x8000 != 0 {
+                    emit_top_down_px(x, c & 0x7FFF, bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                    touched = true;
                 }
             }
+            if touched { *all_open = false; }
             return;
         }
 
-        // Extended 16-bit rotscale text map (tile, H/V flip) with tile lookup caching.
+        let (lo, hi, rx, ry) = if wrap {
+            (0usize, 256usize, rx0, ry0)
+        } else {
+            let Some((a, b)) = clip_affine_2d(0, 256, rx0, ry0, pa, pc, w, h) else { return; };
+            (a as usize, b as usize, rx0.wrapping_add(pa.wrapping_mul(a)), ry0.wrapping_add(pc.wrapping_mul(a)))
+        };
+
+        let touched = match (wrap, has_win, in_bounds) {
+            (true, false, true) => Self::ext_direct_kernel::<true, false, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (true, true, true) => Self::ext_direct_kernel::<true, true, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (false, false, true) => Self::ext_direct_kernel::<false, false, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (false, true, true) => Self::ext_direct_kernel::<false, true, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (true, false, false) => Self::ext_direct_kernel::<true, false, false>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (true, true, false) => Self::ext_direct_kernel::<true, true, false>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (false, false, false) => Self::ext_direct_kernel::<false, false, false>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+            (false, true, false) => Self::ext_direct_kernel::<false, true, false>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                win_bit, bg_u8, slots, tgt, wmask, line, state, pair,
+            ),
+        };
+        if touched { *all_open = false; }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ext_direct_kernel<const WRAP: bool, const HAS_WIN: bool, const IN_BOUNDS: bool>(
+        lo: usize,
+        hi: usize,
+        mut rx: i32,
+        mut ry: i32,
+        pa: i32,
+        pc: i32,
+        w_mask: i32,
+        h_mask: i32,
+        w_shift: usize,
+        base_slot: usize,
+        win_bit: u8,
+        bg_u8: u8,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        tgt: LayerTarget,
+        wmask: &[u8; 256],
+        line: &mut [u16; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+    ) -> bool {
+        let mut touched = false;
+        let hi = hi.min(256);
+        let lo = lo.min(hi);
+        for x in lo..hi {
+            let (tx, ty) = if WRAP {
+                (((rx >> 8) & w_mask) as usize, ((ry >> 8) & h_mask) as usize)
+            } else {
+                ((rx >> 8) as usize, (ry >> 8) as usize)
+            };
+            rx = rx.wrapping_add(pa);
+            ry = ry.wrapping_add(pc);
+            let st = state[x];
+            if st == ST_DONE { continue; }
+            let wm = if HAS_WIN { wmask[x] } else { 0x3F };
+            if HAS_WIN && wm & win_bit == 0 { continue; }
+            let c = slots.bmp_u16_even(base_slot, ((ty << w_shift) | tx) << 1, IN_BOUNDS);
+            if c & 0x8000 != 0 {
+                emit_top_down_px(x, c & 0x7FFF, bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ext_paletted_bg(
+        io: usize,
+        bg: usize,
+        bgcnt: u16,
+        ly: u16,
+        mmu: &NdsMmu,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
+        wmask: &[u8; 256],
+        line: &mut [u16; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+        all_open: &mut bool,
+    ) {
+        let reg = io + if bg == 2 { 0x20usize } else { 0x30usize };
+        let (pa, pb, pc, _pd, rx0, ry0) = read_affine_regs(&mmu.arm9_io, reg, ly);
+        let wrap = (bgcnt & (1 << 13)) != 0;
+        let size_idx = ((bgcnt >> 14) & 3) as usize;
+        let has_win = tgt.has_win;
+        let win_bit = 1u8 << bg;
+        let bg_u8 = bg as u8;
+
+        if (bgcnt & 0x80) != 0 {
+            const DIMS: [(i32, i32, usize); 4] = [
+                (128, 128, 7),
+                (256, 256, 8),
+                (512, 256, 9),
+                (512, 512, 9),
+            ];
+            let (w, h, w_shift) = DIMS[size_idx];
+            let (w_mask, h_mask) = (w - 1, h - 1);
+            let base_slot = (bgcnt as usize >> 8) & 0x1F;
+            let n_slots = (w as usize * h as usize) >> 14;
+            let in_bounds = base_slot + n_slots <= BG_TABLE_SLOTS;
+            let (lo, hi, rx, ry) = if wrap {
+                (0usize, 256usize, rx0, ry0)
+            } else {
+                let Some((a, b)) = clip_affine_2d(0, 256, rx0, ry0, pa, pc, w, h) else { return; };
+                (a as usize, b as usize, rx0.wrapping_add(pa.wrapping_mul(a)), ry0.wrapping_add(pc.wrapping_mul(a)))
+            };
+            let touched = match (wrap, has_win, in_bounds) {
+                (true, false, true) => Self::pal_bitmap_kernel::<true, false, true>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (true, true, true) => Self::pal_bitmap_kernel::<true, true, true>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (false, false, true) => Self::pal_bitmap_kernel::<false, false, true>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (false, true, true) => Self::pal_bitmap_kernel::<false, true, true>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (true, false, false) => Self::pal_bitmap_kernel::<true, false, false>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (true, true, false) => Self::pal_bitmap_kernel::<true, true, false>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (false, false, false) => Self::pal_bitmap_kernel::<false, false, false>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+                (false, true, false) => Self::pal_bitmap_kernel::<false, true, false>(
+                    lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, base_slot,
+                    win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+                ),
+            };
+            if touched { *all_open = false; }
+            return;
+        }
+
         let size_px = 128i32 << size_idx;
         let size_mask = size_px - 1;
-        let tiles_per_row = (size_px / 8) as usize;
+        let tpr_shift = 4 + size_idx;
         let char_base = ((bgcnt as usize >> 2) & 0xF) * 0x4000;
         let screen_base = ((bgcnt as usize >> 8) & 0x1F) * 0x800;
 
         if pb == 0 && pc == 0 && pa == 0x100 {
-            let mut tx = rx >> 8;
-            let mut ty = ry >> 8;
+            let mut ty = ry0 >> 8;
             if wrap {
                 ty &= size_mask;
             } else if ty < 0 || ty >= size_px {
                 return;
             }
-            let row_map = screen_base + (ty as usize / 8) * tiles_per_row * 2;
+            let (lo, hi) = if wrap {
+                (0usize, 256usize)
+            } else {
+                let Some((a, b)) = clip_affine_axis(0, 256, rx0, pa, size_px) else { return; };
+                (a as usize, b as usize)
+            };
+            let row_map = screen_base + ((((ty as usize) >> 3) << tpr_shift) << 1);
             let ty7 = ty as usize & 7;
-            let mut cached_tx_tile = usize::MAX;
-            let mut row_base = 0usize;
-            let mut hflip = false;
-            for x in 0..256usize {
-                let mut cur_tx = tx;
-                tx = tx.wrapping_add(1);
-                if has_win && wmask[x] & win_bit == 0 {
-                    continue;
+            let mut tx_cur = (rx0 >> 8).wrapping_add(lo as i32);
+            let mut xi = lo;
+            let mut touched = false;
+            while xi < hi {
+                let tx = if wrap { tx_cur & size_mask } else { tx_cur } as usize;
+                let sub_x = tx & 7;
+                let span = (8 - sub_x).min(hi - xi);
+                let entry = slots.slot_u16_even(row_map + ((tx >> 3) << 1));
+                let tile = (entry & 0x3FF) as usize;
+                let py = if entry & 0x800 != 0 { 7 - ty7 } else { ty7 };
+                let row8 = slots.row_8(char_base + (tile << 6) + (py << 3));
+                if u64::from_le_bytes(*row8) != 0 {
+                    if entry & 0x400 != 0 {
+                        for k in 0..span {
+                            let x = xi + k;
+                            let st = state[x];
+                            if st == ST_DONE { continue; }
+                            let wm = if has_win { wmask[x] } else { 0x3F };
+                            if has_win && wm & win_bit == 0 { continue; }
+                            let ci = row8[7 - (sub_x + k)] as usize;
+                            if ci != 0 {
+                                emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                touched = true;
+                            }
+                        }
+                    } else {
+                        for k in 0..span {
+                            let x = xi + k;
+                            let st = state[x];
+                            if st == ST_DONE { continue; }
+                            let wm = if has_win { wmask[x] } else { 0x3F };
+                            if has_win && wm & win_bit == 0 { continue; }
+                            let ci = row8[sub_x + k] as usize;
+                            if ci != 0 {
+                                emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                                touched = true;
+                            }
+                        }
+                    }
                 }
-                if wrap {
-                    cur_tx &= size_mask;
-                } else if cur_tx < 0 || cur_tx >= size_px {
-                    continue;
-                }
-                let tx_tile = cur_tx as usize / 8;
-                if tx_tile != cached_tx_tile {
-                    cached_tx_tile = tx_tile;
-                    let entry = view.read_u16(row_map + tx_tile * 2);
-                    let tile = (entry & 0x3FF) as usize;
-                    hflip = entry & 0x400 != 0;
-                    let py = if entry & 0x800 != 0 { 7 - ty7 } else { ty7 };
-                    row_base = char_base + tile * 64 + py * 8;
-                }
-                let px = if hflip { 7 - (cur_tx as usize & 7) } else { cur_tx as usize & 7 };
-                let ci = view.read(row_base + px) as usize;
-                if ci == 0 {
-                    continue;
-                }
-                if needs_under {
-                    under[x] = line[x];
-                    under_layer[x] = layer[x];
-                    layer[x] = bg_u8;
-                }
-                line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
+                tx_cur = tx_cur.wrapping_add(span as i32);
+                xi += span;
             }
+            if touched { *all_open = false; }
             return;
         }
 
-        let mut cached_tile_key = usize::MAX;
-        let mut tile_char_base = 0usize;
-        let mut hflip = false;
-        let mut vflip = false;
-        for x in 0..256usize {
-            let (mut tx, mut ty) = (rx >> 8, ry >> 8);
+        let (lo, hi, rx, ry) = if wrap {
+            (0usize, 256usize, rx0, ry0)
+        } else {
+            let Some((a, b)) = clip_affine_2d(0, 256, rx0, ry0, pa, pc, size_px, size_px) else { return; };
+            (a as usize, b as usize, rx0.wrapping_add(pa.wrapping_mul(a)), ry0.wrapping_add(pc.wrapping_mul(a)))
+        };
+
+        let touched = match (wrap, has_win) {
+            (true, false) => Self::ext_tile16_kernel::<true, false>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (true, true) => Self::ext_tile16_kernel::<true, true>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, false) => Self::ext_tile16_kernel::<false, false>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, true) => Self::ext_tile16_kernel::<false, true>(
+                lo, hi, rx, ry, pa, pc, size_mask, tpr_shift, char_base, screen_base,
+                win_bit, bg_u8, slots, pal, tgt, wmask, line, state, pair,
+            ),
+        };
+        if touched { *all_open = false; }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ext_tile16_kernel<const WRAP: bool, const HAS_WIN: bool>(
+        lo: usize,
+        hi: usize,
+        mut rx: i32,
+        mut ry: i32,
+        pa: i32,
+        pc: i32,
+        size_mask: i32,
+        tpr_shift: usize,
+        char_base: usize,
+        screen_base: usize,
+        win_bit: u8,
+        bg_u8: u8,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
+        wmask: &[u8; 256],
+        line: &mut [u16; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+    ) -> bool {
+        let mut cached_key = usize::MAX;
+        let mut tile_data: &[u8; 64] = &[0; 64];
+        let mut fx = 0usize;
+        let mut fy = 0usize;
+        let mut touched = false;
+        let hi = hi.min(256);
+        let lo = lo.min(hi);
+        for x in lo..hi {
+            let (tx, ty) = if WRAP {
+                (((rx >> 8) & size_mask) as usize, ((ry >> 8) & size_mask) as usize)
+            } else {
+                ((rx >> 8) as usize, (ry >> 8) as usize)
+            };
             rx = rx.wrapping_add(pa);
             ry = ry.wrapping_add(pc);
-            if has_win && wmask[x] & win_bit == 0 {
-                continue;
+            let st = state[x];
+            if st == ST_DONE { continue; }
+            let wm = if HAS_WIN { wmask[x] } else { 0x3F };
+            if HAS_WIN && wm & win_bit == 0 { continue; }
+            let key = ((ty >> 3) << tpr_shift) | (tx >> 3);
+            if key != cached_key {
+                cached_key = key;
+                let entry = slots.slot_u16_even(screen_base + (key << 1));
+                tile_data = slots.tile_64(char_base + ((entry & 0x3FF) as usize) * 64);
+                fx = if entry & 0x400 != 0 { 7 } else { 0 };
+                fy = if entry & 0x800 != 0 { 7 } else { 0 };
             }
-            if wrap {
-                tx &= size_mask;
-                ty &= size_mask;
-            } else if tx < 0 || ty < 0 || tx >= size_px || ty >= size_px {
-                continue;
+            let ci = tile_data[(((ty & 7) ^ fy) << 3) | ((tx & 7) ^ fx)] as usize;
+            if ci != 0 {
+                emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                touched = true;
             }
-            let tile_key = (ty as usize / 8) * tiles_per_row + (tx as usize / 8);
-            if tile_key != cached_tile_key {
-                cached_tile_key = tile_key;
-                let entry = view.read_u16(screen_base + tile_key * 2);
-                tile_char_base = char_base + (entry & 0x3FF) as usize * 64;
-                hflip = entry & 0x400 != 0;
-                vflip = entry & 0x800 != 0;
-            }
-            let px = if hflip { 7 - (tx as usize & 7) } else { tx as usize & 7 };
-            let py = if vflip { 7 - (ty as usize & 7) } else { ty as usize & 7 };
-            let ci = view.read(tile_char_base + py * 8 + px) as usize;
-            if ci == 0 {
-                continue;
-            }
-            if needs_under {
-                under[x] = line[x];
-                under_layer[x] = layer[x];
-                layer[x] = bg_u8;
-            }
-            line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
         }
+        touched
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pal_bitmap_kernel<const WRAP: bool, const HAS_WIN: bool, const IN_BOUNDS: bool>(
+        lo: usize,
+        hi: usize,
+        mut rx: i32,
+        mut ry: i32,
+        pa: i32,
+        pc: i32,
+        w_mask: i32,
+        h_mask: i32,
+        w_shift: usize,
+        base_slot: usize,
+        win_bit: u8,
+        bg_u8: u8,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
+        wmask: &[u8; 256],
+        line: &mut [u16; 256],
+        state: &mut [u8; 256],
+        mut pair: Option<&mut BlendPairBufs>,
+    ) -> bool {
+        let mut touched = false;
+        let hi = hi.min(256);
+        let lo = lo.min(hi);
+        for x in lo..hi {
+            let (tx, ty) = if WRAP {
+                (((rx >> 8) & w_mask) as usize, ((ry >> 8) & h_mask) as usize)
+            } else {
+                ((rx >> 8) as usize, (ry >> 8) as usize)
+            };
+            rx = rx.wrapping_add(pa);
+            ry = ry.wrapping_add(pc);
+            let st = state[x];
+            if st == ST_DONE { continue; }
+            let wm = if HAS_WIN { wmask[x] } else { 0x3F };
+            if HAS_WIN && wm & win_bit == 0 { continue; }
+            let ci = slots.bmp_u8(base_slot, (ty << w_shift) | tx, IN_BOUNDS) as usize;
+            if ci != 0 {
+                emit_top_down_px(x, pal[ci], bg_u8, st, wm, tgt, line, state, pair.as_deref_mut());
+                touched = true;
+            }
+        }
+        touched
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1448,49 +2845,48 @@ impl NdsPpu {
         bgcnt: u16,
         ly: u16,
         mmu: &NdsMmu,
-        view: &VramSlotView<'_>,
-        pal_base: usize,
-        has_win: bool,
+        slots: &SlotTable<'_, BG_TABLE_SLOTS>,
+        pal: &[u16; 256],
+        tgt: LayerTarget,
         wmask: &[u8; 256],
-        needs_under: bool,
         line: &mut [u16; 256],
-        layer: &mut [u8; 256],
-        under: &mut [u16; 256],
-        under_layer: &mut [u8; 256],
+        state: &mut [u8; 256],
+        pair: Option<&mut BlendPairBufs>,
+        all_open: &mut bool,
     ) {
-        let pa = rd16(&mmu.arm9_io, 0x20) as i16 as i32;
-        let pb = rd16(&mmu.arm9_io, 0x22) as i16 as i32;
-        let pc = rd16(&mmu.arm9_io, 0x24) as i16 as i32;
-        let pd = rd16(&mmu.arm9_io, 0x26) as i16 as i32;
-        let mut rx = sign_ext_28(rd32(&mmu.arm9_io, 0x28)).wrapping_add(pb * i32::from(ly));
-        let mut ry = sign_ext_28(rd32(&mmu.arm9_io, 0x2C)).wrapping_add(pd * i32::from(ly));
-        let (w, h) = if (bgcnt >> 14) & 1 != 0 { (1024i32, 512i32) } else { (512i32, 1024i32) };
+        let (pa, _pb, pc, _pd, rx0, ry0) = read_affine_regs(&mmu.arm9_io, 0x20, ly);
+        let (w, h, w_shift) = if (bgcnt >> 14) & 1 != 0 {
+            (1024i32, 512i32, 10usize)
+        } else {
+            (512i32, 1024i32, 9usize)
+        };
         let (w_mask, h_mask) = (w - 1, h - 1);
         let wrap = (bgcnt & (1 << 13)) != 0;
-        for x in 0..256usize {
-            let (mut tx, mut ty) = (rx >> 8, ry >> 8);
-            rx = rx.wrapping_add(pa);
-            ry = ry.wrapping_add(pc);
-            if has_win && wmask[x] & 4 == 0 {
-                continue;
-            }
-            if wrap {
-                tx &= w_mask;
-                ty &= h_mask;
-            } else if tx < 0 || ty < 0 || tx >= w || ty >= h {
-                continue;
-            }
-            let ci = view.read(ty as usize * w as usize + tx as usize) as usize;
-            if ci == 0 {
-                continue;
-            }
-            if needs_under {
-                under[x] = line[x];
-                under_layer[x] = layer[x];
-                layer[x] = 2;
-            }
-            line[x] = rd16(&mmu.palette_ram, pal_base + ci * 2) & 0x7FFF;
-        }
+        let (lo, hi, rx, ry) = if wrap {
+            (0usize, 256usize, rx0, ry0)
+        } else {
+            let Some((a, b)) = clip_affine_2d(0, 256, rx0, ry0, pa, pc, w, h) else { return; };
+            (a as usize, b as usize, rx0.wrapping_add(pa.wrapping_mul(a)), ry0.wrapping_add(pc.wrapping_mul(a)))
+        };
+        let touched = match (wrap, tgt.has_win) {
+            (true, false) => Self::pal_bitmap_kernel::<true, false, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, 0,
+                4, 2, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (true, true) => Self::pal_bitmap_kernel::<true, true, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, 0,
+                4, 2, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, false) => Self::pal_bitmap_kernel::<false, false, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, 0,
+                4, 2, slots, pal, tgt, wmask, line, state, pair,
+            ),
+            (false, true) => Self::pal_bitmap_kernel::<false, true, true>(
+                lo, hi, rx, ry, pa, pc, w_mask, h_mask, w_shift, 0,
+                4, 2, slots, pal, tgt, wmask, line, state, pair,
+            ),
+        };
+        if touched { *all_open = false; }
     }
 }
 
@@ -1757,5 +3153,281 @@ mod tests {
         mmu.arm9_io[2] = 0x02;
         ppu.render_scanline(0, &mmu, &mut fb);
         assert_eq!(fb[192 * 256], 0x7C1F);
+    }
+
+    #[test]
+    fn packed_rgb555_blend_math_is_bit_exact_exhaustive() {
+        let ref_brighten = |c: u16, f: u32| -> u16 {
+            let ch = |v: u32| v + (31 - v) * f / 16;
+            (ch(c as u32 & 31) | (ch((c as u32 >> 5) & 31) << 5) | (ch((c as u32 >> 10) & 31) << 10))
+                as u16
+        };
+        let ref_darken = |c: u16, f: u32| -> u16 {
+            let ch = |v: u32| v - v * f / 16;
+            (ch(c as u32 & 31) | (ch((c as u32 >> 5) & 31) << 5) | (ch((c as u32 >> 10) & 31) << 10))
+                as u16
+        };
+        let ref_alpha = |t: u16, u: u16, eva: u32, evb: u32| -> u16 {
+            let ch = |a: u32, b: u32| ((a * eva + b * evb) / 16).min(31);
+            (ch(t as u32 & 31, u as u32 & 31)
+                | (ch((t as u32 >> 5) & 31, (u as u32 >> 5) & 31) << 5)
+                | (ch((t as u32 >> 10) & 31, (u as u32 >> 10) & 31) << 10)) as u16
+        };
+        let ref_alpha31 = |t: u16, u: u16, a: u32, b: u32| -> u16 {
+            let ch = |x: u32, y: u32| ((x * a + y * b) / 31).min(31);
+            (ch(t as u32 & 31, u as u32 & 31)
+                | (ch((t as u32 >> 5) & 31, (u as u32 >> 5) & 31) << 5)
+                | (ch((t as u32 >> 10) & 31, (u as u32 >> 10) & 31) << 10)) as u16
+        };
+
+        for f in 0..=16u32 {
+            for r in (0..32u16).step_by(3) {
+                for g in [0u16, 1, 7, 15, 16, 30, 31] {
+                    for b in [0u16, 1, 13, 25, 31] {
+                        let c = r | (g << 5) | (b << 10);
+                        assert_eq!(NdsPpu::brighten(c, f), ref_brighten(c, f));
+                        assert_eq!(NdsPpu::darken(c, f), ref_darken(c, f));
+                    }
+                }
+            }
+        }
+        for eva in 0..=16u32 {
+            for evb in 0..=16u32 {
+                for t in [0u16, 0x001F, 0x03E0, 0x7C00, 0x5294, 0x7FFF] {
+                    for u in [0u16, 0x0001, 0x03FF, 0x7C1F, 0x294A, 0x7FFF] {
+                        assert_eq!(NdsPpu::alpha_blend(t, u, eva, evb), ref_alpha(t, u, eva, evb));
+                    }
+                }
+            }
+        }
+        for a in 0..=31u32 {
+            let b = 31 - a;
+            for t in [0u16, 0x0001, 0x001F, 0x03E0, 0x7C00, 0x4E73, 0x7FFF] {
+                for u in [0u16, 0x0001, 0x001F, 0x03FF, 0x7C1F, 0x35AD, 0x7FFF] {
+                    assert_eq!(
+                        NdsPpu::alpha_blend_31_unit(t, u, a, b),
+                        ref_alpha31(t, u, a, b)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_affine_axis_matches_brute_force() {
+        for limit in [8i32, 16, 64, 128, 256] {
+            for lo in [0i32, 5] {
+                for hi in [12i32, 32, 128] {
+                    if lo >= hi {
+                        continue;
+                    }
+                    for dx in [-600i32, -256, -1, 0, 1, 137, 256, 700] {
+                        for rx0 in [-2000i32, -257, -1, 0, 128, (limit << 8) - 1, limit << 8, (limit << 8) + 500] {
+                            let mut expected: Option<(i32, i32)> = None;
+                            for x in lo..hi {
+                                let v = (rx0 + dx * (x - lo)) >> 8;
+                                if v >= 0 && v < limit {
+                                    expected = Some(match expected {
+                                        None => (x, x + 1),
+                                        Some((a, _)) => (a, x + 1),
+                                    });
+                                }
+                            }
+                            assert_eq!(
+                                clip_affine_axis(lo, hi, rx0, dx, limit),
+                                expected,
+                                "limit={limit} lo={lo} hi={hi} rx0={rx0} dx={dx}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oam_y_ranges_match_wrap_modulo_256() {
+        for y0 in (0..=255u8).step_by(3) {
+            for ah in [8u8, 16, 32, 64, 128] {
+                let (a0, a1, b0, b1) = obj_y_ranges(y0, ah);
+                let mut got = [false; 192];
+                for y in a0..a1 { got[y] = true; }
+                for y in b0..b1 {
+                    assert!(!got[y], "overlapping ranges for y0={y0} ah={ah}");
+                    got[y] = true;
+                }
+                for y in 0..192u32 {
+                    let exp = y.wrapping_sub(u32::from(y0)) & 0xFF < u32::from(ah);
+                    assert_eq!(got[y as usize], exp, "y0={y0} ah={ah} y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_open_prio_matches_per_lane_decrement() {
+        let mut line = ObjLine::empty();
+        let mut ref_open = [256u16; 4];
+        for x in 0..256usize {
+            let seq: &[u8] = match x % 4 {
+                0 => &[3, 1, 0],
+                1 => &[2, 0],
+                2 => &[3, 2, 1],
+                _ => &[0],
+            };
+            for &p in seq {
+                if p < line.prio[x] {
+                    let old = line.prio[x].min(4) as usize;
+                    for cnt in &mut ref_open[p as usize..old] {
+                        *cnt -= 1;
+                    }
+                    line.record_px(x, 0x1234, p);
+                    for k in 0..4u8 {
+                        let got = (line.open_prio >> (u32::from(k) << 4)) & 0xFFFF;
+                        assert_eq!(got as u16, ref_open[k as usize]);
+                        assert_eq!(line.is_prio_full(k), ref_open[k as usize] == 0);
+                    }
+                }
+            }
+        }
+        assert!(!line.is_prio0_full());
+        assert_eq!(line.open_prio & 0xFFFF, 64);
+        assert!(line.is_prio_full(1));
+        assert!(line.is_prio_full(2));
+        assert!(line.is_prio_full(3));
+    }
+
+    #[test]
+    fn top_down_blend_handles_backdrop_semi_obj_and_3d_alpha() {
+        let mut mmu = NdsMmu::new();
+        mmu.arm9_io[0] = 0x08; // BG0 = 3D
+        mmu.arm9_io[1] = 0x13; // BG0 + BG1 + OBJ
+        mmu.arm9_io[2] = 0x01;
+        mmu.arm9_io[0x305] = 0x80;
+        mmu.palette_ram[0..2].copy_from_slice(&10u16.to_le_bytes());
+        mmu.palette_ram[2..4].copy_from_slice(&(20u16 << 5).to_le_bytes());
+        mmu.palette_ram[0x202..0x204].copy_from_slice(&(30u16 << 10).to_le_bytes());
+        mmu.vram.banks[0].control = 0x81;
+        mmu.vram.banks[0].data[32..36].fill(0x11);
+        mmu.vram.banks[0].data[0x4000..0x4002].copy_from_slice(&1u16.to_le_bytes());
+        mmu.vram.banks[5].control = 0x82;
+        mmu.vram.banks[5].data[32..64].fill(0x11);
+        mmu.arm9_io[8..10].copy_from_slice(&1u16.to_le_bytes());
+        mmu.arm9_io[10..12].copy_from_slice(&(2u16 | (8 << 8)).to_le_bytes());
+        mmu.oam[0..6].copy_from_slice(&[0, 0x04, 4, 0, 1, 0]);
+        mmu.arm9_io[0x50..0x52].copy_from_slice(&(0x3Fu16 | (1 << 6) | (0x22 << 8)).to_le_bytes());
+        mmu.arm9_io[0x52..0x54].copy_from_slice(&(8u16 | (4 << 8)).to_le_bytes());
+
+        for x in 2..6usize {
+            mmu.gx.engine.fb[x] = 0x8000 | 24;
+            mmu.gx.engine.fb_alpha[x] = 16;
+        }
+
+        let ppu = NdsPpu::new();
+        let mut fb = vec![0u16; 256 * 384];
+        ppu.render_scanline(0, &mmu, &mut fb);
+        assert_eq!(fb[0], 2 | (10 << 5));
+        assert_eq!(fb[2], 12 | (9 << 5));
+        assert_eq!(fb[4], 30 << 10);
+        assert_eq!(fb[10], 2 | (15 << 10));
+        assert_eq!(fb[20], 7);
+    }
+
+    #[test]
+    fn heavy_mode5_mode2_128_sprites_win_blend_cached_matches_direct() {
+        let mut mmu = NdsMmu::new();
+        mmu.arm9_io[0x305] = 0x80;
+        mmu.write_byte_arm9(0x0400_0240, 0x81);
+        mmu.write_byte_arm9(0x0400_0241, 0x89);
+        mmu.write_byte_arm9(0x0400_0242, 0x84);
+        mmu.write_byte_arm9(0x0400_0243, 0x84);
+        mmu.write_byte_arm9(0x0400_0244, 0x82);
+        for i in 0..256usize {
+            let c = (((i * 3) & 31) | (((i * 5) & 31) << 5) | (((i * 7) & 31) << 10)) as u16;
+            mmu.palette_ram[i * 2..i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+            mmu.palette_ram[0x200 + i * 2..0x200 + i * 2 + 2].copy_from_slice(&(c ^ 0x2525).to_le_bytes());
+            mmu.palette_ram[0x400 + i * 2..0x400 + i * 2 + 2].copy_from_slice(&(c ^ 0x1234).to_le_bytes());
+            mmu.palette_ram[0x600 + i * 2..0x600 + i * 2 + 2].copy_from_slice(&(c ^ 0x4321).to_le_bytes());
+        }
+        for b in [0usize, 2, 3, 4] {
+            for (i, d) in mmu.vram.banks[b].data.iter_mut().enumerate() {
+                let v = ((i * (17 + b * 4) + (i >> 5) * 13) & 0xFF) as u8;
+                *d = if v % 5 == 0 { 0 } else { v };
+            }
+        }
+        for i in (0..mmu.vram.banks[1].data.len()).step_by(2) {
+            let px = if (i / 2) % 7 == 0 { 0u16 } else { 0x8000 | ((i as u16) & 0x7FFF) };
+            mmu.vram.banks[1].data[i..i + 2].copy_from_slice(&px.to_le_bytes());
+        }
+        mmu.arm9_io[0..4].copy_from_slice(&(5u32 | (1 << 16) | (0xF << 8) | (1 << 12) | (7 << 13) | 0x10).to_le_bytes());
+        mmu.arm9_io[8..10].copy_from_slice(&(3u16 | (8 << 8)).to_le_bytes());
+        mmu.arm9_io[10..12].copy_from_slice(&(2u16 | (10 << 8) | 0x80).to_le_bytes());
+        mmu.arm9_io[12..14].copy_from_slice(&(1u16 | (8 << 8) | 0x84 | (1 << 14) | (1 << 13)).to_le_bytes());
+        mmu.arm9_io[14..16].copy_from_slice(&(0u16 | (12 << 8) | (1 << 14) | (1 << 13)).to_le_bytes());
+        mmu.arm9_io[0x1000..0x1004].copy_from_slice(&(2u32 | (1 << 16) | (0xF << 8) | (1 << 12) | (3 << 13) | 0x10).to_le_bytes());
+        mmu.arm9_io[0x1008..0x100A].copy_from_slice(&(3u16 | (8 << 8)).to_le_bytes());
+        mmu.arm9_io[0x100A..0x100C].copy_from_slice(&(2u16 | (10 << 8) | 0x80).to_le_bytes());
+        mmu.arm9_io[0x100C..0x100E].copy_from_slice(&(1u16 | (12 << 8) | (1 << 14) | (1 << 13)).to_le_bytes());
+        mmu.arm9_io[0x100E..0x1010].copy_from_slice(&(0u16 | (14 << 8) | (1 << 14)).to_le_bytes());
+        for base in [0x20usize, 0x30, 0x1020, 0x1030] {
+            mmu.arm9_io[base..base + 2].copy_from_slice(&0x00D0u16.to_le_bytes());
+            mmu.arm9_io[base + 2..base + 4].copy_from_slice(&0x0050u16.to_le_bytes());
+            mmu.arm9_io[base + 4..base + 6].copy_from_slice(&((-0x0050i16) as u16).to_le_bytes());
+            mmu.arm9_io[base + 6..base + 8].copy_from_slice(&0x00D0u16.to_le_bytes());
+        }
+        for io in [0usize, 0x1000] {
+            mmu.arm9_io[io + 0x40..io + 0x42].copy_from_slice(&((20u16 << 8) | 220).to_le_bytes());
+            mmu.arm9_io[io + 0x42..io + 0x44].copy_from_slice(&((180u16 << 8) | 60).to_le_bytes());
+            mmu.arm9_io[io + 0x44..io + 0x46].copy_from_slice(&((10u16 << 8) | 180).to_le_bytes());
+            mmu.arm9_io[io + 0x46..io + 0x48].copy_from_slice(&((30u16 << 8) | 160).to_le_bytes());
+            mmu.arm9_io[io + 0x48..io + 0x4A].copy_from_slice(&0x3F3Fu16.to_le_bytes());
+            mmu.arm9_io[io + 0x4A..io + 0x4C].copy_from_slice(&0x3E2Fu16.to_le_bytes());
+        }
+        mmu.arm9_io[0x50..0x52].copy_from_slice(&(0x3F1Fu16 | (1 << 6)).to_le_bytes());
+        mmu.arm9_io[0x52..0x54].copy_from_slice(&(9u16 | (7 << 8)).to_le_bytes());
+        mmu.arm9_io[0x1050..0x1052].copy_from_slice(&(0x3F1Fu16 | (2 << 6)).to_le_bytes());
+        mmu.arm9_io[0x1054] = 6;
+        for eng in 0..2usize {
+            let base = eng * 0x400;
+            for g in 0..32usize {
+                let ga = base + g * 32;
+                mmu.oam[ga + 6..ga + 8].copy_from_slice(&(0x00C0u16 + (g as u16) * 4).to_le_bytes());
+                mmu.oam[ga + 14..ga + 16].copy_from_slice(&(((g as i16 - 16) * 5) as u16).to_le_bytes());
+                mmu.oam[ga + 22..ga + 24].copy_from_slice(&((-(g as i16 - 16) * 5) as u16).to_le_bytes());
+                mmu.oam[ga + 30..ga + 32].copy_from_slice(&(0x00D0u16 + (g as u16) * 3).to_le_bytes());
+            }
+            for i in 0..128usize {
+                let mode = if i % 17 == 0 { 2u16 } else if i % 11 == 0 { 1 } else if i % 23 == 0 { 3 } else { 0 };
+                let aff = i % 3 == 0;
+                let mut a0 = ((i * 11) % 180) as u16 | (mode << 10);
+                if aff { a0 |= 0x100 | if i % 2 == 0 { 0x200 } else { 0 }; }
+                if mode != 3 && i % 4 == 0 { a0 |= 0x2000; }
+                let mut a1 = ((i * 29) % 240) as u16 | (((i % 3) as u16) << 14);
+                if aff { a1 |= ((i % 32) as u16) << 9; } else { a1 |= ((i % 4) as u16) << 12; }
+                let a2 = ((i * 7) % 128) as u16 | (((i % 4) as u16) << 10) | (((i % 16) as u16) << 12);
+                let at = base + i * 8;
+                mmu.oam[at..at + 2].copy_from_slice(&a0.to_le_bytes());
+                mmu.oam[at + 2..at + 4].copy_from_slice(&a1.to_le_bytes());
+                mmu.oam[at + 4..at + 6].copy_from_slice(&a2.to_le_bytes());
+            }
+        }
+        mmu.oam_version = mmu.oam_version.wrapping_add(1);
+
+        let mut ppu = NdsPpu::new();
+        let mut fb_cached = vec![0u16; 256 * 384];
+        let mut fb_direct = vec![0u16; 256 * 384];
+        for ly in 0..192u16 {
+            ppu.render_scanline_cached(ly, &mmu, &mut fb_cached);
+            ppu.render_scanline(ly, &mmu, &mut fb_direct);
+        }
+        assert_eq!(fb_cached, fb_direct);
+        mmu.arm9_io[0x305] = 0x00;
+        ppu.render_scanline_cached(96, &mmu, &mut fb_cached);
+        ppu.render_scanline(96, &mmu, &mut fb_direct);
+        assert_eq!(fb_cached[96 * 256..97 * 256], fb_direct[96 * 256..97 * 256]);
+        assert_eq!(
+            fb_cached[(192 + 96) * 256..(192 + 97) * 256],
+            fb_direct[(192 + 96) * 256..(192 + 97) * 256]
+        );
     }
 }
