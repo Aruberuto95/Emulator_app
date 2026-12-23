@@ -22,15 +22,14 @@
 
 use crate::jit::a64::{A64Emitter, Cond, Reg};
 use crate::jit::compile::{
-    decode_body, hist_for, ArmCond, BlockTransfer, Clz, Compiled, CompiledExit, DataProcImm,
-    DirectBranch, DispatchPlan, EarlyExit, EmitCfg, Exchange, FlagMode, HalfKind, HalfOffset,
-    HalfTransfer, Instr, LinkSlots, Mrs, Msr, MsrOperand, Multiply, Operand2, Shift, ShiftOp,
-    SingleTransfer, TransferOffset, CTX_ARM7_WRAM, CTX_BUDGET, CTX_CLASS_HITS, CTX_CODE_PAGES,
-    CTX_CPSR, CTX_CYCLES, CTX_DTCM, CTX_DTCM_BASE, CTX_DTCM_SIZE, CTX_EXEC_LR, CTX_EXIT_IDX,
-    CTX_EXTRA_CYCLES, CTX_GPR, CTX_ITCM, CTX_ITCM_BASE, CTX_ITCM_SIZE, CTX_LAST_EXIT,
-    CTX_MAIN_RAM, CTX_MMU, CTX_PC_MODIFIED, CTX_RETIRED, CTX_SHARED_WRAM_MASK,
-    CTX_SHARED_WRAM_PAGE_BASE, CTX_SHARED_WRAM_WIN, CTX_STOP, CTX_WORDS, READ_IRQ_EXIT_BASE,
-    DoubleTransfer, DspKind, DspOp,
+    decode_body, hist_for, ArmCond, BlockTransfer, Clz, Compiled, CompiledExit, DataProcImm, DirectBranch, DispatchPlan, DoubleTransfer, DspKind, DspOp, EarlyExit, EmitCfg,
+    Exchange, FlagMode, HalfKind, HalfOffset, HalfTransfer, Instr, LinkSlots, Mrs, Msr,
+    MsrOperand, Multiply, Operand2, Shift, ShiftOp, SingleTransfer, TransferOffset, CTX_ARM7_IO,
+    CTX_ARM7_WRAM, CTX_ARM9_IO, CTX_BUDGET, CTX_CLASS_HITS, CTX_CODE_PAGES, CTX_CPSR, CTX_CYCLES,
+    CTX_DTCM, CTX_DTCM_BASE, CTX_DTCM_SIZE, CTX_EXEC_LR, CTX_EXIT_IDX, CTX_EXTRA_CYCLES, CTX_GPR,
+    CTX_ITCM, CTX_ITCM_BASE, CTX_ITCM_SIZE, CTX_LAST_EXIT, CTX_MAIN_RAM, CTX_MMU, CTX_PC_MODIFIED,
+    CTX_RETIRED, CTX_SHARED_WRAM_MASK, CTX_SHARED_WRAM_PAGE_BASE, CTX_SHARED_WRAM_WIN, CTX_STOP,
+    CTX_WORDS, EARLY_EXIT_SLOTS, MAX_EARLY_EXITS, READ_IRQ_EXIT_BASE,
 };
 use crate::jit::exec_mem::thunks;
 use crate::nds::mmu::{CODE_PAGES_ITCM, CODE_PAGES_MAIN, CODE_PAGE_BITS};
@@ -215,6 +214,7 @@ struct RegCache {
     guest: [u8; 8],
     loaded: u8,
     dirty: u8,
+    spill_off: i32,
 }
 
 impl RegCache {
@@ -250,7 +250,25 @@ impl RegCache {
             map[g] = slot as i8;
             guest[slot] = g as u8;
         }
-        Self { map, guest, loaded: 0, dirty: 0 }
+        Self { map, guest, loaded: 0, dirty: 0, spill_off: 96 }
+    }
+
+    #[inline]
+    fn uses_pair(&self, pair: usize) -> bool {
+        let lo = (pair * 2) as i8;
+        let hi = lo + 1;
+        self.map.iter().any(|&s| s == lo || s == hi)
+    }
+
+    #[inline]
+    fn cached_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (r, &s) in self.map.iter().enumerate() {
+            if s >= 0 {
+                mask |= 1u16 << r;
+            }
+        }
+        mask
     }
 
     #[inline]
@@ -372,20 +390,20 @@ impl RegCache {
         let p0 = (self.loaded & ((1 << 4) | (1 << 5))) != 0;
         let p1 = (self.loaded & ((1 << 6) | (1 << 7))) != 0;
         if p0 {
-            e.stp_64_off(Reg::R4, Reg::R5, Reg::SpZr, 96);
+            e.stp_64_off(Reg::R4, Reg::R5, Reg::SpZr, self.spill_off);
         }
         if p1 {
-            e.stp_64_off(Reg::R6, Reg::R7, Reg::SpZr, 112);
+            e.stp_64_off(Reg::R6, Reg::R7, Reg::SpZr, self.spill_off + 16);
         }
         (p0, p1)
     }
 
     fn restore_caller_saved(&self, e: &mut A64Emitter, saved: (bool, bool)) {
         if saved.1 {
-            e.ldp_64_off(Reg::R6, Reg::R7, Reg::SpZr, 112);
+            e.ldp_64_off(Reg::R6, Reg::R7, Reg::SpZr, self.spill_off + 16);
         }
         if saved.0 {
-            e.ldp_64_off(Reg::R4, Reg::R5, Reg::SpZr, 96);
+            e.ldp_64_off(Reg::R4, Reg::R5, Reg::SpZr, self.spill_off);
         }
     }
 }
@@ -502,6 +520,16 @@ impl FlagTracker {
     }
 }
 
+/// Target of a non-linking direct ARM/Thumb branch when `op` is one.
+#[inline]
+fn direct_branch_target_no_link(op: &Instr, pc: u32) -> Option<u32> {
+    match *op {
+        Instr::Branch(b) if !b.link => Some(pc.wrapping_add((b.offset << 2) as u32)),
+        Instr::TBranch(t) => Some((pc as i32).wrapping_add(t.delta) as u32),
+        _ => None,
+    }
+}
+
 /// Compile a scanned guest trace into AAPCS64 machine code.
 pub fn compile_with(
     body: &[(u32, u32)],
@@ -524,14 +552,51 @@ pub fn compile_with(
 
     let flags_live_after = compute_flags_live_after(&decoded);
     let mut rc = RegCache::for_block(&decoded, cfg.armv5);
+    let frame = if link.is_some() {
+        FrameLayout::FULL
+    } else {
+        FrameLayout::minimal(&decoded, &rc)
+    };
+    rc.spill_off = frame.spill_off;
     let mut ft = FlagTracker::new();
 
+    // Direct self-loop back-edge when provably side-effect-free (no store, no MSR,
+    // and no ARM9 word read that could trigger a Gamecard IRQ).
+    let has_store_or_msr = decoded.iter().any(|op| {
+        matches!(op, Instr::Msr(_))
+            || matches!(op, Instr::Transfer(t) if !t.load)
+            || matches!(op, Instr::Half(h) if !h.load)
+            || matches!(op, Instr::Block(b) if !b.load)
+            || matches!(op, Instr::Double(d) if !d.load)
+            || (cfg.armv5 && op.reads_word_memory())
+    });
+    let can_self_loop = link.is_some() && !has_store_or_msr;
+    let has_self_loop = can_self_loop
+        && decoded
+            .iter()
+            .enumerate()
+            .any(|(i, op)| direct_branch_target_no_link(op, addrs[i].wrapping_add(lead)) == Some(start));
+    let last_op = decoded.last().copied();
+    let defer_terminal_state = has_self_loop
+        && (matches!(last_op, Some(Instr::Branch(b)) if !b.link)
+            || matches!(last_op, Some(Instr::TBranch(_))));
+    let last_exec_pc = addrs[decoded.len() - 1].wrapping_add(lead);
+
     let mut e = A64Emitter::new();
-    emit_prologue(&mut e, cfg);
+    emit_prologue(&mut e, cfg, &frame);
     let body_entry = e.len();
+    // Preload all cached registers once on entry to a self-looping block so the
+    // back-edge jumps straight to `loop_entry` with zero reloads or spills.
+    let loop_entry = if has_self_loop {
+        rc.preload_mask(&mut e, rc.cached_mask());
+        e.len()
+    } else {
+        body_entry
+    };
 
     let mut unconditional_hist = [0u64; 6];
-    let mut early_exit: Option<EarlyExit> = None;
+    let mut early_exits: [Option<EarlyExit>; MAX_EARLY_EXITS] = [None; MAX_EARLY_EXITS];
+    let mut early_count = 0usize;
     let mut exits: Vec<CompiledExit> = Vec::new();
     let mut cycles = 0u32;
     let mut worst_extra = 0u32;
@@ -540,12 +605,12 @@ pub fn compile_with(
         let terminal = i + 1 == decoded.len();
         let read_irq_exit = cfg.armv5 && op.reads_word_memory() && !terminal;
         let live_after = flags_live_after[i];
-        if terminal || read_irq_exit {
+        if (terminal && !defer_terminal_state) || read_irq_exit {
             if cfg.armv5 {
                 rc.read_to(&mut e, T0, 14, addrs[i].wrapping_add(lead));
                 e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
             }
-            if terminal {
+            if terminal && !defer_terminal_state {
                 store_imm32(&mut e, GPR_BASE, 15 * 4, final_pc);
             }
         }
@@ -562,6 +627,7 @@ pub fn compile_with(
                 op,
                 pc,
                 terminal,
+                link.is_some(),
                 cfg,
                 read_irq_exit,
                 live_after,
@@ -579,7 +645,7 @@ pub fn compile_with(
                 Instr::TBranch(t) => Some((pc as i32).wrapping_add(t.delta) as u32),
                 _ => None,
             };
-            let early = !terminal && taken_target.is_some();
+            let early = !terminal && taken_target.is_some() && early_count < MAX_EARLY_EXITS;
             // For conditional non-branch ops, materialize flags to CPSR before the
             // branch if the conditional op itself could modify flags or touch memory.
             let flush_before_cond = !early && !matches!(op, Instr::Branch(_) | Instr::TBranch(_));
@@ -594,17 +660,25 @@ pub fn compile_with(
                 inc_ctx_u32(&mut e, CTX_EXTRA_CYCLES as u32, op.cycles() - 1);
             }
             if early {
+                let slot_idx = EARLY_EXIT_SLOTS[early_count];
+                early_exits[early_count] = Some(EarlyExit { cycles, last_addr: addrs[i] });
+                early_count += 1;
+                let saved_dirty = rc.dirty;
+                let self_target =
+                    if has_self_loop && direct_branch_target_no_link(op, pc) == Some(start) {
+                        Some(loop_entry)
+                    } else {
+                        None
+                    };
                 ft.flush_snapshot(&mut e);
-                emit_branch_taken_exit(&mut e, &mut rc, op, pc);
-                rc.flush_dirty_snapshot(&mut e);
-                early_exit = Some(EarlyExit { cycles, last_addr: addrs[i] });
-                let hist = hist_for(thumb, &unconditional_hist);
-                match link {
-                    Some(slots) => exits.push(emit_linked_exit(
+                if self_target.is_some() {
+                    let hist = hist_for(thumb, &unconditional_hist);
+                    let slots = link.expect("self-loop requires linking");
+                    exits.push(emit_linked_exit(
                         &mut e,
                         slots,
                         ExitShape {
-                            index: 1,
+                            index: slot_idx,
                             target: taken_target,
                             sets_pc: true,
                             cycles,
@@ -612,19 +686,49 @@ pub fn compile_with(
                             start,
                         },
                         &hist,
-                        None,
-                    )),
-                    None => emit_epilogue(&mut e, cycles, i + 1, &hist),
+                        self_target,
+                        ExitDeferred { rc: Some(&rc), pc: taken_target, exec_lr_pc: None },
+                        &frame,
+                    ));
+                } else {
+                    emit_branch_taken_exit(&mut e, &mut rc, op, pc, link.is_some());
+                    rc.flush_dirty_snapshot(&mut e);
+                    let hist = hist_for(thumb, &unconditional_hist);
+                    match link {
+                        Some(slots) => exits.push(emit_linked_exit(
+                            &mut e,
+                            slots,
+                            ExitShape {
+                                index: slot_idx,
+                                target: taken_target,
+                                sets_pc: true,
+                                cycles,
+                                retired: i + 1,
+                                start,
+                            },
+                            &hist,
+                            None,
+                            ExitDeferred::NONE,
+                            &frame,
+                        )),
+                        None => emit_epilogue(&mut e, cycles, i + 1, &hist, &frame),
+                    }
                 }
+                // Fall-through did not execute a conditional BL's link write.
+                rc.dirty = saved_dirty;
             } else {
                 let mut inner_ft = FlagTracker::new();
+                let is_term_self_loop = terminal
+                    && has_self_loop
+                    && direct_branch_target_no_link(op, pc) == Some(start);
                 fast_read_bypass = emit_instr(
                     &mut e,
                     &mut rc,
                     &mut inner_ft,
                     op,
                     pc,
-                    terminal,
+                    terminal && !is_term_self_loop,
+                    link.is_some(),
                     cfg,
                     read_irq_exit,
                     live_after,
@@ -632,7 +736,27 @@ pub fn compile_with(
                 inner_ft.flush(&mut e);
                 if let (true, Some(slots), Some(target)) = (terminal, link, taken_target) {
                     ft.flush_snapshot(&mut e);
-                    rc.flush_dirty_snapshot(&mut e);
+                    let (self_target, deferred) = if is_term_self_loop {
+                        (
+                            Some(loop_entry),
+                            ExitDeferred {
+                                rc: Some(&rc),
+                                pc: Some(target),
+                                exec_lr_pc: cfg.armv5.then_some(last_exec_pc),
+                            },
+                        )
+                    } else {
+                        rc.flush_dirty_snapshot(&mut e);
+                        (
+                            None,
+                            ExitDeferred {
+                                rc: None,
+                                pc: defer_terminal_state.then_some(target),
+                                exec_lr_pc: (defer_terminal_state && cfg.armv5)
+                                    .then_some(last_exec_pc),
+                            },
+                        )
+                    };
                     exits.push(emit_linked_exit(
                         &mut e,
                         slots,
@@ -645,10 +769,10 @@ pub fn compile_with(
                             start,
                         },
                         &hist_for(thumb, &unconditional_hist),
-                        None,
+                        self_target,
+                        deferred,
+                        &frame,
                     ));
-                } else if !flush_before_cond && (matches!(op, Instr::Branch(_) | Instr::TBranch(_))) {
-                    // Taken path already exited or was non-branch; keep fall-through ft intact.
                 }
                 if write_mask != 0 {
                     rc.mark_dirty_mask(write_mask);
@@ -680,11 +804,13 @@ pub fn compile_with(
                         },
                         &hist,
                         None,
+                        ExitDeferred::NONE,
+                        &frame,
                     );
                 }
                 None => {
                     store_imm32(&mut e, CTX, CTX_EXIT_IDX as u32, u32::from(index));
-                    emit_epilogue(&mut e, cycles, i + 1, &hist);
+                    emit_epilogue(&mut e, cycles, i + 1, &hist, &frame);
                 }
             }
             e.patch_cb(no_irq);
@@ -696,7 +822,6 @@ pub fn compile_with(
 
     let fall_through = addrs[decoded.len() - 1].wrapping_add(step);
     let full = decoded.len() == body.len();
-    let last_op = decoded.last().copied();
     let main_target = match last_op {
         Some(Instr::Branch(b)) if b.cond == ArmCond::ALWAYS => {
             Some(addrs[decoded.len() - 1].wrapping_add(lead).wrapping_add((b.offset << 2) as u32))
@@ -719,25 +844,32 @@ pub fn compile_with(
     let main_dispatch = last_op.is_some_and(|op| op.is_runtime_branch());
     let main_hist = hist_for(thumb, &unconditional_hist);
 
-    // Flush deferred flags & dirty cached registers before leaving/chaining.
+    // Flush deferred flags before leaving/chaining. For a direct unconditional
+    // self-loop back-edge, keep cached guest registers live in host registers
+    // and flush them only on the `budget_spent` exit path.
     ft.flush(&mut e);
-    rc.flush_dirty_snapshot(&mut e);
 
-    // Direct self-loop back-edge when provably side-effect-free (no store, no MSR,
-    // and no ARM9 word read that could trigger a Gamecard IRQ).
-    let has_store_or_msr = decoded.iter().any(|op| {
-        matches!(op, Instr::Msr(_))
-            || matches!(op, Instr::Transfer(t) if !t.load)
-            || matches!(op, Instr::Half(h) if !h.load)
-            || matches!(op, Instr::Block(b) if !b.load)
-            || matches!(op, Instr::Double(d) if !d.load)
-            || (cfg.armv5 && op.reads_word_memory())
-    });
-    let self_loop_target = if link.is_some() && main_target == Some(start) && !has_store_or_msr {
-        Some(body_entry)
+    let main_self_loop_target = if has_self_loop
+        && main_target == Some(start)
+        && last_op.is_some_and(|op| direct_branch_target_no_link(&op, last_exec_pc) == Some(start))
+    {
+        Some(loop_entry)
     } else {
         None
     };
+
+    if main_self_loop_target.is_none() {
+        rc.flush_dirty_snapshot(&mut e);
+        if defer_terminal_state {
+            if cfg.armv5 {
+                rc.read_to(&mut e, T0, 14, last_exec_pc);
+                e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
+            }
+            if !main_sets_pc {
+                store_imm32(&mut e, GPR_BASE, 15 * 4, final_pc);
+            }
+        }
+    }
 
     if let Some(slots) = link {
         let shape = ExitShape {
@@ -749,13 +881,22 @@ pub fn compile_with(
             start,
         };
         let exit = if let (true, Some(plan)) = (main_dispatch, dispatch) {
-            emit_dispatch_exit(&mut e, plan, shape, &main_hist)
+            emit_dispatch_exit(&mut e, plan, shape, &main_hist, &frame)
         } else {
-            emit_linked_exit(&mut e, slots, shape, &main_hist, self_loop_target)
+            let deferred = if main_self_loop_target.is_some() {
+                ExitDeferred {
+                    rc: Some(&rc),
+                    pc: defer_terminal_state.then_some(start),
+                    exec_lr_pc: (defer_terminal_state && cfg.armv5).then_some(last_exec_pc),
+                }
+            } else {
+                ExitDeferred::NONE
+            };
+            emit_linked_exit(&mut e, slots, shape, &main_hist, main_self_loop_target, deferred, &frame)
         };
         exits.push(exit);
     } else {
-        emit_epilogue(&mut e, cycles, decoded.len(), &main_hist);
+        emit_epilogue(&mut e, cycles, decoded.len(), &main_hist, &frame);
     }
 
     Some(Compiled {
@@ -765,7 +906,7 @@ pub fn compile_with(
         worst_cycles: cycles.saturating_add(worst_extra),
         unconditional_hist,
         thumb,
-        early_exit,
+        early_exits,
         body_entry,
         exits,
     })
@@ -774,6 +915,111 @@ pub fn compile_with(
 // ---------------------------------------------------------------------------
 // Prologue / Epilogue / Linking / Dispatch
 // ---------------------------------------------------------------------------
+
+/// Callee-saved host register frame for one compiled block.
+///
+/// Linked blocks share [`Self::FULL`] so any block's exit can jump directly to
+/// any other block's `body_entry`. Unlinked blocks (including all ARM7 blocks)
+/// save/restore and load only the registers actually touched by the body.
+struct FrameLayout {
+    pairs: [(Reg, Reg); 6],
+    pair_count: usize,
+    frame_size: i32,
+    spill_off: i32,
+    need_main_ram: bool,
+    need_code_pages: bool,
+    need_fast_aux: bool,
+}
+
+impl FrameLayout {
+    const FULL: Self = Self {
+        pairs: [
+            (Reg::Fp, Reg::Lr),
+            (CTX, GPR_BASE),
+            (CPSR, MAIN_RAM),
+            (CODE_PAGES, FAST_AUX),
+            (Reg::R25, Reg::R26),
+            (Reg::R27, Reg::R28),
+        ],
+        pair_count: 6,
+        frame_size: 128,
+        spill_off: 96,
+        need_main_ram: true,
+        need_code_pages: true,
+        need_fast_aux: true,
+    };
+
+    fn minimal(decoded: &[Instr], rc: &RegCache) -> Self {
+        let mut need_mem = false;
+        let mut need_store = false;
+        let mut has_call = false;
+        for op in decoded {
+            match *op {
+                Instr::Transfer(t) => {
+                    need_mem = true;
+                    has_call = true;
+                    if !t.load { need_store = true; }
+                }
+                Instr::Half(h) => {
+                    need_mem = true;
+                    has_call = true;
+                    if !h.load { need_store = true; }
+                }
+                Instr::Double(d) => {
+                    need_mem = true;
+                    has_call = true;
+                    if !d.load { need_store = true; }
+                }
+                Instr::Block(b) => {
+                    need_mem = true;
+                    has_call = true;
+                    if !b.load { need_store = true; }
+                }
+                Instr::TPop { .. } => {
+                    need_mem = true;
+                    has_call = true;
+                }
+                Instr::Msr(_) => has_call = true,
+                Instr::Mrs(m) if m.spsr => has_call = true,
+                _ => {}
+            }
+        }
+        let mut pairs = [(Reg::SpZr, Reg::SpZr); 6];
+        let mut pair_count = 0usize;
+        if has_call {
+            pairs[pair_count] = (Reg::Fp, Reg::Lr);
+            pair_count += 1;
+        }
+        pairs[pair_count] = (CTX, GPR_BASE);
+        pair_count += 1;
+        pairs[pair_count] = (CPSR, MAIN_RAM);
+        pair_count += 1;
+        if need_mem {
+            pairs[pair_count] = (CODE_PAGES, FAST_AUX);
+            pair_count += 1;
+        }
+        if rc.uses_pair(0) {
+            pairs[pair_count] = (Reg::R25, Reg::R26);
+            pair_count += 1;
+        }
+        if rc.uses_pair(1) {
+            pairs[pair_count] = (Reg::R27, Reg::R28);
+            pair_count += 1;
+        }
+        let spill_off = (pair_count * 16) as i32;
+        let need_spill = has_call && (rc.uses_pair(2) || rc.uses_pair(3));
+        let frame_size = spill_off + if need_spill { 32 } else { 0 };
+        Self {
+            pairs,
+            pair_count,
+            frame_size,
+            spill_off,
+            need_main_ram: need_mem,
+            need_code_pages: need_store,
+            need_fast_aux: need_mem,
+        }
+    }
+}
 
 struct ExitShape {
     index: u8,
@@ -784,40 +1030,56 @@ struct ExitShape {
     start: u32,
 }
 
-fn emit_prologue(e: &mut A64Emitter, cfg: EmitCfg) {
-    // Save callee-saved registers (128 bytes, 16-byte aligned; 96..128 spills X4..X7 on cold thunks).
-    e.stp_64_pre(Reg::Fp, Reg::Lr, Reg::SpZr, -128);
-    e.stp_64_off(CTX, GPR_BASE, Reg::SpZr, 16);
-    e.stp_64_off(CPSR, MAIN_RAM, Reg::SpZr, 32);
-    e.stp_64_off(CODE_PAGES, FAST_AUX, Reg::SpZr, 48);
-    e.stp_64_off(Reg::R25, Reg::R26, Reg::SpZr, 64);
-    e.stp_64_off(Reg::R27, Reg::R28, Reg::SpZr, 80);
+/// Optional state writes deferred onto the cold `budget_spent` epilogue of a
+/// self-looping exit so the hot back-edge pays zero register spills or PC writes.
+struct ExitDeferred<'a> {
+    rc: Option<&'a RegCache>,
+    pc: Option<u32>,
+    exec_lr_pc: Option<u32>,
+}
+
+impl ExitDeferred<'_> {
+    const NONE: Self = Self { rc: None, pc: None, exec_lr_pc: None };
+}
+
+fn emit_prologue(e: &mut A64Emitter, cfg: EmitCfg, frame: &FrameLayout) {
+    let (r0, r1) = frame.pairs[0];
+    e.stp_64_pre(r0, r1, Reg::SpZr, -frame.frame_size);
+    for i in 1..frame.pair_count {
+        let (a, b) = frame.pairs[i];
+        e.stp_64_off(a, b, Reg::SpZr, (i * 16) as i32);
+    }
 
     // X0 = *mut JitContext.
     e.mov_rr_64(CTX, Reg::R0);
     e.ldr_uoff_64(GPR_BASE, CTX, CTX_GPR as u32);
     e.ldr_uoff_32(CPSR, CTX, CTX_CPSR as u32);
-    e.ldr_uoff_64(MAIN_RAM, CTX, CTX_MAIN_RAM as u32);
-    e.ldr_uoff_64(CODE_PAGES, CTX, CTX_CODE_PAGES as u32);
-    let aux_off = if cfg.armv5 { CTX_DTCM } else { CTX_ARM7_WRAM };
-    e.ldr_uoff_64(FAST_AUX, CTX, aux_off as u32);
+    if frame.need_main_ram {
+        e.ldr_uoff_64(MAIN_RAM, CTX, CTX_MAIN_RAM as u32);
+    }
+    if frame.need_code_pages {
+        e.ldr_uoff_64(CODE_PAGES, CTX, CTX_CODE_PAGES as u32);
+    }
+    if frame.need_fast_aux {
+        let aux_off = if cfg.armv5 { CTX_DTCM } else { CTX_ARM7_WRAM };
+        e.ldr_uoff_64(FAST_AUX, CTX, aux_off as u32);
+    }
 }
 
-fn emit_restore_and_ret(e: &mut A64Emitter) {
-    e.ldp_64_off(Reg::R27, Reg::R28, Reg::SpZr, 80);
-    e.ldp_64_off(Reg::R25, Reg::R26, Reg::SpZr, 64);
-    e.ldp_64_off(CODE_PAGES, FAST_AUX, Reg::SpZr, 48);
-    e.ldp_64_off(CPSR, MAIN_RAM, Reg::SpZr, 32);
-    e.ldp_64_off(CTX, GPR_BASE, Reg::SpZr, 16);
-    e.ldp_64_post(Reg::Fp, Reg::Lr, Reg::SpZr, 128);
+fn emit_restore_and_ret(e: &mut A64Emitter, frame: &FrameLayout) {
+    for i in (1..frame.pair_count).rev() {
+        let (a, b) = frame.pairs[i];
+        e.ldp_64_off(a, b, Reg::SpZr, (i * 16) as i32);
+    }
+    let (r0, r1) = frame.pairs[0];
+    e.ldp_64_post(r0, r1, Reg::SpZr, frame.frame_size);
     e.ret();
 }
 
-fn emit_bank_counters(e: &mut A64Emitter, static_cycles: u32, retired: usize, hist: &[u64; 6]) {
+/// Update `CTX_RETIRED` and `CTX_CYCLES`. Returns `true` when `T0` holds the
+/// updated `CTX_CYCLES` value so exits avoid a store-forwarding reload.
+fn emit_bank_counters(e: &mut A64Emitter, static_cycles: u32, retired: usize, hist: &[u64; 6]) -> bool {
     inc_ctx_u32(e, CTX_RETIRED as u32, retired as u32);
-    if static_cycles > 0 {
-        inc_ctx_u32(e, CTX_CYCLES as u32, static_cycles);
-    }
     #[cfg(test)]
     for (b, &n) in hist.iter().enumerate() {
         if n > 0 {
@@ -826,19 +1088,40 @@ fn emit_bank_counters(e: &mut A64Emitter, static_cycles: u32, retired: usize, hi
     }
     #[cfg(not(test))]
     let _ = hist;
+    if static_cycles > 0 {
+        e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+        if static_cycles < 4096 {
+            e.add_imm_32(T0, T0, static_cycles);
+        } else {
+            e.mov_imm32(T1, static_cycles);
+            e.add_reg_32(T0, T0, T1);
+        }
+        e.str_uoff_32(T0, CTX, CTX_CYCLES as u32);
+        true
+    } else {
+        false
+    }
 }
 
-fn emit_epilogue(e: &mut A64Emitter, static_cycles: u32, retired: usize, hist: &[u64; 6]) {
-    emit_bank_counters(e, static_cycles, retired, hist);
+fn emit_epilogue(
+    e: &mut A64Emitter,
+    static_cycles: u32,
+    retired: usize,
+    hist: &[u64; 6],
+    frame: &FrameLayout,
+) {
+    let cycles_in_t0 = emit_bank_counters(e, static_cycles, retired, hist);
     e.str_uoff_32(CPSR, CTX, CTX_CPSR as u32);
     // Return value W0 = cycles + extra_cycles.
-    e.ldr_uoff_32(Reg::R0, CTX, CTX_CYCLES as u32);
-    e.ldr_uoff_32(T0, CTX, CTX_EXTRA_CYCLES as u32);
-    e.add_reg_32(Reg::R0, Reg::R0, T0);
-    emit_restore_and_ret(e);
+    if !cycles_in_t0 {
+        e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+    }
+    e.ldr_uoff_32(T1, CTX, CTX_EXTRA_CYCLES as u32);
+    e.add_reg_32(Reg::R0, T0, T1);
+    emit_restore_and_ret(e, frame);
 }
 
-fn emit_exit_epilogue(e: &mut A64Emitter, shape: &ExitShape) -> usize {
+fn emit_exit_epilogue(e: &mut A64Emitter, shape: &ExitShape, frame: &FrameLayout) -> usize {
     let offset = e.len();
     store_imm32(e, CTX, CTX_LAST_EXIT as u32, shape.start);
     store_imm32(e, CTX, CTX_EXIT_IDX as u32, u32::from(shape.index));
@@ -849,8 +1132,32 @@ fn emit_exit_epilogue(e: &mut A64Emitter, shape: &ExitShape) -> usize {
     e.ldr_uoff_32(Reg::R0, CTX, CTX_CYCLES as u32);
     e.ldr_uoff_32(T0, CTX, CTX_EXTRA_CYCLES as u32);
     e.add_reg_32(Reg::R0, Reg::R0, T0);
-    emit_restore_and_ret(e);
+    emit_restore_and_ret(e, frame);
     offset
+}
+
+fn emit_deferred_exit_state(e: &mut A64Emitter, deferred: &ExitDeferred<'_>) {
+    if let Some(rc) = deferred.rc {
+        rc.flush_dirty_snapshot(e);
+    }
+    if let Some(exec_lr_pc) = deferred.exec_lr_pc {
+        if let Some(rc) = deferred.rc {
+            // Read R14 from live cache if present; otherwise GPR_BASE.
+            if let Some(host) = rc.host_of(14) {
+                e.str_uoff_32(host, CTX, CTX_EXEC_LR as u32);
+            } else {
+                e.ldr_uoff_32(T0, GPR_BASE, 14 * 4);
+                e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
+            }
+        } else {
+            e.ldr_uoff_32(T0, GPR_BASE, 14 * 4);
+            e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
+        }
+        let _ = exec_lr_pc;
+    }
+    if let Some(pc) = deferred.pc {
+        store_imm32(e, GPR_BASE, 15 * 4, pc);
+    }
 }
 
 fn emit_linked_exit(
@@ -859,13 +1166,18 @@ fn emit_linked_exit(
     shape: ExitShape,
     hist: &[u64; 6],
     self_loop_target: Option<usize>,
+    deferred: ExitDeferred<'_>,
+    frame: &FrameLayout,
 ) -> CompiledExit {
-    emit_bank_counters(e, shape.cycles, shape.retired, hist);
+    let cycles_in_t0 = emit_bank_counters(e, shape.cycles, shape.retired, hist);
     let epilogue_offset = if shape.target.is_none() {
-        emit_exit_epilogue(e, &shape)
+        emit_deferred_exit_state(e, &deferred);
+        emit_exit_epilogue(e, &shape, frame)
     } else {
         // Break chain if budget spent (and stop flag set unless provably side-effect-free self-loop).
-        e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+        if !cycles_in_t0 {
+            e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+        }
         e.ldr_uoff_32(T1, CTX, CTX_EXTRA_CYCLES as u32);
         e.add_reg_32(T0, T0, T1);
         e.ldr_uoff_32(T1, CTX, CTX_BUDGET as u32);
@@ -879,9 +1191,6 @@ fn emit_linked_exit(
             Some(e.cbnz_32_placeholder(T0))
         };
 
-        if shape.sets_pc {
-            e.str_uoff_32(Reg::SpZr, CTX, CTX_PC_MODIFIED as u32);
-        }
         if let Some(target_off) = self_loop_target {
             e.b_to(target_off);
         } else {
@@ -894,7 +1203,10 @@ fn emit_linked_exit(
         if let Some(s) = stopped {
             e.patch_cb(s);
         }
-        emit_exit_epilogue(e, &shape)
+        let off = e.len();
+        emit_deferred_exit_state(e, &deferred);
+        let _ = emit_exit_epilogue(e, &shape, frame);
+        off
     };
     CompiledExit {
         index: shape.index,
@@ -910,10 +1222,13 @@ fn emit_dispatch_exit(
     plan: &DispatchPlan,
     shape: ExitShape,
     hist: &[u64; 6],
+    frame: &FrameLayout,
 ) -> CompiledExit {
-    emit_bank_counters(e, shape.cycles, shape.retired, hist);
+    let cycles_in_t0 = emit_bank_counters(e, shape.cycles, shape.retired, hist);
 
-    e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+    if !cycles_in_t0 {
+        e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
+    }
     e.ldr_uoff_32(T1, CTX, CTX_EXTRA_CYCLES as u32);
     e.add_reg_32(T0, T0, T1);
     e.ldr_uoff_32(T1, CTX, CTX_BUDGET as u32);
@@ -951,7 +1266,7 @@ fn emit_dispatch_exit(
     e.patch_cb(stopped);
     e.patch_b_cond(tag_miss);
     e.patch_cb(empty);
-    let epilogue_offset = emit_exit_epilogue(e, &shape);
+    let epilogue_offset = emit_exit_epilogue(e, &shape, frame);
 
     CompiledExit {
         index: shape.index,
@@ -1031,6 +1346,7 @@ fn emit_instr(
     op: &Instr,
     pc: u32,
     terminal: bool,
+    linked: bool,
     cfg: EmitCfg,
     read_irq_exit: bool,
     live_after: u8,
@@ -1048,7 +1364,7 @@ fn emit_instr(
         Instr::Mul(m) => emit_mul(e, rc, ft, m, live_after),
         Instr::Clz(c) => emit_clz(e, rc, c),
         Instr::CopNop => {}
-        Instr::Branch(b) => emit_branch(e, rc, b, pc, terminal),
+        Instr::Branch(b) => emit_branch(e, rc, b, pc, terminal, linked),
         Instr::Block(b) => {
             ft.flush(e);
             return emit_block_transfer(e, rc, b, pc, cfg, read_irq_exit);
@@ -1069,7 +1385,9 @@ fn emit_instr(
             if terminal {
                 let target = (pc as i32).wrapping_add(t.delta) as u32;
                 store_imm32(e, GPR_BASE, 15 * 4, target);
-                store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+                if !linked {
+                    store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+                }
             }
         }
         Instr::TBl(_) => {
@@ -1079,7 +1397,9 @@ fn emit_instr(
         Instr::TBlPad(b) => {
             if terminal {
                 store_imm32(e, GPR_BASE, 15 * 4, b.target);
-                store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+                if !linked {
+                    store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+                }
             }
         }
         Instr::TBx { link, rs } => {
@@ -1137,7 +1457,13 @@ fn emit_instr(
     None
 }
 
-fn emit_branch_taken_exit(e: &mut A64Emitter, rc: &mut RegCache, op: &Instr, pc: u32) {
+fn emit_branch_taken_exit(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    op: &Instr,
+    pc: u32,
+    linked: bool,
+) {
     match *op {
         Instr::Branch(b) => {
             if b.link {
@@ -1153,10 +1479,19 @@ fn emit_branch_taken_exit(e: &mut A64Emitter, rc: &mut RegCache, op: &Instr, pc:
         }
         _ => {}
     }
-    store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+    if !linked {
+        store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+    }
 }
 
-fn emit_branch(e: &mut A64Emitter, rc: &mut RegCache, b: DirectBranch, pc: u32, terminal: bool) {
+fn emit_branch(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    b: DirectBranch,
+    pc: u32,
+    terminal: bool,
+    linked: bool,
+) {
     if b.link {
         e.mov_imm32(T0, pc.wrapping_sub(4));
         rc.write_from(e, 14, T0);
@@ -1164,7 +1499,9 @@ fn emit_branch(e: &mut A64Emitter, rc: &mut RegCache, b: DirectBranch, pc: u32, 
     if terminal {
         let target = pc.wrapping_add((b.offset << 2) as u32);
         store_imm32(e, GPR_BASE, 15 * 4, target);
-        store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+        if !linked {
+            store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+        }
     }
 }
 
@@ -1551,8 +1888,14 @@ fn emit_double(
     let rd_hi = d.rd | 1;
     let list = (1u16 << rd_lo) | (1u16 << rd_hi);
 
-    // Inline 8-byte fastmem over DTCM / Main RAM / Shared WRAM when not overlapping!
-    let (fast_done, slow) = emit_block_fastmem(e, rc, eff, 8, list, d.load, pc, d.rn, false, T5, cfg);
+    // Inline 8-byte fastmem over DTCM / Main RAM / Shared WRAM when not overlapping.
+    // Odd `Rd` aliases `rd_lo == rd_hi`, collapsing a bitmask `list` to 4 bytes, so
+    // route odd `Rd` through the exact two-word slow path.
+    let (fast_done, slow) = if (rd_lo & 1) == 0 {
+        emit_block_fastmem(e, rc, eff, 8, list, d.load, pc, d.rn, false, T5, cfg)
+    } else {
+        (Vec::new(), vec![e.b_placeholder()])
+    };
     patch_sites(e, slow);
 
     // Slow path: two word thunk calls matching `arm_halfword_transfer`.
@@ -1569,9 +1912,10 @@ fn emit_double(
         let eff2 = if d.pre { T2 } else { T0 };
         e.add_imm_32(Reg::R1, eff2, 4);
         emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWord), true);
-        rc.write_from(e, rd_hi, Reg::R0);
+        // Match `GbaCpu` (`gpr[rd] = lo; gpr[rd | 1] = hi`) when `rd` is odd.
         e.ldr_uoff_32(T0, CTX, CTX_WORDS as u32);
         rc.write_from(e, rd_lo, T0);
+        rc.write_from(e, rd_hi, Reg::R0);
     } else {
         e.mov_rr_32(Reg::R1, eff);
         rc.read_to(e, Reg::R2, rd_lo, pc);
@@ -1978,8 +2322,9 @@ fn emit_single_fastmem(
     }
 
     // 2. Main RAM (`0x02xx_xxxx`, masked to 4 MiB mirror).
-    let no_main = e.cbz_64_placeholder(MAIN_RAM);
+    // Compute top region byte once and reuse across `0x02`, `0x03`, and `0x04`.
     e.lsr_imm_32(T3, eff, 24);
+    let no_main = e.cbz_64_placeholder(MAIN_RAM);
     e.cmp_imm_32(T3, 0x02);
     let not_main = e.b_cond_placeholder(Cond::Ne);
     if align_mask != 0 {
@@ -1996,7 +2341,6 @@ fn emit_single_fastmem(
     e.patch_b_cond(not_main);
 
     // 3. `0x03xx_xxxx`: ARM7 WRAM (`0x0380_0000`) & Shared WRAM window (`WRAMCNT`-resolved).
-    e.lsr_imm_32(T3, eff, 24);
     e.cmp_imm_32(T3, 0x03);
     let not_wram = e.b_cond_placeholder(Cond::Ne);
     if align_mask != 0 {
@@ -2025,7 +2369,67 @@ fn emit_single_fastmem(
     fast_done.push(e.b_placeholder());
     e.patch_b_cond(not_wram);
 
-    // 4. ARM9 ITCM (code/literal pools & data writes with code-page guard).
+    // 4. `0x04xx_xxxx`: strictly whitelisted side-effect-free IO registers stored
+    // verbatim in `arm9_io` / `arm7_io` (verified against `core/src/nds/mmu.rs`).
+    // - ARM9 reads:  `0x0000..=0x00FF` (DISPCNT/DISPSTAT/VCOUNT/BG*/WIN*/BLD*/DMA)
+    //                and `0x1000..=0x1FFF` (Engine B PPU regs).
+    // - ARM9 writes: `0x0000..=0x0003`, `0x0008..=0x0057`, `0x1000..=0x1003`, `0x1008..=0x1057`
+    //                (DISPCNT/BGxCNT/BGxHOFS..VOFS/BG2PA..BG3Y/WIN*/MOSAIC/BLD*).
+    //                Excludes DISPSTAT(0x04), VCOUNT(0x06), DMA(0xB0+), IRQ, IPC, timers, GX.
+    // - ARM7 reads:  `0x0000..=0x00FF`.
+    // - ARM7 writes: `0x0000..=0x0003`, `0x0008..=0x0057`.
+    e.cmp_imm_32(T3, 0x04);
+    let not_io = e.b_cond_placeholder(Cond::Ne);
+    let io_ctx_off = if cfg.armv5 { CTX_ARM9_IO } else { CTX_ARM7_IO };
+    e.ldr_uoff_64(IP0, CTX, io_ctx_off as u32);
+    slow.push(e.cbz_64_placeholder(IP0));
+    if align_mask != 0 {
+        e.tst_mask_32(eff, align_mask, T4);
+        slow.push(e.b_cond_placeholder(Cond::Ne));
+    }
+    e.and_mask_32(T3, eff, 0x00FF_FFFF, T4);
+    if load {
+        e.cmp_imm_32(T3, 0x0100);
+        if cfg.armv5 {
+            let io_hit = e.b_cond_placeholder(Cond::Cc);
+            e.lsr_imm_32(T4, T3, 12);
+            e.cmp_imm_32(T4, 1);
+            slow.push(e.b_cond_placeholder(Cond::Ne));
+            e.patch_b_cond(io_hit);
+        } else {
+            slow.push(e.b_cond_placeholder(Cond::Cs));
+        }
+        access.emit_fast_op(e, IP0, T3, true);
+        fast_done.push(e.b_placeholder());
+    } else {
+        let mut hits = Vec::with_capacity(3);
+        e.sub_imm_32(T4, T3, 0x08);
+        e.cmp_imm_32(T4, 0x50);
+        hits.push(e.b_cond_placeholder(Cond::Cc));
+        e.cmp_imm_32(T3, 0x04);
+        hits.push(e.b_cond_placeholder(Cond::Cc));
+        if cfg.armv5 {
+            e.lsr_imm_32(T4, T3, 12);
+            e.cmp_imm_32(T4, 1);
+            slow.push(e.b_cond_placeholder(Cond::Ne));
+            e.and_mask_32(T4, T3, 0x0FFF, T5);
+            e.cmp_imm_32(T4, 0x04);
+            hits.push(e.b_cond_placeholder(Cond::Cc));
+            e.sub_imm_32(T4, T4, 0x08);
+            e.cmp_imm_32(T4, 0x50);
+            slow.push(e.b_cond_placeholder(Cond::Cs));
+        } else {
+            slow.push(e.b_placeholder());
+        }
+        for h in hits {
+            e.patch_b_cond(h);
+        }
+        access.emit_fast_op(e, IP0, T3, false);
+        fast_done.push(e.b_placeholder());
+    }
+    e.patch_b_cond(not_io);
+
+    // 5. ARM9 ITCM (code/literal pools & data writes with code-page guard).
     if cfg.armv5 {
         e.ldr_uoff_64(IP0, CTX, CTX_ITCM as u32);
         slow.push(e.cbz_64_placeholder(IP0));

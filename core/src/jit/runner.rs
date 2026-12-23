@@ -34,7 +34,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::gba::cpu::GbaCpu;
 use crate::jit::block::Block;
-use crate::jit::compile::{compile_with, DispatchPlan, EmitCfg, JitContext, LinkSlots, MAX_EXIT_SLOTS};
+use crate::jit::compile::{
+    compile_with, early_exit_index, DispatchPlan, EarlyExit, EmitCfg, JitContext, LinkSlots,
+    MAX_EARLY_EXITS, MAX_EXIT_SLOTS,
+};
 use crate::jit::exec_mem::thunks::BusKind;
 use crate::jit::exec_mem::{CodeBuffer, ExecBuffer};
 use crate::nds::cpu::{Arm7Cpu, Arm9Cpu, FLAG_I, FLAG_T};
@@ -596,7 +599,9 @@ struct CachedBlock {
     /// `JitContext::exit_idx`, which only the taken path writes. Without it an
     /// early exit would report the *whole* block's retired count, cycles and
     /// histogram — silently over-counting every taken branch.
-    early_exit: Option<crate::jit::compile::EarlyExit>,
+    /// The alternate exits installed by up to [`MAX_EARLY_EXITS`] followed
+    /// conditional branches, indexed via [`early_exit_index`].
+    early_exits: [Option<EarlyExit>; MAX_EARLY_EXITS],
     /// Why this block ends, as an index into the probe's exit labels.
     ///
     /// The scanner already computes this; keeping it lets the census be taken
@@ -1741,17 +1746,22 @@ impl<C: JitCore> Jit<C> {
             self.ctx.shared_wram_win = std::ptr::null_mut();
             self.ctx.shared_wram_mask = 0;
             self.ctx.shared_wram_page_base = 0;
+            self.ctx.arm9_io = std::ptr::null_mut();
+            self.ctx.arm7_io = std::ptr::null_mut();
         } else if C::ARMV5 {
             let (dtcm_base, dtcm_size) = mmu.dtcm_window();
             let (itcm_base, itcm_size) = mmu.itcm_window();
             let itcm_dtcm_overlap = mmu.itcm_overlaps_dtcm();
             let itcm_main_overlap = mmu.itcm_overlaps_region(0x0200_0000, 0x0300_0000);
             let itcm_wram_overlap = mmu.itcm_overlaps_region(0x0300_0000, 0x0400_0000);
+            let itcm_io_overlap = mmu.itcm_overlaps_region(0x0400_0000, 0x0400_2000);
             let dtcm_wram_overlap = mmu.dtcm_overlaps_region(0x0300_0000, 0x0400_0000);
+            let dtcm_io_overlap = mmu.dtcm_overlaps_region(0x0400_0000, 0x0400_2000);
             let dtcm_ok = dtcm_size != 0 && !itcm_dtcm_overlap;
             let main_ok = !itcm_main_overlap
                 && (dtcm_size == 0 || dtcm_ok || !mmu.dtcm_overlaps_region(0x0200_0000, 0x0300_0000));
             let wram_ok = !itcm_wram_overlap && (!dtcm_wram_overlap || dtcm_ok);
+            let io_ok = !itcm_io_overlap && (!dtcm_io_overlap || dtcm_ok);
             self.ctx.dtcm = if dtcm_ok { mmu.dtcm.as_mut_ptr() } else { std::ptr::null_mut() };
             self.ctx.dtcm_base = if dtcm_ok { dtcm_base } else { 0 };
             self.ctx.dtcm_size = if dtcm_ok { dtcm_size } else { 0 };
@@ -1760,6 +1770,8 @@ impl<C: JitCore> Jit<C> {
             self.ctx.itcm_size = if itcm_size != 0 { itcm_size } else { 0 };
             self.ctx.main_ram = if main_ok { mmu.main_ram.as_mut_ptr() } else { std::ptr::null_mut() };
             self.ctx.arm7_wram = std::ptr::null_mut();
+            self.ctx.arm9_io = if io_ok { mmu.arm9_io_ptr() } else { std::ptr::null_mut() };
+            self.ctx.arm7_io = std::ptr::null_mut();
             if wram_ok {
                 let (p, m, pb) = mmu.shared_wram_fastmem_arm9();
                 self.ctx.shared_wram_win = p;
@@ -1779,6 +1791,8 @@ impl<C: JitCore> Jit<C> {
             self.ctx.itcm_size = 0;
             self.ctx.main_ram = mmu.main_ram.as_mut_ptr();
             self.ctx.arm7_wram = mmu.arm7_wram.as_mut_ptr();
+            self.ctx.arm9_io = std::ptr::null_mut();
+            self.ctx.arm7_io = mmu.arm7_io_ptr();
             let (p, m, pb) = mmu.shared_wram_fastmem_arm7();
             self.ctx.shared_wram_win = p;
             self.ctx.shared_wram_mask = m;
@@ -1795,7 +1809,7 @@ impl<C: JitCore> Jit<C> {
         // Its record must still be cached: links only ever point at cached
         // blocks, and every removal path flushes links first.
         let end_start = ctx.last_exit;
-        let (early_exit, exit_slot, next_pipeline, exit_needs_interpreter, last_addr, block_thumb) = {
+        let (early_exits, exit_slot, next_pipeline, exit_needs_interpreter, last_addr, block_thumb) = {
             let block = self
                 .cache
                 .get(&end_start)
@@ -1817,7 +1831,7 @@ impl<C: JitCore> Jit<C> {
                 }
             }
             (
-                block.early_exit,
+                block.early_exits,
                 usize::from(block.exit_slot),
                 next_pipeline,
                 block.exit_needs_interpreter,
@@ -1826,7 +1840,7 @@ impl<C: JitCore> Jit<C> {
             )
         };
 
-        Self::reconcile(cpu, mmu, last_addr, next_pipeline, block_thumb, early_exit, ctx);
+        Self::reconcile(cpu, mmu, last_addr, next_pipeline, block_thumb, early_exits, ctx);
         // What actually retired. Counted by the block rather than picked from
         // a constant here; see `JitContext::retired`.
         self.compiled_instrs += u64::from(ctx.retired);
@@ -2188,7 +2202,7 @@ impl<C: JitCore> Jit<C> {
                 next_pipeline,
                 exit_needs_interpreter,
                 last_addr: next.wrapping_sub(block.step_bytes()),
-                early_exit: compiled.early_exit,
+                early_exits: compiled.early_exits,
                 exit_slot: exit_slot as u8,
                 thumb: compiled.thumb,
                 worst_cycles: compiled.worst_cycles,
@@ -2409,19 +2423,13 @@ impl<C: JitCore> Jit<C> {
         last_addr: u32,
         next_pipeline: [u32; 2],
         thumb: bool,
-        early_exit: Option<crate::jit::compile::EarlyExit>,
+        early_exits: [Option<EarlyExit>; MAX_EARLY_EXITS],
         ctx: &JitContext,
     ) {
-        // A block that left through its alternate exit ended at a different
-        // address, which is still a compile-time constant captured at the exit
-        // point. The retired count and the histogram are **not** — they are
-        // accumulated by the block, because a chain of linked blocks has no
-        // single constant for either.
-        //
-        // `== 1` and not `!= 0`: linked epilogues write their exit index, and
-        // index 2 — a terminal conditional branch's taken path — is not the
-        // alternate exit and must not select its tuple.
-        let early = if ctx.exit_idx == 1 { early_exit } else { None };
+        // A block that left through any followed conditional branch early exit
+        // (slots 1, 3, 4) ended at that branch's address; index 2 is a terminal
+        // conditional branch's taken path and uses `last_addr`.
+        let early = early_exit_index(ctx.exit_idx).and_then(|i| early_exits[i]);
         let last_addr = early.map_or(last_addr, |e| e.last_addr);
         let n = ctx.retired;
 
@@ -4830,6 +4838,269 @@ mod tests {
         assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
         assert_eq!(jc.cpu.pipeline, ic.cpu.pipeline);
         assert_eq!(jc_cyc, ic_cyc);
+    }
+
+    #[test]
+    fn inline_io_fastmem_whitelisted_and_fallback_match_interpreter() {
+        // Exercise whitelisted ARM9 IO reads/writes (DISPCNT, VCOUNT, BGxHOFS, WIN*, BLD*, Engine B),
+        // signed byte/half loads, plus non-whitelisted fallbacks (DISPSTAT write mask 0xB8, KEYINPUT,
+        // IME/IE/IF, DMA register, unaligned halfword/word, and ITCM-overlapping-IO).
+        let program: [u32; 22] = [
+            0xE1C0_10B0, // STRH r1, [r0, #0x00] DISPCNT (inline write)
+            0xE1D0_20B0, // LDRH r2, [r0, #0x00] DISPCNT (inline read)
+            0xE1C0_31B4, // STRH r3, [r0, #0x14] BG1HOFS (inline write)
+            0xE1D0_40B6, // LDRH r4, [r0, #0x06] VCOUNT (inline read)
+            0xE1D0_50B4, // LDRH r5, [r0, #0x04] DISPSTAT (inline read)
+            0xE1C0_64B0, // STRH r6, [r0, #0x40] WIN0H (inline write)
+            0xE1C0_75B0, // STRH r7, [r0, #0x50] BLDCNT (inline write)
+            0xE1C0_85B4, // STRH r8, [r0, #0x54] BLDY (inline write)
+            0xE1C9_31B4, // STRH r3, [r9, #0x14] Engine B BG1HOFS (inline write)
+            0xE1D9_41B4, // LDRH r4, [r9, #0x14] Engine B BG1HOFS (inline read)
+            0xE1D0_50D0, // LDRSB r5, [r0, #0x00] signed byte read (sign-extends 0x85)
+            0xE1D0_21F4, // LDRSH r2, [r0, #0x14] signed half read (sign-extends 0x8123)
+            0xE580_1000, // STR r1, [r0, #0x00] aligned word write DISPCNT
+            0xE590_2000, // LDR r2, [r0, #0x00] aligned word read DISPCNT
+            0xE1C0_E0B4, // STRH r14, [r0, #0x04] DISPSTAT write -> MUST mask 0xB8 via thunk!
+            0xE1D0_50B4, // LDRH r5, [r0, #0x04] read back masked DISPSTAT
+            0xE1DA_60B0, // LDRH r6, [r10, #0] KEYINPUT 0x0400_0130 (non-whitelisted)
+            0xE1DB_70B0, // LDRH r7, [r11, #0] unaligned 0x0400_0005 (non-whitelisted)
+            0xE58C_1000, // STR r1, [r12, #0] DMA0SAD 0x0400_00B0 (non-whitelisted)
+            0xE59D_2000, // LDR r2, [sp, #0] IME 0x0400_0208 (non-whitelisted)
+            0xE1A0_0000, // NOP
+            0xEF00_0000, // SWI stop
+        ];
+
+        for itcm_overlaps_io in [false, true] {
+            let fixture = Fixture::arm(&program, if itcm_overlaps_io { 901 } else { 902 });
+            let setup = |c: &mut Arm9Cpu, m: &mut NdsMmu| {
+                m.set_vcount(143);
+                m.arm9_io[4] = 0x03; // VBlank/HBlank flags that DISPSTAT write must preserve
+                m.arm9_io[5] = 0x20;
+                m.arm9_ime = 1;
+                m.buttons.a = true;
+                m.arm9_io[0x130] = 0x55; // Poison backing array so inline read bug is caught.
+                m.arm9_io[0x131] = 0x55;
+                if itcm_overlaps_io {
+                    c.cp15.control = 1 << 18;
+                    c.cp15.itcm_control = 0x0400_0000 | (6 << 1); // 32 KiB covering 0x0400_0000..0x0400_8000
+                    m.set_cp15(c.cp15);
+                }
+                c.cpu.registers.gpr[0] = 0x0400_0000;
+                c.cpu.registers.gpr[1] = 0x0001_0085;
+                c.cpu.registers.gpr[3] = 0x0000_8123;
+                c.cpu.registers.gpr[6] = 0x10F0;
+                c.cpu.registers.gpr[7] = 0x0041;
+                c.cpu.registers.gpr[8] = 0x0007;
+                c.cpu.registers.gpr[9] = 0x0400_1000;
+                c.cpu.registers.gpr[10] = 0x0400_0130;
+                c.cpu.registers.gpr[11] = 0x0400_0005;
+                c.cpu.registers.gpr[12] = 0x0400_00B0;
+                c.cpu.registers.gpr[13] = 0x0400_0208;
+                c.cpu.registers.gpr[14] = 0xABFF;
+            };
+            let (mut jc, mut jm) = fixture.instantiate();
+            let (mut ic, mut im) = fixture.instantiate();
+            setup(&mut jc, &mut jm);
+            setup(&mut ic, &mut im);
+            let mut jit = Arm9Jit::with_min_block_instrs(1);
+            jit.set_link_enabled(true);
+            for _ in 0..24 {
+                if jc.cpu.pipeline[0] == 0xEF00_0000 {
+                    break;
+                }
+                let before = jc.cpu.instrs;
+                let jc_cyc = match jit.try_step(&mut jc, &mut jm, 32, 200) {
+                    Some(c) => c,
+                    None => jc.step(&mut jm),
+                };
+                let retired = jc.cpu.instrs - before;
+                let ic_cyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+                assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr, "itcm_ovl={itcm_overlaps_io}");
+                assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+                assert_eq!(jc_cyc, ic_cyc);
+                assert_eq!(jm.arm9_io[..0x60], im.arm9_io[..0x60]);
+                assert_eq!(jm.arm9_io[0x1000..0x1060], im.arm9_io[0x1000..0x1060]);
+                assert_eq!(jm.arm9_io[0x00B0..0x00B4], im.arm9_io[0x00B0..0x00B4]);
+            }
+            if !itcm_overlaps_io {
+                // DISPSTAT low byte must preserve read-only bits 0..2 and mask writable 0xB8.
+                assert_eq!(jm.arm9_io[4], (0x03 & !0xB8) | (0xFF & 0xB8));
+            }
+        }
+        // Also verify ARM7 inline IO read/write and DISPSTAT mask fallback.
+        let arm7_io_prog: [u32; 5] = [
+            0xE1D0_10B6, // LDRH r1, [r0, #6] VCOUNT (inline ARM7 read)
+            0xE1C0_21B0, // STRH r2, [r0, #0x10] BG0HOFS (inline ARM7 write)
+            0xE1C0_30B4, // STRH r3, [r0, #4] DISPSTAT write -> mask 0xB8 via thunk
+            0xE1D0_40B4, // LDRH r4, [r0, #4] DISPSTAT read
+            0xEF00_0000, // SWI
+        ];
+        let mut jm = NdsMmu::new();
+        let mut im = NdsMmu::new();
+        for (i, &w) in arm7_io_prog.iter().enumerate() {
+            jm.write_word_arm7(0x0380_0000 + i as u32 * 4, w);
+            im.write_word_arm7(0x0380_0000 + i as u32 * 4, w);
+        }
+        let mut jc = Arm7Cpu::new();
+        let mut ic = Arm7Cpu::new();
+        for (c, m) in [(&mut jc, &mut jm), (&mut ic, &mut im)] {
+            m.set_vcount(55);
+            m.arm7_io[4] = 0x05;
+            c.cpu.registers.cpsr = 0x1F;
+            c.cpu.registers.gpr[0] = 0x0400_0000;
+            c.cpu.registers.gpr[2] = 0x1234;
+            c.cpu.registers.gpr[3] = 0x00FF;
+            c.cpu.registers.gpr[15] = 0x0380_0000;
+            c.flush_pipeline(m);
+        }
+        let mut jit7 = Arm7Jit::with_min_block_instrs(1);
+        jit7.set_link_enabled(false);
+        for _ in 0..8 {
+            if !jc.cpu.pc_modified && jc.cpu.pipeline[0] == 0xEF00_0000 { break; }
+            let before = jc.cpu.instrs;
+            let jcyc = jit7.try_step(&mut jc, &mut jm, 32, 64).unwrap_or_else(|| jc.step(&mut jm));
+            let retired = jc.cpu.instrs - before;
+            let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+            assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+            assert_eq!(jcyc, icyc);
+        }
+        assert_eq!(jm.arm7_io[4], (0x05 & !0xB8) | (0xFF & 0xB8));
+        assert_eq!(jm.arm7_io[0x10..0x12], im.arm7_io[0x10..0x12]);
+        assert_eq!(jc.cpu.registers.gpr[1], 55);
+    }
+
+    #[test]
+    fn self_loop_live_regcache_and_multi_cond_traces_match_interpreter() {
+        // 1. Conditional terminal VCOUNT poll self-loop: stays in native code with live RegCache
+        //    on both budget exit and condition-exit.
+        let vcount_loop = [
+            0xE1D0_20B6u32, // LDRH r2, [r0, #6] (inline VCOUNT read)
+            0xE283_3001,    // ADD  r3, r3, #1     (cached live across back-edge)
+            0xE352_00C0,    // CMP  r2, #192
+            0x1AFF_FFFB,    // BNE  start          (exit slot 2 -> live self-loop!)
+            0xE284_4001,    // ADD  r4, r4, #1
+            0xEF00_0000,    // SWI  0
+        ];
+        let fx = Fixture::arm(&vcount_loop, 701);
+        let (mut jc, mut jm) = fx.instantiate();
+        let (mut ic, mut im) = fx.instantiate();
+        for (c, m) in [(&mut jc, &mut jm), (&mut ic, &mut im)] {
+            c.cpu.registers.gpr[0] = 0x0400_0000;
+            c.cpu.registers.gpr[3] = 10;
+            c.cpu.registers.gpr[4] = 0;
+            m.set_vcount(100);
+        }
+        let mut jit = Arm9Jit::with_min_block_instrs(1);
+        jit.set_link_enabled(true);
+        // Budget exit mid-loop:
+        let before = jit.compiled_instrs;
+        let jcyc = jit.try_step(&mut jc, &mut jm, 32, 60).expect("compiled vcount self-loop");
+        let retired = jit.compiled_instrs - before;
+        let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+        assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+        assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+        assert_eq!(jcyc, icyc);
+        assert!(jc.cpu.registers.gpr[3] > 15, "loop executed multiple iterations in place");
+        // Now satisfy VCOUNT == 192 and verify clean fall-through exit:
+        jm.set_vcount(192);
+        im.set_vcount(192);
+        let before = jc.cpu.instrs;
+        let jcyc = jit.try_step(&mut jc, &mut jm, 32, 60).expect("vcount exit");
+        let retired = jc.cpu.instrs - before;
+        let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+        assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+        assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+        assert_eq!(jcyc, icyc);
+        assert_eq!(jc.cpu.registers.gpr[4], 1);
+
+        // 1b. Non-terminal early conditional self-loop (ADDS r1,r1,#1; BNE start; ADD r4,#1; SWI).
+        let early_loop = [0xE291_1001u32, 0x1AFF_FFFD, 0xE284_4001, 0xEF00_0000];
+        let fx_e = Fixture::arm(&early_loop, 703);
+        let (mut jc, mut jm) = fx_e.instantiate();
+        let (mut ic, mut im) = fx_e.instantiate();
+        for c in [&mut jc, &mut ic] {
+            c.cpu.registers.gpr[1] = 0xFFFF_FFFC;
+            c.cpu.registers.gpr[4] = 0;
+        }
+        let mut jit_e = Arm9Jit::with_min_block_instrs(1);
+        jit_e.set_follow_conditional(true);
+        jit_e.set_link_enabled(true);
+        let before = jc.cpu.instrs;
+        let jcyc = jit_e.try_step(&mut jc, &mut jm, 32, 64).expect("early self-loop");
+        let retired = jc.cpu.instrs - before;
+        let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+        assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+        assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+        assert_eq!(jcyc, icyc);
+        assert_eq!(jc.cpu.registers.gpr[4], 1);
+
+        // 2. Multi-conditional trace (3 early exits: slots 1, 3, 4 + terminal fall-through).
+        let multi_cond = [
+            0xE350_0001u32, // 0x00 CMP r0, #1
+            0x0A00_0009,    // 0x04 BEQ -> 0x30 (slot 1)
+            0xE350_0002,    // 0x08 CMP r0, #2
+            0x0A00_0009,    // 0x0C BEQ -> 0x38 (slot 3)
+            0xE350_0003,    // 0x10 CMP r0, #3
+            0x0A00_0009,    // 0x14 BEQ -> 0x40 (slot 4)
+            0xE281_1004,    // 0x18 ADD r1, r1, #4
+            0xEF00_0000,    // 0x1C SWI
+            0xE1A0_0000, 0xE1A0_0000, 0xE1A0_0000, 0xE1A0_0000,
+            0xE281_1001, 0xEF00_0000, // 0x30: ADD r1,#1; SWI
+            0xE281_1002, 0xEF00_0000, // 0x38: ADD r1,#2; SWI
+            0xE281_1003, 0xEF00_0000, // 0x40: ADD r1,#3; SWI
+        ];
+        let fx2 = Fixture::arm(&multi_cond, 702);
+        for val in 1..=4u32 {
+            let (mut jc, mut jm) = fx2.instantiate();
+            let (mut ic, mut im) = fx2.instantiate();
+            for c in [&mut jc, &mut ic] {
+                c.cpu.registers.gpr[0] = val;
+                c.cpu.registers.gpr[1] = 0;
+            }
+            let mut jit = Arm9Jit::with_min_block_instrs(1);
+            jit.set_follow_conditional(true);
+            jit.set_link_enabled(true);
+            for _ in 0..4 {
+                if jc.cpu.registers.gpr[1] != 0 { break; }
+                let before = jc.cpu.instrs;
+                let jcyc = match jit.try_step(&mut jc, &mut jm, 32, 64) {
+                    Some(c) => c,
+                    None => jc.step(&mut jm),
+                };
+                let retired = jc.cpu.instrs - before;
+                let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+                assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr, "val={val}");
+                assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr, "val={val}");
+                assert_eq!(jcyc, icyc, "val={val}");
+            }
+            assert_eq!(jc.cpu.registers.gpr[1], val);
+        }
+
+        // 3. Minimal unlinked prologue/epilogue on ARM7 leaf ALU block.
+        let arm7_leaf = [0xE280_0005u32, 0xE281_1007, 0xE080_2001, 0xE1A0_3082];
+        let mut jm = NdsMmu::new();
+        let mut im = NdsMmu::new();
+        for (i, &w) in arm7_leaf.iter().enumerate() {
+            jm.write_word_arm7(0x0380_0000 + i as u32 * 4, w);
+            im.write_word_arm7(0x0380_0000 + i as u32 * 4, w);
+        }
+        let mut jc = Arm7Cpu::new();
+        let mut ic = Arm7Cpu::new();
+        for (c, m) in [(&mut jc, &mut jm), (&mut ic, &mut im)] {
+            c.cpu.registers.cpsr = 0x1F;
+            c.cpu.registers.gpr[0] = 3;
+            c.cpu.registers.gpr[1] = 4;
+            c.cpu.registers.gpr[15] = 0x0380_0000;
+            c.flush_pipeline(m);
+        }
+        let mut jit7 = Arm7Jit::with_min_block_instrs(1);
+        jit7.set_link_enabled(false);
+        let jcyc = jit7.try_step(&mut jc, &mut jm, 32, 64).expect("arm7 leaf compiled");
+        let icyc: u32 = (0..jit7.compiled_instrs).map(|_| ic.step(&mut im)).sum();
+        assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+        assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+        assert_eq!(jcyc, icyc);
+        assert_eq!(jc.cpu.registers.gpr[3], 38);
     }
 }
 

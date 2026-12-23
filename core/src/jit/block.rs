@@ -47,7 +47,15 @@
 /// still draws a plausible picture and simply produces no sound, and those two
 /// probes are the only things that see it. Raise the *applied* cap only with a
 /// measurement of both.
-pub const MAX_BODY_INSTRS: usize = 16;
+/// Maximum number of conditional direct branches whose fall-through a single
+/// scanned trace may continue past, emitting each taken path as an early exit.
+pub const MAX_COND_FOLLOW: usize = 3;
+
+/// Longest body the scanner will produce.
+///
+/// Raised from 16 to 32 alongside [`MAX_COND_FOLLOW`] so hot loops with up to
+/// three conditional branches stay inside a single compiled native trace.
+pub const MAX_BODY_INSTRS: usize = 32;
 
 /// Why the scanner stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +319,7 @@ pub fn scan_state_dispatch_arch<F: FnMut(u32) -> u32>(
     let mut body = [(0u32, 0u32); MAX_BODY_INSTRS];
     let mut body_len = 0usize;
     let mut addr = start;
-    let mut took_conditional = false;
+    let mut cond_count = 0usize;
     let done = |body: [(u32, u32); MAX_BODY_INSTRS], body_len, exit| Block {
         start,
         body,
@@ -350,21 +358,11 @@ pub fn scan_state_dispatch_arch<F: FnMut(u32) -> u32>(
                     addr = target;
                     continue;
                 }
-            } else if follow_conditional && !took_conditional && body_len < MAX_BODY_INSTRS {
-                // **A conditional branch has two live successors.** The trace
-                // continues down the *fall-through* and the translator emits the
-                // taken path as an early exit out of the block.
-                //
-                // Measured: this is the dominant terminator, ending **46.0% of
-                // all block entries** — more than stores (26.3%) and everything
-                // else combined. Blocks average 3.03 instructions largely
-                // because of it.
-                //
-                // **One** per trace, deliberately. Each early exit needs its own
-                // retired-count/cycles/histogram tuple, and a single alternate
-                // exit keeps that to one extra tuple per block instead of a
-                // table; a second conditional branch ends the trace as before.
-                took_conditional = true;
+            } else if follow_conditional && cond_count < MAX_COND_FOLLOW && body_len < MAX_BODY_INSTRS {
+                // Follow up to `MAX_COND_FOLLOW` conditional branches down the
+                // fall-through path; the translator emits each taken path as an
+                // independently linkable early exit slot.
+                cond_count += 1;
                 addr = addr.wrapping_add(4);
                 continue;
             }
@@ -464,7 +462,7 @@ fn scan_thumb<F: FnMut(u32) -> u32>(
     let mut body = [(0u32, 0u32); MAX_BODY_INSTRS];
     let mut body_len = 0usize;
     let mut addr = start;
-    let mut took_conditional = false;
+    let mut cond_count = 0usize;
     let done = |body: [(u32, u32); MAX_BODY_INSTRS], body_len, exit| Block {
         start,
         body,
@@ -528,8 +526,8 @@ fn scan_thumb<F: FnMut(u32) -> u32>(
         {
             body[body_len] = (addr, instruction);
             body_len += 1;
-            if follow_conditional && !took_conditional && body_len < MAX_BODY_INSTRS {
-                took_conditional = true;
+            if follow_conditional && cond_count < MAX_COND_FOLLOW && body_len < MAX_BODY_INSTRS {
+                cond_count += 1;
                 addr = addr.wrapping_add(2);
                 continue;
             }
@@ -1193,5 +1191,28 @@ mod tests {
         let block = scan(CODE_BASE, |a| program[(a - CODE_BASE) as usize / 4]);
         assert_eq!(words(&block), [NOP, 0xEAFF_FFFD], "the loop was not unrolled");
         assert_eq!(block.exit, BlockExit::AfterBranch);
+    }
+
+    #[test]
+    fn follow_conditional_accepts_up_to_three_branches_arm_and_thumb() {
+        // 4 conditional BNE forward branches separated by NOPs; 4th must end trace.
+        let arm_prog = [
+            NOP, 0x1A00_0008, NOP, 0x1A00_0008, NOP, 0x1A00_0008, NOP, 0x1A00_0008, NOP,
+        ];
+        let arm_blk = scan_state(CODE_BASE, false, true, |a| {
+            arm_prog.get(((a - CODE_BASE) / 4) as usize).copied().unwrap_or(0xEF00_0000)
+        });
+        assert_eq!(arm_blk.body().len(), 8, "3 followed + 4th terminal conditional branch");
+        assert_eq!(arm_blk.exit, BlockExit::AfterBranch);
+
+        // Thumb F16 BNE +0x10 (0xD108) separated by NOP (0x46C0).
+        let thm_prog: [u32; 9] = [
+            0x46C0, 0xD108, 0x46C0, 0xD108, 0x46C0, 0xD108, 0x46C0, 0xD108, 0x46C0,
+        ];
+        let thm_blk = scan_state(CODE_BASE, true, true, |a| {
+            thm_prog.get(((a - CODE_BASE) / 2) as usize).copied().unwrap_or(0xDF00)
+        });
+        assert_eq!(thm_blk.body().len(), 8, "3 followed + 4th terminal Thumb conditional branch");
+        assert_eq!(thm_blk.exit, BlockExit::AfterBranch);
     }
 }

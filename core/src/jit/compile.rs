@@ -233,6 +233,13 @@ pub struct JitContext {
     pub shared_wram_mask: u32,
     /// Starting index inside `code_block_pages` for `shared_wram_win`.
     pub shared_wram_page_base: u32,
+    /// Direct base pointer to 8 KiB `NdsMmu::arm9_io` for whitelisted
+    /// side-effect-free IO fastmem on AArch64, or null when TCM overlaps
+    /// `0x0400_0000..0x0400_2000` or watch is armed.
+    pub arm9_io: *mut u8,
+    /// Direct base pointer to 8 KiB `NdsMmu::arm7_io` for whitelisted
+    /// side-effect-free IO fastmem on AArch64, or null when watch is armed.
+    pub arm7_io: *mut u8,
 }
 
 impl JitContext {
@@ -282,6 +289,8 @@ impl JitContext {
             shared_wram_win: std::ptr::null_mut(),
             shared_wram_mask: 0,
             shared_wram_page_base: 0,
+            arm9_io: std::ptr::null_mut(),
+            arm7_io: std::ptr::null_mut(),
         }
     }
 }
@@ -344,10 +353,36 @@ pub const CTX_SHARED_WRAM_WIN: i32 = 216;
 pub const CTX_SHARED_WRAM_MASK: i32 = 224;
 /// Offset of [`JitContext::shared_wram_page_base`].
 pub const CTX_SHARED_WRAM_PAGE_BASE: i32 = 228;
+/// Offset of [`JitContext::arm9_io`].
+pub const CTX_ARM9_IO: i32 = 232;
+/// Offset of [`JitContext::arm7_io`].
+pub const CTX_ARM7_IO: i32 = 240;
+
+/// Maximum number of non-terminal conditional branches emitted as early exits.
+pub const MAX_EARLY_EXITS: usize = 3;
+
+/// Highest number of distinct exits one block can have when linking is
+/// compiled in: main exit (`0`), early exit 0 (`1`), terminal conditional
+/// branch taken path (`2`), early exit 1 (`3`), and early exit 2 (`4`).
+pub const MAX_EXIT_SLOTS: usize = 5;
+
+/// Exit slot indices assigned to sequential non-terminal conditional branches.
+pub(crate) const EARLY_EXIT_SLOTS: [u8; MAX_EARLY_EXITS] = [1, 3, 4];
+
+/// Map a runtime [`JitContext::exit_idx`] back to its index in `early_exits`.
+#[inline(always)]
+pub(crate) const fn early_exit_index(exit_idx: u32) -> Option<usize> {
+    match exit_idx {
+        1 => Some(0),
+        3 => Some(1),
+        4 => Some(2),
+        _ => None,
+    }
+}
 
 /// Read IRQ exits carry the trace instruction index without allocating a
 /// successor slot. The runner reconstructs their pipeline only when taken.
-pub(crate) const READ_IRQ_EXIT_BASE: u32 = 3;
+pub(crate) const READ_IRQ_EXIT_BASE: u32 = MAX_EXIT_SLOTS as u32;
 
 /// Which core a block is compiled for: selects the bus thunk set and the
 /// ARMv4T/ARMv5TE semantic forks. Everything about it is baked at translation
@@ -428,8 +463,9 @@ pub struct Compiled {
     /// the ARM histogram — the instruction-mix evidence would otherwise report
     /// Thumb work as ARM work.
     pub thumb: bool,
-    /// The alternate exit installed by a followed conditional branch, if any.
-    pub early_exit: Option<EarlyExit>,
+    /// The alternate exits installed by up to [`MAX_EARLY_EXITS`] followed
+    /// conditional branches, indexed via [`early_exit_index`].
+    pub early_exits: [Option<EarlyExit>; MAX_EARLY_EXITS],
     /// Code offset just past the prologue. A successor link jumps **here**:
     /// `GPR_BASE`, `CTX` and `CPSR` are already live across a link, so the
     /// pushes and reloads must be skipped — only the block that finally exits
@@ -439,11 +475,6 @@ pub struct Compiled {
     /// compiled with [`LinkSlots`].
     pub exits: Vec<CompiledExit>,
 }
-
-/// Highest number of distinct exits one block can have when linking is
-/// compiled in: the main exit, the followed conditional branch's taken path,
-/// and the taken path of a *terminal* conditional branch.
-pub const MAX_EXIT_SLOTS: usize = 3;
 
 /// Addresses of the per-exit successor slots, allocated by the runner **before**
 /// translation so they can be baked into the code as immediates.
@@ -645,7 +676,8 @@ pub fn compile_with(
     let final_pc = addrs[decoded.len() - 1].wrapping_add(step).wrapping_add(lead);
 
     let mut unconditional_hist = [0u64; 6];
-    let mut early_exit: Option<EarlyExit> = None;
+    let mut early_exits: [Option<EarlyExit>; MAX_EARLY_EXITS] = [None; MAX_EARLY_EXITS];
+    let mut early_count = 0usize;
     let mut exits: Vec<CompiledExit> = Vec::new();
     let mut cycles = 0u32;
     // The conditional instructions' taken-path extras, summed — the run-time
@@ -716,17 +748,19 @@ pub fn compile_with(
                 Instr::TBranch(t) => Some((pc as i32).wrapping_add(t.delta) as u32),
                 _ => None,
             };
-            let early = !terminal && taken_target.is_some();
+            let early = !terminal && taken_target.is_some() && early_count < MAX_EARLY_EXITS;
             if early {
+                let slot_idx = EARLY_EXIT_SLOTS[early_count];
+                early_exits[early_count] = Some(EarlyExit { cycles, last_addr: addrs[i] });
+                early_count += 1;
                 emit_branch_taken_exit(&mut e, op, pc);
-                early_exit = Some(EarlyExit { cycles, last_addr: addrs[i] });
                 let hist = hist_for(thumb, &unconditional_hist);
                 match link {
                     Some(slots) => exits.push(emit_linked_exit(
                         &mut e,
                         slots,
                         ExitShape {
-                            index: 1,
+                            index: slot_idx,
                             target: taken_target,
                             sets_pc: true,
                             cycles,
@@ -855,7 +889,7 @@ pub fn compile_with(
         worst_cycles: cycles + worst_extra,
         unconditional_hist: hist,
         thumb,
-        early_exit,
+        early_exits,
         body_entry,
         exits,
     })
@@ -3514,7 +3548,7 @@ mod tests {
     /// emitted code. The behavioural half lives in the differential tests.
     #[test]
     fn linked_exits_carry_the_documented_targets() {
-        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000] };
+        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000, 0x4000, 0x5000] };
 
         // A store-ended body falls through to the next address.
         let body = seq(0x0200_0000, &[0xE281_0001, 0xE581_2004]);
@@ -3571,7 +3605,7 @@ mod tests {
     /// The dispatching terminators: shape, targets and the decode gates.
     #[test]
     fn dispatching_exits_carry_the_documented_shape() {
-        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000] };
+        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000, 0x4000, 0x5000] };
         let plan = DispatchPlan { table: 0x4000, mask: 0xFFF };
 
         // BX ends the block with a dispatching exit: no static target.
@@ -3846,13 +3880,15 @@ mod a64_layout_tests {
         assert_eq!(offset_of!(JitContext, shared_wram_win) as i32, CTX_SHARED_WRAM_WIN);
         assert_eq!(offset_of!(JitContext, shared_wram_mask) as i32, CTX_SHARED_WRAM_MASK);
         assert_eq!(offset_of!(JitContext, shared_wram_page_base) as i32, CTX_SHARED_WRAM_PAGE_BASE);
+        assert_eq!(offset_of!(JitContext, arm9_io) as i32, CTX_ARM9_IO);
+        assert_eq!(offset_of!(JitContext, arm7_io) as i32, CTX_ARM7_IO);
     }
 
     /// A block truncated mid-body (second instruction unsupported on ARM7) must
     /// not expose a fall-through link target past the undecoded instruction.
     #[test]
     fn truncated_block_leaves_main_target_none() {
-        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000] };
+        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000, 0x4000, 0x5000] };
         let body = [(0x0200_0000, 0xE281_0001), (0x0200_0004, 0xEF00_0000)]; // ADD + SWI
         let c = compile_with(&body, false, Some(&slots), None, EmitCfg::ARM9).unwrap();
         assert_eq!(c.instructions, 1);

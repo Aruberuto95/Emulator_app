@@ -1312,6 +1312,18 @@ impl NdsMmu {
         (self.itcm_win.base, self.itcm_win.size)
     }
 
+    /// Direct pointer to the 8 KiB ARM9 IO backing array for whitelisted side-effect-free fastmem.
+    #[inline(always)]
+    pub fn arm9_io_ptr(&mut self) -> *mut u8 {
+        self.arm9_io.as_mut_ptr()
+    }
+
+    /// Direct pointer to the 8 KiB ARM7 IO backing array for whitelisted side-effect-free fastmem.
+    #[inline(always)]
+    pub fn arm7_io_ptr(&mut self) -> *mut u8 {
+        self.arm7_io.as_mut_ptr()
+    }
+
     /// Resolve ARM9's active `0x03xx_xxxx` Shared WRAM window to `(ptr, mask, code_page_base)`.
     /// Returns `(null, 0, 0)` in mode 3 (unmapped).
     #[inline(always)]
