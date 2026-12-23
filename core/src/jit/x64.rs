@@ -814,6 +814,7 @@ mod tests {
         assert_eq!(enc(|e| e.lahf()), [0x9F], "lahf");
         assert_eq!(enc(|e| e.bt_ri(Reg::Rsi, 29)), [0x0F, 0xBA, 0xE6, 0x1D], "bt esi, 29");
         assert_eq!(enc(|e| e.bt_ri(Reg::R13, 29)), [0x41, 0x0F, 0xBA, 0xE5, 0x1D], "bt r13d, 29");
+        assert_eq!(enc(|e| e.bt_ri(Reg::Rdx, 0)), [0x0F, 0xBA, 0xE2, 0x00], "bt edx, 0");
         assert_eq!(enc(|e| e.inc_m(Mem::new(Reg::R12, 24))), [0x41, 0xFF, 0x44, 0x24, 0x18]);
     }
 
@@ -880,6 +881,11 @@ mod tests {
         let site = e.jcc_placeholder(Cond::Ne);
         e.patch_rel32(site);
         assert_eq!(e.as_slice(), &[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00], "jne to the next byte");
+
+        let mut e = Emitter::new();
+        let site = e.jcc_placeholder(Cond::B);
+        e.patch_rel32(site);
+        assert_eq!(e.as_slice(), &[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00], "jb to the next byte");
     }
 
     /// End-to-end: encode a function, run it on the host, check the result.

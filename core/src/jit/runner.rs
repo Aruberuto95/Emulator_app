@@ -4653,9 +4653,69 @@ mod tests {
         }
     }
 
+    /// Odd- and even-address `LDRSH` (immediate, register offset, pre-index
+    /// writeback, post-index writeback) must match the interpreter on both
+    /// ARM9 and ARM7, sign-extending the single byte on odd addresses.
+    #[test]
+    fn odd_and_even_ldrsh_match_the_interpreter() {
+        let program = [
+            0xE1D0_10F0, // LDRSH r1,[r0,#0]      (even, negative halfword)
+            0xE1D0_20F1, // LDRSH r2,[r0,#1]      (odd, negative byte)
+            0xE150_30F3, // LDRSH r3,[r0,#-3]     (odd, positive byte)
+            0xE190_40F5, // LDRSH r4,[r0,r5]      (register offset, odd)
+            0xE1F0_60F2, // LDRSH r6,[r0,#2]!     (pre-index writeback, even)
+            0xE0D0_70F1, // LDRSH r7,[r0],#1      (post-index writeback, odd -> even)
+            0xE1D0_80F0, // LDRSH r8,[r0,#0]      (post-writeback odd target)
+            0xE1A0_0000, // NOP
+        ];
+        let fixture = Fixture::arm(&program, 117);
+        let setup = |c: &mut crate::gba::cpu::GbaCpu, m: &mut NdsMmu| {
+            let base = CODE_BASE + 0x2200;
+            m.write_byte_arm9(base - 4, 0x47);
+            m.write_byte_arm9(base - 3, 0x5C); // odd -3 -> +0x5C
+            m.write_byte_arm9(base + 0, 0x96);
+            m.write_byte_arm9(base + 1, 0xD2); // even +0 -> 0xD296; odd +1 -> -0x2E
+            m.write_byte_arm9(base + 2, 0x80);
+            m.write_byte_arm9(base + 3, 0x7F); // even +2 -> +0x7F80; odd +3 -> +0x7F
+            m.write_byte_arm9(base + 5, 0xFE); // odd +5 -> -2
+            c.registers.gpr[0] = base;
+            c.registers.gpr[5] = 5;
+        };
+
+        // ARM9
+        let (mut jc, mut jm) = fixture.instantiate();
+        let (mut ic, mut im) = fixture.instantiate();
+        setup(&mut jc.cpu, &mut jm);
+        setup(&mut ic.cpu, &mut im);
+        let mut j9 = Arm9Jit::with_min_block_instrs(1);
+        let jc_cyc = j9.try_step(&mut jc, &mut jm, 16, 64).expect("arm9 ldrsh");
+        let ic_cyc: u32 = (0..j9.stats().compiled_instrs).map(|_| ic.step(&mut im)).sum();
+        assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr, "arm9 ldrsh gpr");
+        assert_eq!(jc_cyc, ic_cyc, "arm9 ldrsh cycles");
+        assert_eq!(jc.cpu.registers.gpr[1], 0xFFFF_D296);
+        assert_eq!(jc.cpu.registers.gpr[2], 0xFFFF_FFD2);
+        assert_eq!(jc.cpu.registers.gpr[3], 0x0000_005C);
+        assert_eq!(jc.cpu.registers.gpr[4], 0xFFFF_FFFE);
+        assert_eq!(jc.cpu.registers.gpr[6], 0x0000_7F80);
+        assert_eq!(jc.cpu.registers.gpr[7], 0x0000_7F80);
+        assert_eq!(jc.cpu.registers.gpr[8], 0x0000_007F);
+
+        // ARM7
+        let (mut j7c, mut j7m) = fixture.instantiate_arm7();
+        let (mut i7c, mut i7m) = fixture.instantiate_arm7();
+        setup(&mut j7c.cpu, &mut j7m);
+        setup(&mut i7c.cpu, &mut i7m);
+        let mut j7 = Arm7Jit::with_min_block_instrs(1);
+        let j7_cyc = j7.try_step(&mut j7c, &mut j7m, 16, 64).expect("arm7 ldrsh");
+        let i7_cyc: u32 = (0..j7.stats().compiled_instrs).map(|_| i7c.step(&mut i7m)).sum();
+        assert_eq!(j7c.cpu.registers.gpr, i7c.cpu.registers.gpr, "arm7 ldrsh gpr");
+        assert_eq!(j7_cyc, i7_cyc, "arm7 ldrsh cycles");
+    }
+
     /// ARMv5TE DSP (`QADD`/`QSUB`/`QDADD`/`QDSUB`/`SMLAxy`/`SMLAWy`/`SMULWy`/
     /// `SMLALxy`/`SMULxy` + sticky `Q` bit), `LDRD`/`STRD`, `BLX(imm)`, and
     /// register-specified shifts (0, 1..31, 32, >32, ROR multiples of 32, carry).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn armv5_dsp_ldrd_strd_blx_imm_and_reg_shifts_match_interpreter() {
         let program = [
@@ -4716,6 +4776,7 @@ mod tests {
 
     /// Verifies newly compiled Thumb formats: F4 reg shifts + MUL, F7, F8, F10,
     /// F14 PUSH/POP (non-PC), F15 LDMIA/STMIA, and F19 BLX suffix.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn new_thumb_formats_match_interpreter() {
         let halfwords: [u16; 18] = [

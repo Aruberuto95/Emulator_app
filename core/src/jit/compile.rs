@@ -979,7 +979,6 @@ fn emit_msr(e: &mut Emitter, m: Msr, pc: u32, cfg: EmitCfg) {
 }
 
 /// ARM's T flag in CPSR: bit 5.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[allow(dead_code)]
 const T_BIT: u32 = 1 << 5;
 
@@ -3123,31 +3122,45 @@ fn emit_half(e: &mut Emitter, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
     if t.pre {
         apply_offset(e, VALUE);
     }
-    if !t.load {
-        // `STRH`: the original Rd value — writeback has not happened yet.
-        // R15 cannot appear; `decode_halfword` rejects it.
-        e.mov_rm(Reg::R8, gpr_slot(t.rd));
+    if t.load && t.kind == HalfKind::SignedHalf {
+        // ARM7TDMI/NDS: an odd-address LDRSH reads and sign-extends the single
+        // byte at `addr`, matching `GbaCpu::arm_halfword_transfer`. Test bit 0
+        // before `emit_thunk_call` because `VALUE` (`rdx`) is volatile under
+        // the Win64 ABI.
+        e.bt_ri(VALUE, 0);
+        let odd = e.jcc_placeholder(Cond::B);
+        emit_thunk_call(e, cfg.thunk(thunks::Access::ReadHalfword), false);
+        e.movsx_rr16(Reg::Rax, Reg::Rax);
+        let done = e.jmp_placeholder();
+        e.patch_rel32(odd);
+        emit_thunk_call(e, cfg.thunk(thunks::Access::ReadByte), false);
+        e.movsx_rr8(Reg::Rax, Reg::Rax);
+        e.patch_rel32(done);
+    } else {
+        if !t.load {
+            // `STRH`: the original Rd value — writeback has not happened yet.
+            // R15 cannot appear; `decode_halfword` rejects it.
+            e.mov_rm(Reg::R8, gpr_slot(t.rd));
+        }
+        emit_thunk_call(
+            e,
+            cfg.thunk(match (t.load, t.kind) {
+                (true, HalfKind::SignedByte) => thunks::Access::ReadByte,
+                (true, _) => thunks::Access::ReadHalfword,
+                (false, _) => thunks::Access::WriteHalfword,
+            }),
+            !t.load,
+        );
+        if t.load && t.kind == HalfKind::SignedByte {
+            e.movsx_rr8(Reg::Rax, Reg::Rax);
+        }
     }
-    emit_thunk_call(
-        e,
-        cfg.thunk(match (t.load, t.kind) {
-            (true, HalfKind::SignedByte) => thunks::Access::ReadByte,
-            (true, _) => thunks::Access::ReadHalfword,
-            (false, _) => thunks::Access::WriteHalfword,
-        }),
-        !t.load,
-    );
     if t.writes_base() {
         load_base(e, CARRY);
         apply_offset(e, CARRY);
         e.mov_mr(gpr_slot(t.rn), CARRY);
     }
     if t.load {
-        match t.kind {
-            HalfKind::Half => {}
-            HalfKind::SignedByte => e.movsx_rr8(Reg::Rax, Reg::Rax),
-            HalfKind::SignedHalf => e.movsx_rr16(Reg::Rax, Reg::Rax),
-        }
         e.mov_mr(gpr_slot(t.rd), Reg::Rax);
     }
 }
