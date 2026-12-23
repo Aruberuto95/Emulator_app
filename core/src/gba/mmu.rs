@@ -39,6 +39,63 @@ fn io_write_is_timing_dirty(offset: u32) -> bool {
     )
 }
 
+/// Timer prescaler right-shifts indexed by `TMxCNT_H & 3` (1, 64, 256, 1024).
+const TIMER_PRESCALER_SHIFTS: [u32; 4] = [0, 6, 8, 10];
+
+/// Hardware ROM non-sequential waitstates selected by `WAITCNT` bits (4, 3, 2, 1).
+const WS_N_TABLE: [u8; 4] = [4, 3, 2, 8];
+
+/// Compute the 16-entry region waitstate tables `(n16, s16, n32, s32)` from `WAITCNT`.
+///
+/// Entries are indexed by `(addr >> 24) & 0x0F`, matching GBATEK Memory Access
+/// Timing (including `0x08..=0x0D` WS0/WS1/WS2 and `0x0E..=0x0F` SRAM).
+pub fn compute_waitstate_tables(waitcnt: u16) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+    let mut n16 = [0u8; 16];
+    let mut s16 = [0u8; 16];
+    let mut n32 = [0u8; 16];
+    let mut s32 = [0u8; 16];
+
+    // Fixed internal/video bus waitstates (GBATEK):
+    // 0x02 EWRAM (16-bit bus): 2 wait 16-bit, 5 wait 32-bit
+    n16[0x02] = 2;
+    s16[0x02] = 2;
+    n32[0x02] = 5;
+    s32[0x02] = 5;
+    // 0x05 Palette, 0x06 VRAM (16-bit bus): 0 wait 16-bit, 1 wait 32-bit
+    for r in [0x05usize, 0x06] {
+        n32[r] = 1;
+        s32[r] = 1;
+    }
+
+    // Wait State 0 (0x08..=0x09), Wait State 1 (0x0A..=0x0B), Wait State 2 (0x0C..=0x0D)
+    let sram_ws = WS_N_TABLE[(waitcnt & 0x03) as usize];
+    let ws_cfg = [
+        (0x08usize, 0x09usize, WS_N_TABLE[((waitcnt >> 2) & 0x03) as usize], if (waitcnt & 0x0010) != 0 { 1u8 } else { 2u8 }),
+        (0x0Ausize, 0x0Busize, WS_N_TABLE[((waitcnt >> 5) & 0x03) as usize], if (waitcnt & 0x0080) != 0 { 1u8 } else { 4u8 }),
+        (0x0Cusize, 0x0Dusize, WS_N_TABLE[((waitcnt >> 8) & 0x03) as usize], if (waitcnt & 0x0400) != 0 { 1u8 } else { 8u8 }),
+    ];
+    for (r0, r1, wn, ws) in ws_cfg {
+        // 32-bit Game Pak access = 16-bit N/S + 16-bit S + 1 bus cycle.
+        let n32_val = wn + ws + 1;
+        let s32_val = ws + ws + 1;
+        n16[r0] = wn;
+        n16[r1] = wn;
+        s16[r0] = ws;
+        s16[r1] = ws;
+        n32[r0] = n32_val;
+        n32[r1] = n32_val;
+        s32[r0] = s32_val;
+        s32[r1] = s32_val;
+    }
+    for r in [0x0Eusize, 0x0F] {
+        n16[r] = sram_ws;
+        s16[r] = sram_ws;
+        n32[r] = sram_ws;
+        s32[r] = sram_ws;
+    }
+    (n16, s16, n32, s32)
+}
+
 #[derive(Clone)]
 pub struct GbaTimer {
     pub counter: u16,
@@ -67,12 +124,12 @@ impl GbaTimer {
 
     #[inline]
     pub fn get_prescaler(&self) -> u32 {
-        match self.control & 3 {
-            0 => 1,
-            1 => 64,
-            2 => 256,
-            _ => 1024,
-        }
+        1u32 << TIMER_PRESCALER_SHIFTS[(self.control & 3) as usize]
+    }
+
+    #[inline]
+    pub fn prescaler_shift(&self) -> u32 {
+        TIMER_PRESCALER_SHIFTS[(self.control & 3) as usize]
     }
 }
 
@@ -92,6 +149,12 @@ pub struct GbaMmu {
 
     pub io: [u8; 1024],
     pub waitcnt: u16,
+    cached_waitcnt: u16,
+    /// Precomputed 16-entry region waitstate LUTs indexed by `(addr >> 24) & 0x0F`.
+    pub wait_n16: [u8; 16],
+    pub wait_s16: [u8; 16],
+    pub wait_n32: [u8; 16],
+    pub wait_s32: [u8; 16],
     pub ie: u16,
     pub r_if: u16,
     pub ime: u32,
@@ -110,6 +173,8 @@ pub struct GbaMmu {
     pub io_dirty: bool,
     /// Bit 0 = BG2X/Y written, bit 1 = BG3X/Y written (consumed by `GbaPpu`).
     pub bg_affine_dirty: u8,
+    /// Monotonic counter bumped on every OAM write (keys `GbaPpu` scanline OAM buckets).
+    pub oam_version: u32,
 
     last_cps_key: (u32, u64),
     cached_cps: u32,
@@ -139,6 +204,7 @@ impl GbaMmu {
         io[0x89] = 0x02;
 
         let flash = Flash128::for_rom(&rom_data);
+        let (wait_n16, wait_s16, wait_n32, wait_s32) = compute_waitstate_tables(0);
         Self {
             bios,
             ewram: vec![0u8; 256 * 1024],
@@ -153,6 +219,11 @@ impl GbaMmu {
             timers: [GbaTimer::new(), GbaTimer::new(), GbaTimer::new(), GbaTimer::new()],
             io,
             waitcnt: 0,
+            cached_waitcnt: 0,
+            wait_n16,
+            wait_s16,
+            wait_n32,
+            wait_s32,
             ie: 0,
             r_if: 0,
             ime: 0,
@@ -167,11 +238,63 @@ impl GbaMmu {
             pending_cycles: 0,
             io_dirty: false,
             bg_affine_dirty: 0x03,
+            oam_version: 1,
             last_cps_key: (0, 0),
             cached_cps: 380,
             rom_path: std::path::PathBuf::new(),
             base_dir: std::path::PathBuf::new(),
         }
+    }
+
+    /// Recompute region waitstate tables from `self.waitcnt`.
+    #[inline]
+    pub fn update_waitstate_tables(&mut self) {
+        let (n16, s16, n32, s32) = compute_waitstate_tables(self.waitcnt);
+        self.wait_n16 = n16;
+        self.wait_s16 = s16;
+        self.wait_n32 = n32;
+        self.wait_s32 = s32;
+        self.cached_waitcnt = self.waitcnt;
+    }
+
+    #[inline(always)]
+    fn sync_waitstate_tables(&mut self) {
+        if self.cached_waitcnt != self.waitcnt {
+            self.update_waitstate_tables();
+        }
+    }
+
+    /// O(1) non-sequential 16-bit waitstate lookup for `addr`.
+    #[inline(always)]
+    pub fn waitstates_n16(&mut self, addr: u32) -> u8 {
+        self.sync_waitstate_tables();
+        self.wait_n16[((addr >> 24) & 0x0F) as usize]
+    }
+
+    /// O(1) sequential 16-bit waitstate lookup for `addr`.
+    #[inline(always)]
+    pub fn waitstates_s16(&mut self, addr: u32) -> u8 {
+        self.sync_waitstate_tables();
+        self.wait_s16[((addr >> 24) & 0x0F) as usize]
+    }
+
+    /// O(1) non-sequential 32-bit waitstate lookup for `addr`.
+    #[inline(always)]
+    pub fn waitstates_n32(&mut self, addr: u32) -> u8 {
+        self.sync_waitstate_tables();
+        self.wait_n32[((addr >> 24) & 0x0F) as usize]
+    }
+
+    /// O(1) sequential 32-bit waitstate lookup for `addr`.
+    #[inline(always)]
+    pub fn waitstates_s32(&mut self, addr: u32) -> u8 {
+        self.sync_waitstate_tables();
+        self.wait_s32[((addr >> 24) & 0x0F) as usize]
+    }
+
+    #[inline(always)]
+    pub fn bump_oam_version(&mut self) {
+        self.oam_version = self.oam_version.wrapping_add(1);
     }
 
     #[inline]
@@ -197,6 +320,15 @@ impl GbaMmu {
 
     #[inline]
     fn next_timer_overflow(&self) -> Option<u32> {
+        if ((self.timers[0].control
+            | self.timers[1].control
+            | self.timers[2].control
+            | self.timers[3].control)
+            & 0x0080)
+            == 0
+        {
+            return None;
+        }
         let mut min_ovf: Option<u32> = None;
         for i in 0..4 {
             if let Some(c) = self.timer_cycles_to_overflow(i) {
@@ -264,21 +396,30 @@ impl GbaMmu {
 
     /// O(1) timer advancement (step is already clamped to the earliest overflow).
     fn tick_timers(&mut self, elapsed: u32) {
+        // Fast skip when no timer is enabled.
+        if ((self.timers[0].control
+            | self.timers[1].control
+            | self.timers[2].control
+            | self.timers[3].control)
+            & 0x0080)
+            == 0
+        {
+            return;
+        }
         let mut overflow_signals = [false; 4];
         for i in 0..4 {
-            let enabled = (self.timers[i].control & 0x0080) != 0;
-            if !enabled {
+            let ctrl = self.timers[i].control;
+            if (ctrl & 0x0080) == 0 {
                 self.timers[i].overflowed = false;
                 continue;
             }
-            let cascade = (self.timers[i].control & 0x0004) != 0;
-            let ticks = if cascade {
+            let ticks = if (ctrl & 0x0004) != 0 {
                 (i > 0 && overflow_signals[i - 1]) as u32
             } else {
                 let acc = self.timers[i].cycle_accumulator + elapsed;
-                let prescaler = self.timers[i].get_prescaler();
-                self.timers[i].cycle_accumulator = acc % prescaler;
-                acc / prescaler
+                let sh = TIMER_PRESCALER_SHIFTS[(ctrl & 3) as usize];
+                self.timers[i].cycle_accumulator = acc & ((1u32 << sh) - 1);
+                acc >> sh
             };
             if ticks == 0 {
                 self.timers[i].overflowed = false;
@@ -293,7 +434,7 @@ impl GbaMmu {
                 self.timers[i].overflowed = true;
                 overflow_signals[i] = true;
                 self.apu.on_timer_overflow(i);
-                if (self.timers[i].control & 0x0040) != 0 {
+                if (ctrl & 0x0040) != 0 {
                     self.trigger_interrupt(1 << (3 + i));
                 }
             } else {
@@ -402,14 +543,14 @@ impl GbaMmu {
             }
         }
 
-        // Fast-path: direct slice copy for forward DMA between disjoint contiguous regions.
+        // Fast-path: direct slice copy for forward DMA between contiguous RAM/ROM/VRAM regions
+        // (including same-region non-overlapping bursts via `copy_within`).
         let src0 = self.dma.channels[ch].cur_src;
         let dst0 = self.dma.channels[ch].cur_dest;
         let total_bytes = count.saturating_mul(unit_bytes);
         if !is_fifo
             && src_ctrl == 0
             && (dest_ctrl == 0 || dest_ctrl == 3)
-            && ((src0 >> 24) & 0x0F) != ((dst0 >> 24) & 0x0F)
             && self.dma_copy_contiguous(src0, dst0, total_bytes)
         {
             self.dma.channels[ch].cur_src = src0.wrapping_add(total_bytes);
@@ -468,10 +609,11 @@ impl GbaMmu {
         let s_off = src & 0x00FF_FFFF;
         let d_off = dst & 0x00FF_FFFF;
         let n = bytes as usize;
-        if s_reg == d_reg || n == 0 {
+        if n == 0 {
             return false;
         }
-        // Compute (offset, len) bounds safely first, then copy directly between disjoint fields.
+        // Compute (offset, len) bounds safely first, then copy directly between disjoint fields
+        // or via `copy_within` for non-overlapping same-region bursts.
         let s_range = match s_reg {
             0x02 => mirrored_pow2(&self.ewram, s_off, 0x3_FFFF, bytes).map(|_| (s_off & 0x3_FFFF) as usize),
             0x03 => mirrored_pow2(&self.iwram, s_off, 0x7FFF, bytes).map(|_| (s_off & 0x7FFF) as usize),
@@ -500,6 +642,27 @@ impl GbaMmu {
         };
         let Some(doff) = d_range else { return false };
 
+        if s_reg == d_reg {
+            // Forward `copy_within` is exact when source and destination do not overlap
+            // (and when `doff <= so`); overlapping forward `doff > so` requires word-by-word
+            // order so later reads observe newly written values.
+            if doff > so && doff < so + n {
+                return false;
+            }
+            match s_reg {
+                0x02 => self.ewram.copy_within(so..so + n, doff),
+                0x03 => self.iwram.copy_within(so..so + n, doff),
+                0x05 => self.palette_ram.copy_within(so..so + n, doff),
+                0x06 => self.vram.copy_within(so..so + n, doff),
+                0x07 => {
+                    self.oam.copy_within(so..so + n, doff);
+                    self.bump_oam_version();
+                }
+                _ => return false,
+            }
+            return true;
+        }
+
         macro_rules! copy_to {
             ($src:expr) => {
                 match d_reg {
@@ -507,7 +670,11 @@ impl GbaMmu {
                     0x03 => { self.iwram[doff..doff + n].copy_from_slice($src); true }
                     0x05 => { self.palette_ram[doff..doff + n].copy_from_slice($src); true }
                     0x06 => { self.vram[doff..doff + n].copy_from_slice($src); true }
-                    0x07 => { self.oam[doff..doff + n].copy_from_slice($src); true }
+                    0x07 => {
+                        self.oam[doff..doff + n].copy_from_slice($src);
+                        self.bump_oam_version();
+                        true
+                    }
                     _ => false,
                 }
             };
@@ -517,28 +684,44 @@ impl GbaMmu {
                 0x03 => { self.iwram[doff..doff + n].copy_from_slice(&self.ewram[so..so + n]); true }
                 0x05 => { self.palette_ram[doff..doff + n].copy_from_slice(&self.ewram[so..so + n]); true }
                 0x06 => { self.vram[doff..doff + n].copy_from_slice(&self.ewram[so..so + n]); true }
-                0x07 => { self.oam[doff..doff + n].copy_from_slice(&self.ewram[so..so + n]); true }
+                0x07 => {
+                    self.oam[doff..doff + n].copy_from_slice(&self.ewram[so..so + n]);
+                    self.bump_oam_version();
+                    true
+                }
                 _ => false,
             },
             0x03 => match d_reg {
                 0x02 => { self.ewram[doff..doff + n].copy_from_slice(&self.iwram[so..so + n]); true }
                 0x05 => { self.palette_ram[doff..doff + n].copy_from_slice(&self.iwram[so..so + n]); true }
                 0x06 => { self.vram[doff..doff + n].copy_from_slice(&self.iwram[so..so + n]); true }
-                0x07 => { self.oam[doff..doff + n].copy_from_slice(&self.iwram[so..so + n]); true }
+                0x07 => {
+                    self.oam[doff..doff + n].copy_from_slice(&self.iwram[so..so + n]);
+                    self.bump_oam_version();
+                    true
+                }
                 _ => false,
             },
             0x05 => match d_reg {
                 0x02 => { self.ewram[doff..doff + n].copy_from_slice(&self.palette_ram[so..so + n]); true }
                 0x03 => { self.iwram[doff..doff + n].copy_from_slice(&self.palette_ram[so..so + n]); true }
                 0x06 => { self.vram[doff..doff + n].copy_from_slice(&self.palette_ram[so..so + n]); true }
-                0x07 => { self.oam[doff..doff + n].copy_from_slice(&self.palette_ram[so..so + n]); true }
+                0x07 => {
+                    self.oam[doff..doff + n].copy_from_slice(&self.palette_ram[so..so + n]);
+                    self.bump_oam_version();
+                    true
+                }
                 _ => false,
             },
             0x06 => match d_reg {
                 0x02 => { self.ewram[doff..doff + n].copy_from_slice(&self.vram[so..so + n]); true }
                 0x03 => { self.iwram[doff..doff + n].copy_from_slice(&self.vram[so..so + n]); true }
                 0x05 => { self.palette_ram[doff..doff + n].copy_from_slice(&self.vram[so..so + n]); true }
-                0x07 => { self.oam[doff..doff + n].copy_from_slice(&self.vram[so..so + n]); true }
+                0x07 => {
+                    self.oam[doff..doff + n].copy_from_slice(&self.vram[so..so + n]);
+                    self.bump_oam_version();
+                    true
+                }
                 _ => false,
             },
             0x07 => match d_reg {
@@ -590,7 +773,7 @@ impl GbaMmu {
                             let shift = (offset & 0x1) * 8;
                             let t = &self.timers[idx];
                             let counter = if (t.control & 0x0080) != 0 && (t.control & 0x0004) == 0 {
-                                let ticks = (t.cycle_accumulator + self.pending_cycles) / t.get_prescaler();
+                                let ticks = (t.cycle_accumulator + self.pending_cycles) >> t.prescaler_shift();
                                 t.counter as u32 + ticks
                             } else {
                                 t.counter as u32
@@ -716,8 +899,14 @@ impl GbaMmu {
             0x201 => self.ie = (self.ie & 0x00FF) | ((value as u16) << 8),
             0x202 => self.r_if &= !(value as u16),
             0x203 => self.r_if &= !((value as u16) << 8),
-            0x204 => self.waitcnt = (self.waitcnt & 0xFF00) | value as u16,
-            0x205 => self.waitcnt = (self.waitcnt & 0x00FF) | ((value as u16) << 8),
+            0x204 => {
+                self.waitcnt = (self.waitcnt & 0xFF00) | value as u16;
+                self.update_waitstate_tables();
+            }
+            0x205 => {
+                self.waitcnt = (self.waitcnt & 0x00FF) | ((value as u16) << 8);
+                self.update_waitstate_tables();
+            }
             0x208..=0x20B => {
                 let shift = (offset - 0x208) * 8;
                 self.ime = (self.ime & !(0xFF << shift)) | ((value as u32) << shift);
@@ -772,7 +961,10 @@ impl GbaMmu {
                 let o = vram_offset(off);
                 if o + n as usize <= 0x1_8000 { self.vram.get_mut(o..o + n as usize) } else { None }
             }
-            0x07 => mirrored_pow2_mut(&mut self.oam, off, 0x3FF, n),
+            0x07 => {
+                self.oam_version = self.oam_version.wrapping_add(1);
+                mirrored_pow2_mut(&mut self.oam, off, 0x3FF, n)
+            }
             _ => None,
         }
     }
@@ -889,7 +1081,10 @@ impl GbaMmu {
     pub fn clear_iwram_safe(&mut self) { self.iwram[..0x7E00].fill(0); }
     pub fn clear_palette_ram(&mut self) { self.palette_ram.fill(0); }
     pub fn clear_vram(&mut self) { self.vram.fill(0); }
-    pub fn clear_oam(&mut self) { self.oam.fill(0); }
+    pub fn clear_oam(&mut self) {
+        self.oam.fill(0);
+        self.bump_oam_version();
+    }
     pub fn reset_sio_registers(&mut self) { self.io[0x120..0x130].fill(0); }
 
     pub fn reset_sound_registers(&mut self) {
@@ -1160,5 +1355,41 @@ mod tests {
         mmu.reset_sound_registers();
         assert_eq!(mmu.apu.resampler.output_hz(), 48_000.0);
         assert_eq!(mmu.last_cps_key, (0, 0));
+    }
+
+    #[test]
+    fn waitstate_luts_dma_same_region_and_oam_version() {
+        let mut mmu = GbaMmu::new(vec![]);
+        // WS0 N=2 (bits 3..2=2), S=1 (bit 4=1), SRAM=3 (bits 1..0=1)
+        mmu.write_halfword(0x0400_0204, 0x0019);
+        assert_eq!(mmu.waitstates_n16(0x0800_0000), 2);
+        assert_eq!(mmu.waitstates_s16(0x0800_0000), 1);
+        assert_eq!(mmu.waitstates_n32(0x0800_0000), 4);
+        assert_eq!(mmu.waitstates_s32(0x0800_0000), 3);
+        assert_eq!(mmu.waitstates_n16(0x0E00_0000), 3);
+        // External mutation (e.g. savestate restore) auto-resyncs LUTs.
+        mmu.waitcnt = 0x0003;
+        assert_eq!(mmu.waitstates_n16(0x0E00_0000), 8);
+        assert_eq!(mmu.waitstates_n16(0x0800_0000), 4);
+
+        // Same-region non-overlapping DMA burst via copy_within.
+        for i in 0..16u8 {
+            mmu.ewram[i as usize] = 0x40 + i;
+        }
+        assert!(mmu.dma_copy_contiguous(0x0200_0000, 0x0200_0100, 16));
+        assert_eq!(&mmu.ewram[0x100..0x110], &mmu.ewram[0x00..0x10]);
+        // Overlapping forward DMA falls back safely to word-by-word copy.
+        assert!(!mmu.dma_copy_contiguous(0x0200_0000, 0x0200_0004, 16));
+
+        // OAM version bumps on CPU write, DMA copy, and clear.
+        let v0 = mmu.oam_version;
+        mmu.write_halfword(0x0700_0000, 0x1234);
+        assert_ne!(mmu.oam_version, v0);
+        let v1 = mmu.oam_version;
+        assert!(mmu.dma_copy_contiguous(0x0200_0000, 0x0700_0000, 8));
+        assert_ne!(mmu.oam_version, v1);
+        let v2 = mmu.oam_version;
+        mmu.clear_oam();
+        assert_ne!(mmu.oam_version, v2);
     }
 }

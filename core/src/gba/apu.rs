@@ -1,5 +1,5 @@
 use crate::psg::{
-    active_mask, cycles_to_next_edge, frame_sequencer_step, mix_stereo, power_off_channels,
+    active_mask, cycles_to_next_edge, frame_sequencer_step, power_off_channels,
     write_channel_register, NoiseChannel, Square1Channel, Square2Channel, WaveChannel,
 };
 
@@ -392,76 +392,27 @@ impl GbaApu {
     }
 
     pub fn tick(&mut self, cycles: u32, audio_buffer: &mut [i16], audio_offset: usize, speed: f32) {
-        let cycles_per_sample = self.cycles_per_sample(speed);
         if (self.soundcnt_x & 0x80) == 0 {
             self.cycles_since_overflow_a = self.cycles_since_overflow_a.saturating_add(cycles);
             self.cycles_since_overflow_b = self.cycles_since_overflow_b.saturating_add(cycles);
             if !self.skip_audio_mix {
+                let cycles_per_sample = self.cycles_per_sample(speed);
                 self.resampler
                     .tick(cycles, 0.0, 0.0, cycles_per_sample, audio_buffer, audio_offset);
             }
             return;
         }
 
-        let mut rem = cycles;
-        while rem > 0 {
-            let edge = if self.skip_audio_mix {
-                None
-            } else {
-                cycles_to_next_edge(&self.ch1, &self.ch2, &self.ch3, &self.ch4, self.frame_seq_timer)
-            };
-            let sub = match edge {
-                Some(edge_gbc) => rem
-                    .min((edge_gbc * 4).saturating_sub(self.psg_cycle_acc))
-                    .max(1),
-                None => rem,
-            };
-
-            if !self.skip_audio_mix {
-                let (left, right) = self.current_mix(sub / 2);
-                self.resampler.tick(
-                    sub,
-                    left as f64,
-                    right as f64,
-                    cycles_per_sample,
-                    audio_buffer,
-                    audio_offset,
-                );
-            }
-            self.cycles_since_overflow_a = self.cycles_since_overflow_a.saturating_add(sub);
-            self.cycles_since_overflow_b = self.cycles_since_overflow_b.saturating_add(sub);
-
-            self.psg_cycle_acc += sub;
-            let gbc_cycles = self.psg_cycle_acc >> 2;
-            self.psg_cycle_acc &= 3;
-            if gbc_cycles > 0 {
-                let prev_ptr = self.ch3.sample_pointer;
-                self.ch1.tick_period(gbc_cycles);
-                self.ch2.tick_period(gbc_cycles);
-                self.ch3.tick_period(gbc_cycles);
-                self.ch4.tick_period(gbc_cycles);
-                if self.wave_dim && self.ch3.enabled && self.ch3.sample_pointer < prev_ptr {
-                    self.wave_bank ^= 1;
-                    self.ch3.wave_ram = self.wave_ram_banks[self.wave_bank];
-                }
-
-                self.frame_seq_timer += gbc_cycles;
-                while self.frame_seq_timer >= 8192 {
-                    self.frame_seq_timer -= 8192;
-                    let step = self.frame_seq_step;
-                    self.frame_seq_step = (step + 1) & 7;
-                    frame_sequencer_step(step, &mut self.ch1, &mut self.ch2, &mut self.ch3, &mut self.ch4);
-                }
-            }
-
-            rem -= sub;
+        // Fast-forward intermediate frame: advance timers/PSG/frame sequencer without mixing.
+        if self.skip_audio_mix {
+            self.cycles_since_overflow_a = self.cycles_since_overflow_a.saturating_add(cycles);
+            self.cycles_since_overflow_b = self.cycles_since_overflow_b.saturating_add(cycles);
+            self.advance_psg(cycles);
+            return;
         }
-    }
 
-    fn current_mix(&self, ds_mid: u32) -> (f32, f32) {
+        let cycles_per_sample = self.cycles_per_sample(speed);
         let h = self.soundcnt_h;
-        // Re-sync cached reciprocals only if an external path (e.g., savestate restore)
-        // mutated `overflow_period_*` directly without going through `set_overflow_period`.
         let inv_a = if self.overflow_period_a == 0 {
             0.0
         } else if self.inv_period_a != 0.0 {
@@ -476,38 +427,370 @@ impl GbaApu {
         } else {
             1.0 / self.overflow_period_b as f32
         };
+        let gain_a = (1.0 / 128.0) * if (h & 0x0004) != 0 { DS_GAIN } else { DS_GAIN * 0.5 };
+        let gain_b = (1.0 / 128.0) * if (h & 0x0008) != 0 { DS_GAIN } else { DS_GAIN * 0.5 };
+        let a_to_l = (h & 0x0200) != 0;
+        let a_to_r = (h & 0x0100) != 0;
+        let b_to_l = (h & 0x2000) != 0;
+        let b_to_r = (h & 0x1000) != 0;
+        let psg_ratio = match h & 0x03 {
+            0 => 0.25,
+            1 => 0.5,
+            _ => 1.0,
+        } * PSG_GAIN;
+        let bias = (self.soundbias & SOUNDBIAS_LEVEL_MASK) as f32;
+        let cps = if cycles_per_sample > 0.0 { cycles_per_sample } else { 1.0 };
 
-        let ds_val = |prev: i8, cur: i8, age: u32, inv_p: f32, vol_100: bool| -> f32 {
-            let raw = if inv_p == 0.0 {
-                cur as f32
-            } else {
-                let frac = (age.saturating_add(ds_mid) as f32 * inv_p).min(1.0);
-                let p = prev as f32;
-                p + (cur as f32 - p) * frac
-            };
-            raw * (1.0 / 128.0) * if vol_100 { DS_GAIN } else { DS_GAIN * 0.5 }
+        let ds_const_a = inv_a == 0.0 || self.prev_sample_a == self.current_sample_a;
+        let ds_const_b = inv_b == 0.0 || self.prev_sample_b == self.current_sample_b;
+        let sa_cur = self.current_sample_a as f32 * gain_a;
+        let sb_cur = self.current_sample_b as f32 * gain_b;
+        let sa_prev = self.prev_sample_a as f32 * gain_a;
+        let sb_prev = self.prev_sample_b as f32 * gain_b;
+        let sa_slope = (sa_cur - sa_prev) * inv_a;
+        let sb_slope = (sb_cur - sb_prev) * inv_b;
+        let ds_period_a = self.overflow_period_a;
+        let ds_period_b = self.overflow_period_b;
+        let ds_const_l = (if ds_const_a && a_to_l { sa_cur } else { 0.0 })
+            + (if ds_const_b && b_to_l { sb_cur } else { 0.0 });
+        let ds_const_r = (if ds_const_a && a_to_r { sa_cur } else { 0.0 })
+            + (if ds_const_b && b_to_r { sb_cur } else { 0.0 });
+
+        let psg_lm = (((self.nr50 >> 4) & 0x07) as f32 + 1.0) * (1.0 / 32.0) * psg_ratio;
+        let psg_rm = ((self.nr50 & 0x07) as f32 + 1.0) * (1.0 / 32.0) * psg_ratio;
+        let nr51 = self.nr51;
+
+        // Cached per-channel amplitudes and periods eliminate `/` and `%` on every PSG edge.
+        let mut amp = [
+            self.ch1.get_amplitude(),
+            self.ch2.get_amplitude(),
+            self.ch3.get_amplitude(),
+            self.ch4.get_amplitude(),
+        ];
+        let mut on_mask = (self.ch1.enabled as u8)
+            | ((self.ch2.enabled as u8) << 1)
+            | (((self.ch3.enabled && self.ch3.dac_enabled) as u8) << 2)
+            | ((self.ch4.enabled as u8) << 3);
+        let mut psg_l_raw = 0.0f32;
+        let mut psg_r_raw = 0.0f32;
+        for (i, &a) in amp.iter().enumerate() {
+            if (nr51 & (0x10 << i)) != 0 { psg_l_raw += a; }
+            if (nr51 & (0x01 << i)) != 0 { psg_r_raw += a; }
+        }
+        let mut psg_l = psg_l_raw * psg_lm;
+        let mut psg_r = psg_r_raw * psg_rm;
+        let mut p1 = ((2048 - (self.ch1.period & 0x07FF)) as u32) * 4;
+        let mut p2 = ((2048 - (self.ch2.period & 0x07FF)) as u32) * 4;
+        let mut p3 = ((2048 - (self.ch3.period & 0x07FF)) as u32) * 2;
+        let mut p4 = {
+            let d = if self.ch4.divisor == 0 { 8 } else { (self.ch4.divisor as u32) * 16 };
+            d << (self.ch4.shift_clock & 0x0F)
         };
+        let mut t1 = self.ch1.period_timer as u32;
+        let mut t2 = self.ch2.period_timer as u32;
+        let mut t3 = self.ch3.period_timer as u32;
+        let mut t4 = self.ch4.period_timer;
+        let mut age_a = self.cycles_since_overflow_a;
+        let mut age_b = self.cycles_since_overflow_b;
+        let mut psg_acc = self.psg_cycle_acc;
+        let mut fs_timer = self.frame_seq_timer;
+        let check_wave_dim = self.wave_dim;
 
-        let sa = ds_val(self.prev_sample_a, self.current_sample_a, self.cycles_since_overflow_a, inv_a, (h & 0x0004) != 0);
-        let sb = ds_val(self.prev_sample_b, self.current_sample_b, self.cycles_since_overflow_b, inv_b, (h & 0x0008) != 0);
+        let mut acc = self.resampler.cycle_accumulator();
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        let mut rem = cycles;
+        let mut first_edge = if on_mask == 0 {
+            None
+        } else {
+            cycles_to_next_edge(&self.ch1, &self.ch2, &self.ch3, &self.ch4, fs_timer)
+        };
+        while rem > 0 {
+            let edge_gbc = if let Some(fe) = first_edge.take() {
+                Some(fe)
+            } else if on_mask == 0 {
+                None
+            } else {
+                let mut m = 8192u32.saturating_sub(fs_timer).max(1);
+                if (on_mask & 1) != 0 { m = m.min(t1.max(1)); }
+                if (on_mask & 2) != 0 { m = m.min(t2.max(1)); }
+                if (on_mask & 4) != 0 { m = m.min(t3.max(1)); }
+                if (on_mask & 8) != 0 { m = m.min(t4.max(1)); }
+                Some(m)
+            };
+            let sub = match edge_gbc {
+                Some(e) => rem.min((e * 4).saturating_sub(psg_acc)).max(1),
+                None => rem,
+            };
 
-        let mut left = (if (h & 0x0200) != 0 { sa } else { 0.0 }) + (if (h & 0x2000) != 0 { sb } else { 0.0 });
-        let mut right = (if (h & 0x0100) != 0 { sa } else { 0.0 }) + (if (h & 0x1000) != 0 { sb } else { 0.0 });
+            let ds_mid = sub >> 1;
+            let mut left = ds_const_l + psg_l;
+            let mut right = ds_const_r + psg_r;
+            if !ds_const_a {
+                let am = age_a.saturating_add(ds_mid);
+                let sa = if am >= ds_period_a { sa_cur } else { sa_prev + am as f32 * sa_slope };
+                if a_to_l { left += sa; }
+                if a_to_r { right += sa; }
+            }
+            if !ds_const_b {
+                let bm = age_b.saturating_add(ds_mid);
+                let sb = if bm >= ds_period_b { sb_cur } else { sb_prev + bm as f32 * sb_slope };
+                if b_to_l { left += sb; }
+                if b_to_r { right += sb; }
+            }
+            let l_out = (((left * 512.0 + bias).clamp(0.0, 1023.0) - bias) * (1.0 / 512.0)) as f64;
+            let r_out = (((right * 512.0 + bias).clamp(0.0, 1023.0) - bias) * (1.0 / 512.0)) as f64;
 
-        let (psg_l, psg_r) = mix_stereo(&self.ch1, &self.ch2, &self.ch3, &self.ch4, self.nr50, self.nr51);
-        if psg_l != 0.0 || psg_r != 0.0 {
-            let psg_ratio = match h & 0x03 {
-                0 => 0.25,
-                1 => 0.5,
-                _ => 1.0,
-            } * PSG_GAIN;
-            left += psg_l * psg_ratio;
-            right += psg_r * psg_ratio;
+            let sub_f = sub as f64;
+            let needed = cps - acc;
+            if sub_f < needed {
+                sum_l += l_out * sub_f;
+                sum_r += r_out * sub_f;
+                acc += sub_f;
+            } else {
+                let mut sub_rem = sub_f;
+                while sub_rem > 0.0 {
+                    let need = cps - acc;
+                    if sub_rem >= need {
+                        sum_l += l_out * need;
+                        sum_r += r_out * need;
+                        self.resampler.emit_weighted_sample(sum_l, sum_r, cps, audio_buffer, audio_offset);
+                        sum_l = 0.0;
+                        sum_r = 0.0;
+                        acc = 0.0;
+                        sub_rem -= need;
+                    } else {
+                        sum_l += l_out * sub_rem;
+                        sum_r += r_out * sub_rem;
+                        acc += sub_rem;
+                        sub_rem = 0.0;
+                    }
+                }
+            }
+
+            age_a = age_a.saturating_add(sub);
+            age_b = age_b.saturating_add(sub);
+            psg_acc += sub;
+            let gbc = psg_acc >> 2;
+            psg_acc &= 3;
+            if gbc > 0 {
+                let mut dirty_psg = false;
+                if (on_mask & 1) != 0 {
+                    if gbc < t1 {
+                        t1 -= gbc;
+                    } else if gbc == t1 {
+                        self.ch1.duty_pointer = (self.ch1.duty_pointer + 1) & 7;
+                        t1 = p1;
+                        let na = self.ch1.get_amplitude();
+                        if na != amp[0] {
+                            let d = na - amp[0];
+                            amp[0] = na;
+                            if (nr51 & 0x10) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x01) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    } else {
+                        self.ch1.period_timer = t1 as u16;
+                        self.ch1.tick_period(gbc);
+                        t1 = self.ch1.period_timer as u32;
+                        let na = self.ch1.get_amplitude();
+                        if na != amp[0] {
+                            let d = na - amp[0];
+                            amp[0] = na;
+                            if (nr51 & 0x10) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x01) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    }
+                }
+                if (on_mask & 2) != 0 {
+                    if gbc < t2 {
+                        t2 -= gbc;
+                    } else if gbc == t2 {
+                        self.ch2.duty_pointer = (self.ch2.duty_pointer + 1) & 7;
+                        t2 = p2;
+                        let na = self.ch2.get_amplitude();
+                        if na != amp[1] {
+                            let d = na - amp[1];
+                            amp[1] = na;
+                            if (nr51 & 0x20) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x02) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    } else {
+                        self.ch2.period_timer = t2 as u16;
+                        self.ch2.tick_period(gbc);
+                        t2 = self.ch2.period_timer as u32;
+                        let na = self.ch2.get_amplitude();
+                        if na != amp[1] {
+                            let d = na - amp[1];
+                            amp[1] = na;
+                            if (nr51 & 0x20) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x02) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    }
+                }
+                if (on_mask & 4) != 0 {
+                    let prev_ptr = self.ch3.sample_pointer;
+                    if gbc < t3 {
+                        t3 -= gbc;
+                    } else if gbc == t3 {
+                        self.ch3.sample_pointer = (prev_ptr + 1) & 31;
+                        t3 = p3;
+                        if check_wave_dim && self.ch3.sample_pointer < prev_ptr {
+                            self.wave_bank ^= 1;
+                            self.ch3.wave_ram = self.wave_ram_banks[self.wave_bank];
+                        }
+                        let na = self.ch3.get_amplitude();
+                        if na != amp[2] {
+                            let d = na - amp[2];
+                            amp[2] = na;
+                            if (nr51 & 0x40) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x04) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    } else {
+                        self.ch3.period_timer = t3 as u16;
+                        self.ch3.tick_period(gbc);
+                        t3 = self.ch3.period_timer as u32;
+                        if check_wave_dim && self.ch3.sample_pointer < prev_ptr {
+                            self.wave_bank ^= 1;
+                            self.ch3.wave_ram = self.wave_ram_banks[self.wave_bank];
+                        }
+                        let na = self.ch3.get_amplitude();
+                        if na != amp[2] {
+                            let d = na - amp[2];
+                            amp[2] = na;
+                            if (nr51 & 0x40) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x04) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    }
+                }
+                if (on_mask & 8) != 0 {
+                    if gbc < t4 {
+                        t4 -= gbc;
+                    } else if gbc == t4 {
+                        let lfsr = self.ch4.lfsr;
+                        let xor = (lfsr ^ (lfsr >> 1)) & 1;
+                        let mut next_lfsr = (lfsr >> 1) | (xor << 14);
+                        if self.ch4.width_7bit {
+                            next_lfsr = (next_lfsr & !(1 << 6)) | (xor << 6);
+                        }
+                        self.ch4.lfsr = next_lfsr;
+                        t4 = p4;
+                        let na = self.ch4.get_amplitude();
+                        if na != amp[3] {
+                            let d = na - amp[3];
+                            amp[3] = na;
+                            if (nr51 & 0x80) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x08) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    } else {
+                        self.ch4.period_timer = t4;
+                        self.ch4.tick_period(gbc);
+                        t4 = self.ch4.period_timer;
+                        let na = self.ch4.get_amplitude();
+                        if na != amp[3] {
+                            let d = na - amp[3];
+                            amp[3] = na;
+                            if (nr51 & 0x80) != 0 { psg_l_raw += d; }
+                            if (nr51 & 0x08) != 0 { psg_r_raw += d; }
+                            dirty_psg = true;
+                        }
+                    }
+                }
+
+                fs_timer += gbc;
+                if fs_timer >= 8192 {
+                    while fs_timer >= 8192 {
+                        fs_timer -= 8192;
+                        let step = self.frame_seq_step;
+                        self.frame_seq_step = (step + 1) & 7;
+                        frame_sequencer_step(step, &mut self.ch1, &mut self.ch2, &mut self.ch3, &mut self.ch4);
+                    }
+                    amp = [
+                        self.ch1.get_amplitude(),
+                        self.ch2.get_amplitude(),
+                        self.ch3.get_amplitude(),
+                        self.ch4.get_amplitude(),
+                    ];
+                    on_mask = (self.ch1.enabled as u8)
+                        | ((self.ch2.enabled as u8) << 1)
+                        | (((self.ch3.enabled && self.ch3.dac_enabled) as u8) << 2)
+                        | ((self.ch4.enabled as u8) << 3);
+                    p1 = ((2048 - (self.ch1.period & 0x07FF)) as u32) * 4;
+                    p2 = ((2048 - (self.ch2.period & 0x07FF)) as u32) * 4;
+                    p3 = ((2048 - (self.ch3.period & 0x07FF)) as u32) * 2;
+                    p4 = {
+                        let d = if self.ch4.divisor == 0 { 8 } else { (self.ch4.divisor as u32) * 16 };
+                        d << (self.ch4.shift_clock & 0x0F)
+                    };
+                    psg_l_raw = 0.0;
+                    psg_r_raw = 0.0;
+                    for (i, &a) in amp.iter().enumerate() {
+                        if (nr51 & (0x10 << i)) != 0 { psg_l_raw += a; }
+                        if (nr51 & (0x01 << i)) != 0 { psg_r_raw += a; }
+                    }
+                    dirty_psg = true;
+                }
+                if dirty_psg {
+                    psg_l = psg_l_raw * psg_lm;
+                    psg_r = psg_r_raw * psg_rm;
+                }
+            }
+
+            rem -= sub;
+        }
+        self.ch1.period_timer = t1 as u16;
+        self.ch2.period_timer = t2 as u16;
+        self.ch3.period_timer = t3 as u16;
+        self.ch4.period_timer = t4;
+        self.cycles_since_overflow_a = age_a;
+        self.cycles_since_overflow_b = age_b;
+        self.psg_cycle_acc = psg_acc;
+        self.frame_seq_timer = fs_timer;
+        if sum_l != 0.0 || sum_r != 0.0 || acc > self.resampler.cycle_accumulator() {
+            self.resampler.add_partial(acc - self.resampler.cycle_accumulator(), sum_l, sum_r);
+        }
+    }
+
+    #[inline]
+    fn advance_psg(&mut self, cycles: u32) {
+        self.psg_cycle_acc += cycles;
+        let gbc_cycles = self.psg_cycle_acc >> 2;
+        self.psg_cycle_acc &= 3;
+        if gbc_cycles == 0 {
+            return;
+        }
+        let check_wave_dim = self.wave_dim && self.ch3.enabled;
+        let prev_ptr = self.ch3.sample_pointer;
+        if self.ch1.enabled {
+            self.ch1.tick_period(gbc_cycles);
+        }
+        if self.ch2.enabled {
+            self.ch2.tick_period(gbc_cycles);
+        }
+        if self.ch3.enabled && self.ch3.dac_enabled {
+            self.ch3.tick_period(gbc_cycles);
+        }
+        if self.ch4.enabled {
+            self.ch4.tick_period(gbc_cycles);
+        }
+        if check_wave_dim && self.ch3.sample_pointer < prev_ptr {
+            self.wave_bank ^= 1;
+            self.ch3.wave_ram = self.wave_ram_banks[self.wave_bank];
         }
 
-        let bias = (self.soundbias & SOUNDBIAS_LEVEL_MASK) as f32;
-        let apply_bias = |s: f32| ((s * 512.0 + bias).clamp(0.0, 1023.0) - bias) * (1.0 / 512.0);
-        (apply_bias(left), apply_bias(right))
+        self.frame_seq_timer += gbc_cycles;
+        while self.frame_seq_timer >= 8192 {
+            self.frame_seq_timer -= 8192;
+            let step = self.frame_seq_step;
+            self.frame_seq_step = (step + 1) & 7;
+            frame_sequencer_step(step, &mut self.ch1, &mut self.ch2, &mut self.ch3, &mut self.ch4);
+        }
     }
 }
 
@@ -610,5 +893,26 @@ mod tests {
         apu.overflow_period_a = 200;
         apu.reset_ds_a_interpolation();
         assert_eq!((apu.prev_sample_a, apu.current_sample_a, apu.overflow_period_a), (20, 20, 0));
+    }
+
+    #[test]
+    fn incremental_psg_ch4_and_skip_mode_advance_cleanly() {
+        let mut apu = GbaApu::new();
+        apu.soundcnt_h = 0x0002;
+        apu.write_psg_register(0x80, 0x77);
+        apu.write_psg_register(0x81, 0x88); // ch4 stereo
+        apu.write_psg_register(0x78, 0x00);
+        apu.write_psg_register(0x79, 0xF0);
+        apu.write_psg_register(0x7C, 0x01); // fast period = 16
+        apu.write_psg_register(0x7D, 0x80); // trigger
+        let mut buf = vec![0i16; 4096];
+        apu.tick(2048, &mut buf, 0, 1.0);
+        assert!(apu.resampler.sample_count >= 5);
+        assert_ne!(apu.ch4.lfsr, 0x7FFF);
+
+        let lfsr_before = apu.ch4.lfsr;
+        apu.set_skip_audio_mix(true);
+        apu.tick(1024, &mut buf, 0, 6.0);
+        assert_ne!(apu.ch4.lfsr, lfsr_before);
     }
 }

@@ -330,6 +330,1342 @@ const FLAG_I: u32 = 1 << 7;
 const _FLAG_F: u32 = 1 << 6;
 const FLAG_T: u32 = 1 << 5;
 
+/// Register-cached lazy NZCV flags for the GBA-only fast interpreter path.
+///
+/// Avoids four separate read-modify-write operations on `cpsr` per arithmetic
+/// instruction; `sync_into` repacks exact ARM `NZCV` bits on slice exit or
+/// cold instructions (`MRS`/`MSR`/`SWI`/`IRQ`).
+#[derive(Clone, Copy)]
+struct GbaFlags {
+    /// Bit 31 holds N.
+    n_sign: u32,
+    /// `0` means Z=1; any non-zero value means Z=0.
+    z_val: u32,
+    /// Strictly `0` or `1`.
+    c: u32,
+    /// Bit 31 holds V.
+    v: u32,
+}
+
+impl GbaFlags {
+    #[inline(always)]
+    fn from_cpsr(cpsr: u32) -> Self {
+        Self {
+            n_sign: cpsr,
+            z_val: (!cpsr) & FLAG_Z,
+            c: (cpsr >> 29) & 1,
+            v: cpsr << 3,
+        }
+    }
+
+    #[inline(always)]
+    fn sync_into(self, cpsr: u32) -> u32 {
+        let nzcv = (self.n_sign & FLAG_N)
+            | (if self.z_val == 0 { FLAG_Z } else { 0 })
+            | (self.c << 29)
+            | ((self.v & 0x8000_0000) >> 3);
+        (cpsr & 0x0FFF_FFFF) | nzcv
+    }
+
+    #[inline(always)]
+    fn set_nz(&mut self, r: u32) {
+        self.n_sign = r;
+        self.z_val = r;
+    }
+
+    #[inline(always)]
+    fn set_nzc(&mut self, r: u32, carry: bool) {
+        self.n_sign = r;
+        self.z_val = r;
+        self.c = carry as u32;
+    }
+
+    #[inline(always)]
+    fn add_s(&mut self, a: u32, b: u32) -> u32 {
+        let (r, carry) = a.overflowing_add(b);
+        self.n_sign = r;
+        self.z_val = r;
+        self.c = carry as u32;
+        self.v = !(a ^ b) & (a ^ r);
+        r
+    }
+
+    #[inline(always)]
+    fn sub_s(&mut self, a: u32, b: u32) -> u32 {
+        let (r, borrow) = a.overflowing_sub(b);
+        self.n_sign = r;
+        self.z_val = r;
+        self.c = (!borrow) as u32;
+        self.v = (a ^ b) & (a ^ r);
+        r
+    }
+
+    #[inline(always)]
+    fn adc_s(&mut self, a: u32, b: u32) -> u32 {
+        let sum = (a as u64) + (b as u64) + (self.c as u64);
+        let r = sum as u32;
+        self.n_sign = r;
+        self.z_val = r;
+        self.c = (sum >> 32) as u32;
+        self.v = !(a ^ b) & (a ^ r);
+        r
+    }
+
+    #[inline(always)]
+    fn sbc_s(&mut self, a: u32, b: u32) -> u32 {
+        let sum = (a as u64) + ((!b) as u64) + (self.c as u64);
+        let r = sum as u32;
+        self.n_sign = r;
+        self.z_val = r;
+        self.c = (sum >> 32) as u32;
+        self.v = (a ^ b) & (a ^ r);
+        r
+    }
+
+    #[inline(always)]
+    fn check_cond(self, cond: u32) -> bool {
+        match cond {
+            0x0 => self.z_val == 0,
+            0x1 => self.z_val != 0,
+            0x2 => self.c != 0,
+            0x3 => self.c == 0,
+            0x4 => (self.n_sign as i32) < 0,
+            0x5 => (self.n_sign as i32) >= 0,
+            0x6 => (self.v as i32) < 0,
+            0x7 => (self.v as i32) >= 0,
+            0x8 => self.c != 0 && self.z_val != 0,
+            0x9 => self.c == 0 || self.z_val == 0,
+            0xA => ((self.n_sign ^ self.v) as i32) >= 0,
+            0xB => ((self.n_sign ^ self.v) as i32) < 0,
+            0xC => self.z_val != 0 && ((self.n_sign ^ self.v) as i32) >= 0,
+            0xD => self.z_val == 0 || ((self.n_sign ^ self.v) as i32) < 0,
+            _ => true,
+        }
+    }
+}
+
+enum FastExit {
+    BudgetDone,
+    BranchOutside { new_pc: u32, new_thumb: bool },
+    ColdInstr { inst: u32 },
+    NeedFallback,
+}
+
+#[inline(always)]
+fn fast_read_u32(addr: u32, rom: &[u8], iwram: &[u8; 0x8000], ewram: &[u8; 0x4_0000]) -> Option<u32> {
+    let hi = addr & 0xFF00_0003;
+    if hi == 0x0300_0000 {
+        let i = (addr & 0x7FFC) as usize;
+        return Some(u32::from_le_bytes([iwram[i], iwram[i + 1], iwram[i + 2], iwram[i + 3]]));
+    }
+    if hi == 0x0200_0000 {
+        let i = (addr & 0x3_FFFC) as usize;
+        return Some(u32::from_le_bytes([ewram[i], ewram[i + 1], ewram[i + 2], ewram[i + 3]]));
+    }
+    let reg = addr >> 24;
+    if (0x08..=0x0C).contains(&reg) && (addr & 3) == 0 {
+        let off = (addr & 0x00FF_FFFF) as usize;
+        if (reg != 0x08 || off > 0xC8) && off + 4 <= rom.len() {
+            return Some(u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]]));
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn fast_write_u32(addr: u32, val: u32, iwram: &mut [u8; 0x8000], ewram: &mut [u8; 0x4_0000]) -> bool {
+    let hi = addr & 0xFF00_0003;
+    if hi == 0x0300_0000 {
+        let i = (addr & 0x7FFC) as usize;
+        iwram[i..i + 4].copy_from_slice(&val.to_le_bytes());
+        return true;
+    }
+    if hi == 0x0200_0000 {
+        let i = (addr & 0x3_FFFC) as usize;
+        ewram[i..i + 4].copy_from_slice(&val.to_le_bytes());
+        return true;
+    }
+    false
+}
+
+#[inline(always)]
+fn fast_read_u16(addr: u32, rom: &[u8], iwram: &[u8; 0x8000], ewram: &[u8; 0x4_0000]) -> Option<u16> {
+    let hi = addr & 0xFF00_0001;
+    if hi == 0x0300_0000 {
+        let i = (addr & 0x7FFE) as usize;
+        return Some(u16::from_le_bytes([iwram[i], iwram[i + 1]]));
+    }
+    if hi == 0x0200_0000 {
+        let i = (addr & 0x3_FFFE) as usize;
+        return Some(u16::from_le_bytes([ewram[i], ewram[i + 1]]));
+    }
+    let reg = addr >> 24;
+    if (0x08..=0x0C).contains(&reg) && (addr & 1) == 0 {
+        let off = (addr & 0x00FF_FFFF) as usize;
+        if (reg != 0x08 || off > 0xC8) && off + 2 <= rom.len() {
+            return Some(u16::from_le_bytes([rom[off], rom[off + 1]]));
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn fast_write_u16(addr: u32, val: u16, iwram: &mut [u8; 0x8000], ewram: &mut [u8; 0x4_0000]) -> bool {
+    let hi = addr & 0xFF00_0001;
+    if hi == 0x0300_0000 {
+        let i = (addr & 0x7FFE) as usize;
+        iwram[i..i + 2].copy_from_slice(&val.to_le_bytes());
+        return true;
+    }
+    if hi == 0x0200_0000 {
+        let i = (addr & 0x3_FFFE) as usize;
+        ewram[i..i + 2].copy_from_slice(&val.to_le_bytes());
+        return true;
+    }
+    false
+}
+
+#[inline(always)]
+fn fast_read_u8(addr: u32, rom: &[u8], iwram: &[u8; 0x8000], ewram: &[u8; 0x4_0000]) -> Option<u8> {
+    match addr >> 24 {
+        0x03 => Some(iwram[(addr & 0x7FFF) as usize]),
+        0x02 => Some(ewram[(addr & 0x3_FFFF) as usize]),
+        reg @ 0x08..=0x0C => {
+            let off = (addr & 0x00FF_FFFF) as usize;
+            if (reg != 0x08 || off > 0xC8) && off < rom.len() {
+                Some(rom[off])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn fast_write_u8(addr: u32, val: u8, iwram: &mut [u8; 0x8000], ewram: &mut [u8; 0x4_0000]) -> bool {
+    match addr >> 24 {
+        0x03 => {
+            iwram[(addr & 0x7FFF) as usize] = val;
+            true
+        }
+        0x02 => {
+            ewram[(addr & 0x3_FFFF) as usize] = val;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn fast_read_words_slice(addr: u32, count: usize, rom: &[u8]) -> Option<usize> {
+    let bytes = count * 4;
+    match addr >> 24 {
+        0x03 => {
+            let off = (addr & 0x7FFC) as usize;
+            if off + bytes <= 0x8000 { Some(off) } else { None }
+        }
+        0x02 => {
+            let off = (addr & 0x3_FFFC) as usize;
+            if off + bytes <= 0x4_0000 { Some(off) } else { None }
+        }
+        reg @ 0x08..=0x0C => {
+            let off = (addr & 0x00FF_FFFC) as usize;
+            if (reg != 0x08 || off > 0xC8) && off + bytes <= rom.len() { Some(off) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Tight GBA THUMB inner loop specialized by fetch source (`ROM_FETCH = true`
+/// for `0x08..=0x0C`, `false` for IWRAM `0x03`). Uses disjoint borrows so
+/// `rom`/`iwram`/`ewram` base pointers stay pinned in registers across stores.
+#[allow(clippy::too_many_arguments)]
+fn run_thumb_fast<const ROM_FETCH: bool>(
+    gpr: &mut [u32; 16],
+    flags: &mut GbaFlags,
+    pipe0: &mut u32,
+    pipe1: &mut u32,
+    rom: &[u8],
+    iwram: &mut [u8; 0x8000],
+    ewram: &mut [u8; 0x4_0000],
+    region_start: u32,
+    region_end: u32,
+    budget: u32,
+    cycles_run: &mut u32,
+    fast_instrs: &mut u32,
+    fast_thumb: &mut u32,
+) -> FastExit {
+    let mut local_cyc = 0u32;
+    let mut local_ins = 0u32;
+    let mut pc = gpr[15];
+
+    macro_rules! finish_ok {
+        ($exit:expr) => {{
+            gpr[15] = pc;
+            *cycles_run += local_cyc;
+            *fast_instrs += local_ins;
+            *fast_thumb += local_ins;
+            return $exit;
+        }};
+    }
+
+    macro_rules! refill_in_region {
+        ($target:expr, $new_thumb:expr) => {{
+            let t = $target;
+            if !$new_thumb || t < region_start || t >= region_end {
+                pc = t;
+                finish_ok!(FastExit::BranchOutside { new_pc: t, new_thumb: $new_thumb });
+            }
+            let al = t & !1;
+            if ROM_FETCH {
+                let off = (al & 0x00FF_FFFF) as usize;
+                *pipe0 = u16::from_le_bytes([rom[off], rom[off + 1]]) as u32;
+                *pipe1 = u16::from_le_bytes([rom[off + 2], rom[off + 3]]) as u32;
+            } else {
+                let i0 = (al & 0x7FFE) as usize;
+                let i1 = (al.wrapping_add(2) & 0x7FFE) as usize;
+                *pipe0 = u16::from_le_bytes([iwram[i0], iwram[i0 + 1]]) as u32;
+                *pipe1 = u16::from_le_bytes([iwram[i1], iwram[i1 + 1]]) as u32;
+            }
+            pc = al.wrapping_add(4);
+        }};
+    }
+
+    // Every ARM7TDMI instruction consumes >= 1 cycle, so `local_cyc < budget`
+    // implies `local_ins < budget`.
+    while local_cyc < budget {
+        let fetch_pc = pc & !1;
+        if fetch_pc < region_start || fetch_pc >= region_end {
+            finish_ok!(FastExit::NeedFallback);
+        }
+        let inst = *pipe0;
+        *pipe0 = *pipe1;
+        *pipe1 = if ROM_FETCH {
+            let off = (fetch_pc & 0x00FF_FFFF) as usize;
+            u16::from_le_bytes([rom[off], rom[off + 1]]) as u32
+        } else {
+            let off = (fetch_pc & 0x7FFE) as usize;
+            u16::from_le_bytes([iwram[off], iwram[off + 1]]) as u32
+        };
+
+        // Top 6 bits partition all THUMB formats into a single jump-table dispatch.
+        match inst >> 10 {
+            // 00000..=00001: LSL Rd, Rs, #imm5
+            0x00 | 0x01 => {
+                let amt = (inst >> 6) & 0x1F;
+                let rs = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let (r, c) = if amt == 0 {
+                    (gpr[rs], flags.c != 0)
+                } else {
+                    let v = gpr[rs];
+                    (v << amt, ((v >> (32 - amt)) & 1) != 0)
+                };
+                gpr[rd] = r;
+                flags.set_nzc(r, c);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 00010..=00011: LSR Rd, Rs, #imm5
+            0x02 | 0x03 => {
+                let amt = (inst >> 6) & 0x1F;
+                let rs = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let v = gpr[rs];
+                let (r, c) = if amt == 0 {
+                    (0, (v >> 31) != 0)
+                } else {
+                    (v >> amt, ((v >> (amt - 1)) & 1) != 0)
+                };
+                gpr[rd] = r;
+                flags.set_nzc(r, c);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 00100..=00101: ASR Rd, Rs, #imm5
+            0x04 | 0x05 => {
+                let amt = (inst >> 6) & 0x1F;
+                let rs = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let v = gpr[rs];
+                let (r, c) = if amt == 0 {
+                    let neg = (v >> 31) != 0;
+                    (if neg { 0xFFFF_FFFF } else { 0 }, neg)
+                } else {
+                    ((v as i32 >> amt) as u32, ((v >> (amt - 1)) & 1) != 0)
+                };
+                gpr[rd] = r;
+                flags.set_nzc(r, c);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 00110..=00111: ADD/SUB Rd, Rs, Rn/#imm3
+            0x06 | 0x07 => {
+                let imm = (inst & 0x0400) != 0;
+                let sub = (inst & 0x0200) != 0;
+                let rn_off = (inst >> 6) & 7;
+                let rs = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let a = gpr[rs];
+                let b = if imm { rn_off } else { gpr[rn_off as usize] };
+                gpr[rd] = if sub { flags.sub_s(a, b) } else { flags.add_s(a, b) };
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 001000..=001011 -> 0x08..=0x09: MOV Rd, #imm8
+            0x08 | 0x09 => {
+                let rd = ((inst >> 8) & 7) as usize;
+                let imm = inst & 0xFF;
+                gpr[rd] = imm;
+                flags.set_nz(imm);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x0A..=0x0B: CMP Rd, #imm8
+            0x0A | 0x0B => {
+                let rd = ((inst >> 8) & 7) as usize;
+                let imm = inst & 0xFF;
+                flags.sub_s(gpr[rd], imm);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x0C..=0x0D: ADD Rd, #imm8
+            0x0C | 0x0D => {
+                let rd = ((inst >> 8) & 7) as usize;
+                let imm = inst & 0xFF;
+                gpr[rd] = flags.add_s(gpr[rd], imm);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x0E..=0x0F: SUB Rd, #imm8
+            0x0E | 0x0F => {
+                let rd = ((inst >> 8) & 7) as usize;
+                let imm = inst & 0xFF;
+                gpr[rd] = flags.sub_s(gpr[rd], imm);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x10: ALU operations (Format 4)
+            0x10 => {
+                let op = (inst >> 6) & 0xF;
+                let rs = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let a = gpr[rd];
+                let b = gpr[rs];
+                match op {
+                    0x0 => { let r = a & b; gpr[rd] = r; flags.set_nz(r); }
+                    0x1 => { let r = a ^ b; gpr[rd] = r; flags.set_nz(r); }
+                    0x2 => {
+                        let (r, c) = GbaCpu::reg_shift(a, 0, b & 0xFF, flags.c != 0);
+                        gpr[rd] = r; flags.set_nzc(r, c);
+                    }
+                    0x3 => {
+                        let (r, c) = GbaCpu::reg_shift(a, 1, b & 0xFF, flags.c != 0);
+                        gpr[rd] = r; flags.set_nzc(r, c);
+                    }
+                    0x4 => {
+                        let (r, c) = GbaCpu::reg_shift(a, 2, b & 0xFF, flags.c != 0);
+                        gpr[rd] = r; flags.set_nzc(r, c);
+                    }
+                    0x5 => { gpr[rd] = flags.adc_s(a, b); }
+                    0x6 => { gpr[rd] = flags.sbc_s(a, b); }
+                    0x7 => {
+                        let (r, c) = GbaCpu::reg_shift(a, 3, b & 0xFF, flags.c != 0);
+                        gpr[rd] = r; flags.set_nzc(r, c);
+                    }
+                    0x8 => { flags.set_nz(a & b); }
+                    0x9 => { gpr[rd] = flags.sub_s(0, b); }
+                    0xA => { flags.sub_s(a, b); }
+                    0xB => { flags.add_s(a, b); }
+                    0xC => { let r = a | b; gpr[rd] = r; flags.set_nz(r); }
+                    0xD => { let r = a.wrapping_mul(b); gpr[rd] = r; flags.set_nz(r); }
+                    0xE => { let r = a & !b; gpr[rd] = r; flags.set_nz(r); }
+                    _ => { let r = !b; gpr[rd] = r; flags.set_nz(r); }
+                }
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x11: Hi register ops / BX
+            0x11 => {
+                let op = (inst >> 8) & 3;
+                let h1 = ((inst >> 7) & 1) as usize;
+                let h2 = ((inst >> 6) & 1) as usize;
+                let rs = ((inst >> 3) & 7) as usize + h2 * 8;
+                let rd = (inst & 7) as usize + h1 * 8;
+                let b = if rs == 15 { pc } else { gpr[rs] };
+                match op {
+                    0 => {
+                        let a = if rd == 15 { pc } else { gpr[rd] };
+                        let r = a.wrapping_add(b);
+                        local_cyc += 1;
+                        local_ins += 1;
+                        if rd == 15 {
+                            refill_in_region!(r & !1, true);
+                        } else {
+                            gpr[rd] = r;
+                            pc = pc.wrapping_add(2);
+                        }
+                    }
+                    1 => {
+                        let a = if rd == 15 { pc } else { gpr[rd] };
+                        flags.sub_s(a, b);
+                        pc = pc.wrapping_add(2);
+                        local_cyc += 1;
+                        local_ins += 1;
+                    }
+                    2 => {
+                        local_cyc += 1;
+                        local_ins += 1;
+                        if rd == 15 {
+                            refill_in_region!(b & !1, true);
+                        } else {
+                            gpr[rd] = b;
+                            pc = pc.wrapping_add(2);
+                        }
+                    }
+                    _ => {
+                        local_cyc += 1;
+                        local_ins += 1;
+                        refill_in_region!(b, (b & 1) != 0);
+                    }
+                }
+            }
+            // 0x12..=0x13: LDR Rd, [PC, #imm8*4]
+            0x12 | 0x13 => {
+                let rd = ((inst >> 8) & 7) as usize;
+                let addr = (pc & !2).wrapping_add((inst & 0xFF) << 2);
+                if ROM_FETCH && addr >= region_start && addr < region_end {
+                    let off = (addr & 0x00FF_FFFF) as usize;
+                    gpr[rd] = u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]]);
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else if let Some(val) = fast_read_u32(addr, rom, iwram, ewram) {
+                    gpr[rd] = val;
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x14..=0x17: LDR/STR/LDRB/STRB [Rb, Ro] & signed/halfword [Rb, Ro]
+            0x14..=0x17 => {
+                let ro = ((inst >> 6) & 7) as usize;
+                let rb = ((inst >> 3) & 7) as usize;
+                let rd = (inst & 7) as usize;
+                let addr = gpr[rb].wrapping_add(gpr[ro]);
+                if (inst & 0x0200) == 0 {
+                    let load = (inst & 0x0800) != 0;
+                    let byte = (inst & 0x0400) != 0;
+                    if load {
+                        let v = if byte {
+                            fast_read_u8(addr, rom, iwram, ewram).map(u32::from)
+                        } else {
+                            fast_read_u32(addr, rom, iwram, ewram)
+                        };
+                        let Some(val) = v else { finish_ok!(FastExit::ColdInstr { inst }); };
+                        gpr[rd] = val;
+                    } else {
+                        let ok = if byte {
+                            fast_write_u8(addr, gpr[rd] as u8, iwram, ewram)
+                        } else {
+                            fast_write_u32(addr, gpr[rd], iwram, ewram)
+                        };
+                        if !ok {
+                            finish_ok!(FastExit::ColdInstr { inst });
+                        }
+                    }
+                } else {
+                    let h = (inst & 0x0800) != 0;
+                    let s = (inst & 0x0400) != 0;
+                    match (s, h) {
+                        (false, false) => {
+                            if !fast_write_u16(addr, gpr[rd] as u16, iwram, ewram) {
+                                finish_ok!(FastExit::ColdInstr { inst });
+                            }
+                        }
+                        (false, true) => {
+                            let Some(val) = fast_read_u16(addr, rom, iwram, ewram) else {
+                                finish_ok!(FastExit::ColdInstr { inst });
+                            };
+                            gpr[rd] = val as u32;
+                        }
+                        (true, false) => {
+                            let Some(val) = fast_read_u8(addr, rom, iwram, ewram) else {
+                                finish_ok!(FastExit::ColdInstr { inst });
+                            };
+                            gpr[rd] = (val as i8) as i32 as u32;
+                        }
+                        (true, true) => {
+                            if (addr & 1) != 0 {
+                                let Some(val) = fast_read_u8(addr, rom, iwram, ewram) else {
+                                    finish_ok!(FastExit::ColdInstr { inst });
+                                };
+                                gpr[rd] = (val as i8) as i32 as u32;
+                            } else {
+                                let Some(val) = fast_read_u16(addr, rom, iwram, ewram) else {
+                                    finish_ok!(FastExit::ColdInstr { inst });
+                                };
+                                gpr[rd] = (val as i16) as i32 as u32;
+                            }
+                        }
+                    }
+                }
+                pc = pc.wrapping_add(2);
+                local_cyc += 3;
+                local_ins += 1;
+            }
+            // 0x18..=0x19: STR Rd, [Rb, #imm5*4]
+            0x18 | 0x19 => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add(((inst >> 6) & 0x1F) << 2);
+                if fast_write_u32(addr, gpr[(inst & 7) as usize], iwram, ewram) {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x1A..=0x1B: LDR Rd, [Rb, #imm5*4]
+            0x1A | 0x1B => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add(((inst >> 6) & 0x1F) << 2);
+                if let Some(val) = fast_read_u32(addr, rom, iwram, ewram) {
+                    gpr[(inst & 7) as usize] = val;
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x1C..=0x1D: STRB Rd, [Rb, #imm5]
+            0x1C | 0x1D => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add((inst >> 6) & 0x1F);
+                if fast_write_u8(addr, gpr[(inst & 7) as usize] as u8, iwram, ewram) {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x1E..=0x1F: LDRB Rd, [Rb, #imm5]
+            0x1E | 0x1F => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add((inst >> 6) & 0x1F);
+                if let Some(val) = fast_read_u8(addr, rom, iwram, ewram) {
+                    gpr[(inst & 7) as usize] = val as u32;
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x20..=0x21: STRH Rd, [Rb, #imm5*2]
+            0x20 | 0x21 => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add(((inst >> 6) & 0x1F) << 1);
+                if fast_write_u16(addr, gpr[(inst & 7) as usize] as u16, iwram, ewram) {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x22..=0x23: LDRH Rd, [Rb, #imm5*2]
+            0x22 | 0x23 => {
+                let addr = gpr[((inst >> 3) & 7) as usize].wrapping_add(((inst >> 6) & 0x1F) << 1);
+                if let Some(val) = fast_read_u16(addr, rom, iwram, ewram) {
+                    gpr[(inst & 7) as usize] = val as u32;
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x24..=0x25: STR Rd, [SP, #imm8*4]
+            0x24 | 0x25 => {
+                let addr = gpr[13].wrapping_add((inst & 0xFF) << 2);
+                if fast_write_u32(addr, gpr[((inst >> 8) & 7) as usize], iwram, ewram) {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x26..=0x27: LDR Rd, [SP, #imm8*4]
+            0x26 | 0x27 => {
+                let addr = gpr[13].wrapping_add((inst & 0xFF) << 2);
+                if let Some(val) = fast_read_u32(addr, rom, iwram, ewram) {
+                    gpr[((inst >> 8) & 7) as usize] = val;
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 3;
+                    local_ins += 1;
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            }
+            // 0x28..=0x2B: ADD Rd, PC/SP, #imm8*4
+            0x28 | 0x29 => {
+                let rd = ((inst >> 8) & 7) as usize;
+                gpr[rd] = (pc & !2).wrapping_add((inst & 0xFF) << 2);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            0x2A | 0x2B => {
+                let rd = ((inst >> 8) & 7) as usize;
+                gpr[rd] = gpr[13].wrapping_add((inst & 0xFF) << 2);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x2C: ADD SP, #+/-imm7*4
+            0x2C if (inst & 0xFF00) == 0xB000 => {
+                let off = (inst & 0x7F) << 2;
+                gpr[13] = if (inst & 0x80) != 0 {
+                    gpr[13].wrapping_sub(off)
+                } else {
+                    gpr[13].wrapping_add(off)
+                };
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x2D / 0x2F: PUSH / POP
+            0x2D if (inst & 0xFE00) == 0xB400 => {
+                let lr = (inst & 0x0100) != 0;
+                let list = inst & 0xFF;
+                let count = (list.count_ones() + lr as u32) as usize;
+                if count == 0 {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 1;
+                    local_ins += 1;
+                    continue;
+                }
+                let new_sp = gpr[13].wrapping_sub((count * 4) as u32);
+                let aligned = new_sp & !3;
+                let region = aligned >> 24;
+                if region == 0x03 {
+                    let off = (aligned & 0x7FFC) as usize;
+                    if off + count * 4 <= 0x8000 {
+                        let mut cur = off;
+                        let mut bits = list;
+                        while bits != 0 {
+                            let r = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            iwram[cur..cur + 4].copy_from_slice(&gpr[r].to_le_bytes());
+                            cur += 4;
+                        }
+                        if lr {
+                            iwram[cur..cur + 4].copy_from_slice(&gpr[14].to_le_bytes());
+                        }
+                        gpr[13] = new_sp;
+                        pc = pc.wrapping_add(2);
+                        local_cyc += 3;
+                        local_ins += 1;
+                        continue;
+                    }
+                } else if region == 0x02 {
+                    let off = (aligned & 0x3_FFFC) as usize;
+                    if off + count * 4 <= 0x4_0000 {
+                        let mut cur = off;
+                        let mut bits = list;
+                        while bits != 0 {
+                            let r = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            ewram[cur..cur + 4].copy_from_slice(&gpr[r].to_le_bytes());
+                            cur += 4;
+                        }
+                        if lr {
+                            ewram[cur..cur + 4].copy_from_slice(&gpr[14].to_le_bytes());
+                        }
+                        gpr[13] = new_sp;
+                        pc = pc.wrapping_add(2);
+                        local_cyc += 3;
+                        local_ins += 1;
+                        continue;
+                    }
+                }
+                finish_ok!(FastExit::ColdInstr { inst });
+            }
+            0x2F if (inst & 0xFE00) == 0xBC00 => {
+                let pop_pc = (inst & 0x0100) != 0;
+                let list = inst & 0xFF;
+                let count = (list.count_ones() + pop_pc as u32) as usize;
+                if count == 0 {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 1;
+                    local_ins += 1;
+                    continue;
+                }
+                let sp = gpr[13];
+                let aligned = sp & !3;
+                let region = aligned >> 24;
+                let loaded_pc = if region == 0x03 {
+                    let off = (aligned & 0x7FFC) as usize;
+                    if off + count * 4 > 0x8000 {
+                        finish_ok!(FastExit::ColdInstr { inst });
+                    }
+                    let mut cur = off;
+                    let mut bits = list;
+                    while bits != 0 {
+                        let r = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        gpr[r] = u32::from_le_bytes([iwram[cur], iwram[cur + 1], iwram[cur + 2], iwram[cur + 3]]);
+                        cur += 4;
+                    }
+                    pop_pc.then(|| u32::from_le_bytes([iwram[cur], iwram[cur + 1], iwram[cur + 2], iwram[cur + 3]]))
+                } else if region == 0x02 {
+                    let off = (aligned & 0x3_FFFC) as usize;
+                    if off + count * 4 > 0x4_0000 {
+                        finish_ok!(FastExit::ColdInstr { inst });
+                    }
+                    let mut cur = off;
+                    let mut bits = list;
+                    while bits != 0 {
+                        let r = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        gpr[r] = u32::from_le_bytes([ewram[cur], ewram[cur + 1], ewram[cur + 2], ewram[cur + 3]]);
+                        cur += 4;
+                    }
+                    pop_pc.then(|| u32::from_le_bytes([ewram[cur], ewram[cur + 1], ewram[cur + 2], ewram[cur + 3]]))
+                } else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                };
+                gpr[13] = sp.wrapping_add((count * 4) as u32);
+                local_cyc += 3;
+                local_ins += 1;
+                if let Some(ret) = loaded_pc {
+                    refill_in_region!(ret & !1, true);
+                } else {
+                    pc = pc.wrapping_add(2);
+                }
+            }
+            // 0x30..=0x31: STMIA Rb!, {rlist}
+            0x30 | 0x31 => {
+                let rb = ((inst >> 8) & 7) as usize;
+                let list = inst & 0xFF;
+                let count = list.count_ones() as usize;
+                if count == 0 {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 1;
+                    local_ins += 1;
+                    continue;
+                }
+                let base = gpr[rb];
+                let final_addr = base.wrapping_add((count * 4) as u32);
+                let aligned = base & !3;
+                let dst: Option<(&mut [u8], usize)> = match aligned >> 24 {
+                    0x03 => {
+                        let off = (aligned & 0x7FFC) as usize;
+                        if off + count * 4 <= 0x8000 { Some((iwram.as_mut_slice(), off)) } else { None }
+                    }
+                    0x02 => {
+                        let off = (aligned & 0x3_FFFC) as usize;
+                        if off + count * 4 <= 0x4_0000 { Some((ewram.as_mut_slice(), off)) } else { None }
+                    }
+                    _ => None,
+                };
+                let Some((slice, mut cur)) = dst else { finish_ok!(FastExit::ColdInstr { inst }); };
+                let mut bits = list;
+                let mut idx = 0usize;
+                while bits != 0 {
+                    let r = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let val = if r == rb && idx > 0 { final_addr } else { gpr[r] };
+                    slice[cur..cur + 4].copy_from_slice(&val.to_le_bytes());
+                    cur += 4;
+                    idx += 1;
+                }
+                gpr[rb] = final_addr;
+                pc = pc.wrapping_add(2);
+                local_cyc += 3;
+                local_ins += 1;
+            }
+            // 0x32..=0x33: LDMIA Rb!, {rlist}
+            0x32 | 0x33 => {
+                let rb = ((inst >> 8) & 7) as usize;
+                let list = inst & 0xFF;
+                let count = list.count_ones() as usize;
+                if count == 0 {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 1;
+                    local_ins += 1;
+                    continue;
+                }
+                let base = gpr[rb];
+                let final_addr = base.wrapping_add((count * 4) as u32);
+                let aligned = base & !3;
+                let Some(mut cur) = fast_read_words_slice(aligned, count, rom) else {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                };
+                let src: &[u8] = match aligned >> 24 {
+                    0x03 => iwram.as_slice(),
+                    0x02 => ewram.as_slice(),
+                    _ => rom,
+                };
+                let mut bits = list;
+                while bits != 0 {
+                    let r = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    gpr[r] = u32::from_le_bytes([src[cur], src[cur + 1], src[cur + 2], src[cur + 3]]);
+                    cur += 4;
+                }
+                if ((list >> rb) & 1) == 0 {
+                    gpr[rb] = final_addr;
+                }
+                pc = pc.wrapping_add(2);
+                local_cyc += 3;
+                local_ins += 1;
+            }
+            // 0x34..=0x37: B<cond> (SWI at 0xDFxx goes cold)
+            0x34..=0x37 => {
+                if (inst & 0x0F00) == 0x0F00 {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+                let cond = (inst >> 8) & 0xF;
+                local_ins += 1;
+                if flags.check_cond(cond) {
+                    let off = ((inst & 0xFF) as i8 as i32) << 1;
+                    let target = (pc as i32).wrapping_add(off) as u32;
+                    local_cyc += 3;
+                    refill_in_region!(target, true);
+                } else {
+                    pc = pc.wrapping_add(2);
+                    local_cyc += 1;
+                }
+            }
+            // 0x38..=0x39: B (unconditional)
+            0x38 | 0x39 => {
+                let mut off = (inst & 0x07FF) as i32;
+                if (off & 0x0400) != 0 {
+                    off |= !0x07FF;
+                }
+                let target = (pc as i32).wrapping_add(off << 1) as u32;
+                local_cyc += 3;
+                local_ins += 1;
+                refill_in_region!(target, true);
+            }
+            // 0x3C..=0x3D: BL prefix (high)
+            0x3C | 0x3D => {
+                let mut s = (inst & 0x07FF) as i32;
+                if (s & 0x0400) != 0 {
+                    s |= !0x07FF;
+                }
+                gpr[14] = pc.wrapping_add((s << 12) as u32);
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+            // 0x3E..=0x3F: BL suffix (low)
+            0x3E | 0x3F => {
+                let target = gpr[14].wrapping_add((inst & 0x07FF) << 1);
+                gpr[14] = pc.wrapping_sub(2) | 1;
+                local_cyc += 3;
+                local_ins += 1;
+                refill_in_region!(target & !1, true);
+            }
+            // Undefined encodings (0x2C non-B0xx, 0x2E, 0x3A..=0x3B) match `execute_thumb` 1-cycle no-op.
+            _ => {
+                pc = pc.wrapping_add(2);
+                local_cyc += 1;
+                local_ins += 1;
+            }
+        }
+    }
+
+    finish_ok!(FastExit::BudgetDone);
+}
+
+/// Tight GBA ARMv4T inner loop for IWRAM-resident ARM routines (m4a sound mixer,
+/// inner blits, IRQ handlers). Falls back cleanly on PSR transfers, SWI, or cold MMU accesses.
+#[allow(clippy::too_many_arguments)]
+fn run_arm_iwram_fast(
+    gpr: &mut [u32; 16],
+    flags: &mut GbaFlags,
+    pipe0: &mut u32,
+    pipe1: &mut u32,
+    rom: &[u8],
+    iwram: &mut [u8; 0x8000],
+    ewram: &mut [u8; 0x4_0000],
+    region_start: u32,
+    region_end: u32,
+    budget: u32,
+    cycles_run: &mut u32,
+    fast_instrs: &mut u32,
+) -> FastExit {
+    let mut local_cyc = 0u32;
+    let mut local_ins = 0u32;
+
+    macro_rules! finish_ok {
+        ($exit:expr) => {{
+            *cycles_run += local_cyc;
+            *fast_instrs += local_ins;
+            return $exit;
+        }};
+    }
+
+    macro_rules! refill_iwram_arm {
+        ($target:expr, $new_thumb:expr) => {{
+            let t = $target;
+            if $new_thumb || t < region_start || t >= region_end {
+                finish_ok!(FastExit::BranchOutside { new_pc: t, new_thumb: $new_thumb });
+            }
+            let al = t & !3;
+            let i0 = (al & 0x7FFC) as usize;
+            let i1 = (al.wrapping_add(4) & 0x7FFC) as usize;
+            *pipe0 = u32::from_le_bytes([iwram[i0], iwram[i0 + 1], iwram[i0 + 2], iwram[i0 + 3]]);
+            *pipe1 = u32::from_le_bytes([iwram[i1], iwram[i1 + 1], iwram[i1 + 2], iwram[i1 + 3]]);
+            gpr[15] = al.wrapping_add(8);
+        }};
+    }
+
+    while local_cyc < budget {
+        let pc = gpr[15];
+        let fetch_pc = pc & !3;
+        if fetch_pc < region_start || fetch_pc >= region_end {
+            finish_ok!(FastExit::NeedFallback);
+        }
+        let inst = *pipe0;
+        *pipe0 = *pipe1;
+        let f_off = (fetch_pc & 0x7FFC) as usize;
+        *pipe1 = u32::from_le_bytes([iwram[f_off], iwram[f_off + 1], iwram[f_off + 2], iwram[f_off + 3]]);
+
+        let cond = inst >> 28;
+        if cond != 0xE && !flags.check_cond(cond) {
+            gpr[15] = pc.wrapping_add(4);
+            local_cyc += 1;
+            local_ins += 1;
+            continue;
+        }
+
+        let class = (inst >> 26) & 3;
+        if class == 0 {
+            let opcode = (inst >> 21) & 0xF;
+            let s = (inst & 0x0010_0000) != 0;
+            let imm_op = (inst & 0x0200_0000) != 0;
+            if !imm_op {
+                if (inst & 0x0FFF_FFF0) == 0x012F_FF10 {
+                    let target = gpr[(inst & 0xF) as usize];
+                    local_cyc += 3;
+                    local_ins += 1;
+                    refill_iwram_arm!(target, (target & 1) != 0);
+                }
+                // Multiply / multiply-long / swap / halfword transfer
+                if (inst & 0x0FC0_00F0) == 0x0000_0090 {
+                    let acc = (inst & 0x0020_0000) != 0;
+                    let rd = ((inst >> 16) & 0xF) as usize;
+                    let rn = ((inst >> 12) & 0xF) as usize;
+                    let rs = ((inst >> 8) & 0xF) as usize;
+                    let rm = (inst & 0xF) as usize;
+                    let mut r = gpr[rm].wrapping_mul(gpr[rs]);
+                    if acc {
+                        r = r.wrapping_add(gpr[rn]);
+                    }
+                    gpr[rd] = r;
+                    if s {
+                        flags.set_nz(r);
+                    }
+                    gpr[15] = pc.wrapping_add(4);
+                    local_cyc += 4;
+                    local_ins += 1;
+                    continue;
+                }
+                if (inst & 0x0F80_00F0) == 0x0080_0090 || (inst & 0x0FB0_0FF0) == 0x0100_0090 {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+                if (inst & 0x0E00_0090) == 0x0000_0090 {
+                    let pre = (inst & 0x0100_0000) != 0;
+                    let up = (inst & 0x0080_0000) != 0;
+                    let imm = (inst & 0x0040_0000) != 0;
+                    let wb = (inst & 0x0020_0000) != 0;
+                    let load = (inst & 0x0010_0000) != 0;
+                    let rn = ((inst >> 16) & 0xF) as usize;
+                    let rd = ((inst >> 12) & 0xF) as usize;
+                    let sh = (inst >> 5) & 3;
+                    let off = if imm { ((inst >> 4) & 0xF0) | (inst & 0xF) } else { gpr[(inst & 0xF) as usize] };
+                    let base = gpr[rn];
+                    let off_addr = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+                    let addr = if pre { off_addr } else { base };
+                    if load {
+                        let val = match sh {
+                            1 => fast_read_u16(addr, rom, iwram, ewram).map(u32::from),
+                            2 => fast_read_u8(addr, rom, iwram, ewram).map(|b| (b as i8) as i32 as u32),
+                            3 if (addr & 1) != 0 => fast_read_u8(addr, rom, iwram, ewram).map(|b| (b as i8) as i32 as u32),
+                            3 => fast_read_u16(addr, rom, iwram, ewram).map(|h| (h as i16) as i32 as u32),
+                            _ => fast_read_u32(addr, rom, iwram, ewram),
+                        };
+                        let Some(v) = val else { finish_ok!(FastExit::ColdInstr { inst }); };
+                        if (wb || !pre) && rd != rn {
+                            gpr[rn] = off_addr;
+                        }
+                        local_cyc += 3;
+                        local_ins += 1;
+                        if rd == 15 {
+                            refill_iwram_arm!(v & !1, false);
+                        } else {
+                            gpr[rd] = v;
+                            gpr[15] = pc.wrapping_add(4);
+                        }
+                    } else {
+                        if !fast_write_u16(addr, gpr[rd] as u16, iwram, ewram) {
+                            finish_ok!(FastExit::ColdInstr { inst });
+                        }
+                        if wb || !pre {
+                            gpr[rn] = off_addr;
+                        }
+                        gpr[15] = pc.wrapping_add(4);
+                        local_cyc += 3;
+                        local_ins += 1;
+                    }
+                    continue;
+                }
+                if !s && (0x8..=0xB).contains(&opcode) && (inst & 0xF0) == 0 {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+            } else if !s && (0x8..=0xB).contains(&opcode) {
+                finish_ok!(FastExit::ColdInstr { inst });
+            }
+
+            // Data processing
+            let rn = ((inst >> 16) & 0xF) as usize;
+            let rd = ((inst >> 12) & 0xF) as usize;
+            if s && rd == 15 {
+                finish_ok!(FastExit::ColdInstr { inst });
+            }
+            let carry_in = flags.c != 0;
+            let reg_shift = !imm_op && (inst & 0x10) != 0;
+            let (op2, sh_c) = if imm_op {
+                let imm = inst & 0xFF;
+                let rot = ((inst >> 8) & 0xF) * 2;
+                if rot == 0 { (imm, carry_in) } else { let v = imm.rotate_right(rot); (v, (v >> 31) != 0) }
+            } else {
+                let st = (inst >> 5) & 3;
+                let rm = (inst & 0xF) as usize;
+                if reg_shift {
+                    let rs = ((inst >> 8) & 0xF) as usize;
+                    let rm_v = if rm == 15 { pc.wrapping_add(4) } else { gpr[rm] };
+                    GbaCpu::reg_shift(rm_v, st, gpr[rs] & 0xFF, carry_in)
+                } else {
+                    GbaCpu::barrel_shift(gpr[rm], st, (inst >> 7) & 0x1F, carry_in)
+                }
+            };
+            let op1 = if rn == 15 && reg_shift { pc.wrapping_add(4) } else { gpr[rn] };
+            let mut write = true;
+            let res = match opcode {
+                0x0 => { let r = op1 & op2; if s { flags.set_nzc(r, sh_c); } r }
+                0x1 => { let r = op1 ^ op2; if s { flags.set_nzc(r, sh_c); } r }
+                0x2 => if s { flags.sub_s(op1, op2) } else { op1.wrapping_sub(op2) },
+                0x3 => if s { flags.sub_s(op2, op1) } else { op2.wrapping_sub(op1) },
+                0x4 => if s { flags.add_s(op1, op2) } else { op1.wrapping_add(op2) },
+                0x5 => if s { flags.adc_s(op1, op2) } else { op1.wrapping_add(op2).wrapping_add(flags.c) },
+                0x6 => if s { flags.sbc_s(op1, op2) } else { op1.wrapping_add(!op2).wrapping_add(flags.c) },
+                0x7 => if s { flags.sbc_s(op2, op1) } else { (!op1).wrapping_add(op2).wrapping_add(flags.c) },
+                0x8 => { write = false; if s { flags.set_nzc(op1 & op2, sh_c); } 0 }
+                0x9 => { write = false; if s { flags.set_nzc(op1 ^ op2, sh_c); } 0 }
+                0xA => { write = false; if s { flags.sub_s(op1, op2); } 0 }
+                0xB => { write = false; if s { flags.add_s(op1, op2); } 0 }
+                0xC => { let r = op1 | op2; if s { flags.set_nzc(r, sh_c); } r }
+                0xD => { if s { flags.set_nzc(op2, sh_c); } op2 }
+                0xE => { let r = op1 & !op2; if s { flags.set_nzc(r, sh_c); } r }
+                _ => { let r = !op2; if s { flags.set_nzc(r, sh_c); } r }
+            };
+            local_cyc += 1;
+            local_ins += 1;
+            if write {
+                if rd == 15 {
+                    refill_iwram_arm!(res, false);
+                } else {
+                    gpr[rd] = res;
+                    gpr[15] = pc.wrapping_add(4);
+                }
+            } else {
+                gpr[15] = pc.wrapping_add(4);
+            }
+        } else if class == 1 {
+            let reg_off = (inst & 0x0200_0000) != 0;
+            let pre = (inst & 0x0100_0000) != 0;
+            let up = (inst & 0x0080_0000) != 0;
+            let byte = (inst & 0x0040_0000) != 0;
+            let wb = (inst & 0x0020_0000) != 0;
+            let load = (inst & 0x0010_0000) != 0;
+            let rn = ((inst >> 16) & 0xF) as usize;
+            let rd = ((inst >> 12) & 0xF) as usize;
+            let off = if reg_off {
+                GbaCpu::barrel_shift(gpr[(inst & 0xF) as usize], (inst >> 5) & 3, (inst >> 7) & 0x1F, flags.c != 0).0
+            } else {
+                inst & 0xFFF
+            };
+            let base = gpr[rn];
+            let off_addr = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+            let addr = if pre { off_addr } else { base };
+            if load {
+                let v = if byte {
+                    fast_read_u8(addr, rom, iwram, ewram).map(u32::from)
+                } else {
+                    fast_read_u32(addr, rom, iwram, ewram)
+                };
+                let Some(val) = v else { finish_ok!(FastExit::ColdInstr { inst }); };
+                if (wb || !pre) && rd != rn {
+                    gpr[rn] = off_addr;
+                }
+                local_cyc += 3;
+                local_ins += 1;
+                if rd == 15 {
+                    refill_iwram_arm!(val & !1, false);
+                } else {
+                    gpr[rd] = val;
+                    gpr[15] = pc.wrapping_add(4);
+                }
+            } else {
+                let val = if rd == 15 { pc.wrapping_add(4) } else { gpr[rd] };
+                let ok = if byte {
+                    fast_write_u8(addr, val as u8, iwram, ewram)
+                } else {
+                    fast_write_u32(addr, val, iwram, ewram)
+                };
+                if !ok {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+                if wb || !pre {
+                    gpr[rn] = off_addr;
+                }
+                gpr[15] = pc.wrapping_add(4);
+                local_cyc += 3;
+                local_ins += 1;
+            }
+        } else if class == 2 {
+            if (inst & 0x0200_0000) == 0 {
+                // LDM/STM (S-bit user-bank / exception-return goes cold)
+                if (inst & 0x0040_0000) != 0 {
+                    finish_ok!(FastExit::ColdInstr { inst });
+                }
+                let pre = (inst & 0x0100_0000) != 0;
+                let up = (inst & 0x0080_0000) != 0;
+                let wb = (inst & 0x0020_0000) != 0;
+                let load = (inst & 0x0010_0000) != 0;
+                let rn = ((inst >> 16) & 0xF) as usize;
+                let list = inst & 0xFFFF;
+                let count = list.count_ones();
+                if count == 0 {
+                    gpr[15] = pc.wrapping_add(4);
+                    local_cyc += 1;
+                    local_ins += 1;
+                    continue;
+                }
+                let block = count * 4;
+                let base = gpr[rn];
+                let (mut addr, final_base) = if up { (base, base.wrapping_add(block)) } else { (base.wrapping_sub(block), base.wrapping_sub(block)) };
+                if up == pre {
+                    addr = addr.wrapping_add(4);
+                }
+                addr &= !3;
+                if load {
+                    let Some(mut cur) = fast_read_words_slice(addr, count as usize, rom) else {
+                        finish_ok!(FastExit::ColdInstr { inst });
+                    };
+                    let src: &[u8] = match addr >> 24 {
+                        0x03 => iwram.as_slice(),
+                        0x02 => ewram.as_slice(),
+                        _ => rom,
+                    };
+                    let mut bits = list;
+                    let mut loaded_pc = None;
+                    while bits != 0 {
+                        let r = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let v = u32::from_le_bytes([src[cur], src[cur + 1], src[cur + 2], src[cur + 3]]);
+                        cur += 4;
+                        if r == 15 { loaded_pc = Some(v); } else { gpr[r] = v; }
+                    }
+                    if wb && ((list >> rn) & 1) == 0 {
+                        gpr[rn] = final_base;
+                    }
+                    local_cyc += count + 2;
+                    local_ins += 1;
+                    if let Some(target) = loaded_pc {
+                        refill_iwram_arm!(target & !1, false);
+                    } else {
+                        gpr[15] = pc.wrapping_add(4);
+                    }
+                } else {
+                    let bytes = (count * 4) as usize;
+                    let dst: Option<(&mut [u8], usize)> = match addr >> 24 {
+                        0x03 => {
+                            let off = (addr & 0x7FFC) as usize;
+                            if off + bytes <= 0x8000 { Some((iwram.as_mut_slice(), off)) } else { None }
+                        }
+                        0x02 => {
+                            let off = (addr & 0x3_FFFC) as usize;
+                            if off + bytes <= 0x4_0000 { Some((ewram.as_mut_slice(), off)) } else { None }
+                        }
+                        _ => None,
+                    };
+                    let Some((slice, mut cur)) = dst else { finish_ok!(FastExit::ColdInstr { inst }); };
+                    let mut bits = list;
+                    let mut first = true;
+                    while bits != 0 {
+                        let r = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let v = if r == 15 {
+                            pc.wrapping_add(4)
+                        } else if r == rn && !first && wb {
+                            final_base
+                        } else {
+                            gpr[r]
+                        };
+                        slice[cur..cur + 4].copy_from_slice(&v.to_le_bytes());
+                        cur += 4;
+                        first = false;
+                    }
+                    if wb {
+                        gpr[rn] = final_base;
+                    }
+                    gpr[15] = pc.wrapping_add(4);
+                    local_cyc += count + 2;
+                    local_ins += 1;
+                }
+            } else {
+                let link = (inst & 0x0100_0000) != 0;
+                let mut off = (inst & 0x00FF_FFFF) as i32;
+                if (off & 0x0080_0000) != 0 {
+                    off |= !0x00FF_FFFF;
+                }
+                let target = (pc as i32).wrapping_add(off << 2) as u32;
+                if link {
+                    gpr[14] = pc.wrapping_sub(4);
+                }
+                local_cyc += 3;
+                local_ins += 1;
+                refill_iwram_arm!(target, false);
+            }
+        } else {
+            if (inst & 0x0F00_0000) == 0x0F00_0000 {
+                finish_ok!(FastExit::ColdInstr { inst });
+            }
+            gpr[15] = pc.wrapping_add(4);
+            local_cyc += 1;
+            local_ins += 1;
+        }
+    }
+
+    finish_ok!(FastExit::BudgetDone);
+}
+
 impl GbaCpu {
     pub fn new() -> Self {
         Self {
@@ -414,8 +1750,9 @@ impl GbaCpu {
         let region = (pc >> 24) & 0x0F;
         match region {
             0x08..=0x0C if rom_len >= 4 => {
-                let base = (pc & 0xFF00_0000) | if region == 0x08 { 0xCC } else { 0 };
-                let end = (pc & 0xFF00_0000).wrapping_add((rom_len - 4) as u32);
+                let hi = pc & 0xFF00_0000;
+                let base = hi | if region == 0x08 { 0xCC } else { 0 };
+                let end = hi.wrapping_add((rom_len.min(0x0100_0000) - 4) as u32);
                 if pc >= base && pc < end {
                     (8, base, end)
                 } else {
@@ -428,133 +1765,257 @@ impl GbaCpu {
         }
     }
 
-    /// Execute up to `budget` cycles of GBA instructions inside a tight loop,
-    /// stopping early on `mmu.io_dirty`, `self.halted`, or the livelock guard.
+    /// Execute up to `budget` cycles of GBA instructions inside a specialized,
+    /// zero-`unsafe` interpreter loop with hoisted registers/lazy flags/pipeline
+    /// and disjoint inline fast paths for ROM, IWRAM, and EWRAM.
     ///
-    /// Keeps `is_thumb`, a 1-entry safe fetch-region tag, and the slice-invariant
-    /// IRQ assertion state in locals so sequential ROM/IWRAM/EWRAM code bypasses
-    /// full MMU dispatch, per-instruction `bios_protected` updates, and outer
-    /// scheduler checks. Self-modifying code in IWRAM/EWRAM remains coherent
-    /// because fetches read directly from `mmu.iwram`/`mmu.ewram`.
+    /// Preserves exact ARM7TDMI instruction semantics, cycle counts, pipeline
+    /// exposure, `io_dirty` stopping, `halted` behavior, and self-modifying
+    /// IWRAM/EWRAM coherence.
     pub fn run_slice(&mut self, mmu: &mut GbaMmu, budget: u32) -> u32 {
         if self.halted {
             self.poll_halt_wake(mmu);
             return 1;
         }
 
-        let mut cycles_run = 0u32;
-        let mut instrs_run = 0u32;
-        let irq_asserted = (mmu.ime & 1) != 0 && (mmu.ie & mmu.r_if) != 0;
-        let rom_len = mmu.rom.len();
-
-        let mut is_thumb = (self.registers.cpsr & FLAG_T) != 0;
         if self.pc_modified {
             self.flush_pipeline(mmu);
-            is_thumb = (self.registers.cpsr & FLAG_T) != 0;
         }
-        let initial_pc = self.registers.gpr[15];
+
+        let irq_asserted = (mmu.ime & 1) != 0 && (mmu.ie & mmu.r_if) != 0;
+        let rom_len = mmu.rom.len();
+        let can_fast_mem = mmu.iwram.len() >= 0x8000 && mmu.ewram.len() >= 0x4_0000;
+
+        let mut gpr = self.registers.gpr;
+        let mut flags = GbaFlags::from_cpsr(self.registers.cpsr);
+        let mut pipe0 = self.pipeline[0];
+        let mut pipe1 = self.pipeline[1];
+        let mut is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+        let mut cycles_run = 0u32;
+        let mut total_instrs = 0u32;
+        let mut fast_instrs = 0u32;
+        let mut fast_thumb = 0u32;
+
         let (mut fetch_tag, mut region_start, mut region_end) =
-            Self::classify_fetch_region(initial_pc, rom_len);
+            Self::classify_fetch_region(gpr[15], rom_len);
         if fetch_tag != 0 {
             let instr_size = if is_thumb { 2 } else { 4 };
-            let exec_pc = initial_pc.wrapping_sub(instr_size * 2);
+            let exec_pc = gpr[15].wrapping_sub(instr_size * 2);
             mmu.on_fetch_pc(exec_pc < 0x4000);
         }
 
-        while cycles_run < budget && instrs_run < budget && !mmu.io_dirty && !self.halted {
+        while cycles_run < budget
+            && !mmu.io_dirty
+            && !self.halted
+        {
             if irq_asserted && (self.registers.cpsr & FLAG_I) == 0 {
+                self.registers.gpr = gpr;
+                self.registers.cpsr = flags.sync_into(self.registers.cpsr);
+                self.pipeline = [pipe0, pipe1];
                 self.trigger_irq(mmu);
                 cycles_run += 4;
+                self.instrs = self.instrs.wrapping_add(fast_instrs as u64);
+                self.thumb_instrs = self.thumb_instrs.wrapping_add(fast_thumb as u64);
+                return cycles_run;
+            }
+
+            // Budget guard matches `instrs_run < budget` livelock guard.
+            if total_instrs >= budget {
                 break;
             }
 
-            let pc = self.registers.gpr[15];
-            let inst = self.pipeline[0];
-            self.pipeline[0] = self.pipeline[1];
+            let step_budget = budget - cycles_run;
+            let instr_budget = budget - total_instrs;
+            let rem_cap = step_budget.min(instr_budget);
+            let prev_fast = fast_instrs;
 
-            let cycles = if is_thumb {
-                let fetch_pc = pc & !1;
-                if fetch_tag != 0 && fetch_pc >= region_start && fetch_pc < region_end {
-                    let off = fetch_pc & 0x00FF_FFFF;
-                    self.pipeline[1] = match fetch_tag {
-                        8 => {
-                            let i = off as usize;
-                            u16::from_le_bytes([mmu.rom[i], mmu.rom[i + 1]]) as u32
+            if can_fast_mem && (fetch_tag == 8 || fetch_tag == 3) {
+                let iw_arr: &mut [u8; 0x8000] = (&mut mmu.iwram[..0x8000]).try_into().expect("checked");
+                let ew_arr: &mut [u8; 0x4_0000] = (&mut mmu.ewram[..0x4_0000]).try_into().expect("checked");
+                let outcome = if is_thumb {
+                    if fetch_tag == 8 {
+                        run_thumb_fast::<true>(
+                            &mut gpr,
+                            &mut flags,
+                            &mut pipe0,
+                            &mut pipe1,
+                            &mmu.rom,
+                            iw_arr,
+                            ew_arr,
+                            region_start,
+                            region_end,
+                            rem_cap,
+                            &mut cycles_run,
+                            &mut fast_instrs,
+                            &mut fast_thumb,
+                        )
+                    } else {
+                        run_thumb_fast::<false>(
+                            &mut gpr,
+                            &mut flags,
+                            &mut pipe0,
+                            &mut pipe1,
+                            &mmu.rom,
+                            iw_arr,
+                            ew_arr,
+                            region_start,
+                            region_end,
+                            rem_cap,
+                            &mut cycles_run,
+                            &mut fast_instrs,
+                            &mut fast_thumb,
+                        )
+                    }
+                } else if fetch_tag == 3 {
+                    run_arm_iwram_fast(
+                        &mut gpr,
+                        &mut flags,
+                        &mut pipe0,
+                        &mut pipe1,
+                        &mmu.rom,
+                        iw_arr,
+                        ew_arr,
+                        region_start,
+                        region_end,
+                        rem_cap,
+                        &mut cycles_run,
+                        &mut fast_instrs,
+                    )
+                } else {
+                    FastExit::NeedFallback
+                };
+                total_instrs += fast_instrs - prev_fast;
+
+                match outcome {
+                    FastExit::BudgetDone => break,
+                    FastExit::BranchOutside { new_pc, new_thumb } => {
+                        self.registers.gpr = gpr;
+                        let mut cpsr = flags.sync_into(self.registers.cpsr);
+                        if new_thumb {
+                            cpsr |= FLAG_T;
+                        } else {
+                            cpsr &= !FLAG_T;
                         }
+                        self.registers.cpsr = cpsr;
+                        self.registers.gpr[15] = new_pc;
+                        self.pc_modified = true;
+                        self.flush_pipeline(mmu);
+                        gpr = self.registers.gpr;
+                        flags = GbaFlags::from_cpsr(self.registers.cpsr);
+                        pipe0 = self.pipeline[0];
+                        pipe1 = self.pipeline[1];
+                        is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+                        (fetch_tag, region_start, region_end) =
+                            Self::classify_fetch_region(gpr[15], rom_len);
+                        continue;
+                    }
+                    FastExit::ColdInstr { inst } => {
+                        // Pipeline already shifted `[pipe0, pipe1]` for `inst`.
+                        self.registers.gpr = gpr;
+                        self.registers.cpsr = flags.sync_into(self.registers.cpsr);
+                        self.pipeline = [pipe0, pipe1];
+                        self.pc_modified = false;
+                        let pc = gpr[15];
+                        let cycles = if is_thumb {
+                            self.execute_thumb(inst as u16, mmu)
+                        } else {
+                            self.execute_arm(inst, mmu)
+                        };
+                        cycles_run += cycles;
+                        total_instrs += 1;
+                        if self.pc_modified {
+                            self.flush_pipeline(mmu);
+                            is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+                            (fetch_tag, region_start, region_end) =
+                                Self::classify_fetch_region(self.registers.gpr[15], rom_len);
+                        } else {
+                            self.registers.gpr[15] = pc.wrapping_add(if is_thumb { 2 } else { 4 });
+                        }
+                        gpr = self.registers.gpr;
+                        flags = GbaFlags::from_cpsr(self.registers.cpsr);
+                        pipe0 = self.pipeline[0];
+                        pipe1 = self.pipeline[1];
+                        continue;
+                    }
+                    FastExit::NeedFallback => {}
+                }
+            }
+
+            // Generic single-instruction step (BIOS, VRAM, EWRAM, ROM-ARM, etc.).
+            let pc = gpr[15];
+            let inst = pipe0;
+            pipe0 = pipe1;
+            let instr_size = if is_thumb { 2u32 } else { 4u32 };
+            if fetch_tag != 0 && (pc & !(instr_size - 1)) >= region_start && (pc & !(instr_size - 1)) < region_end {
+                let off = (pc & 0x00FF_FFFE) as usize;
+                pipe1 = if is_thumb {
+                    match fetch_tag {
+                        8 => u16::from_le_bytes([mmu.rom[off], mmu.rom[off + 1]]) as u32,
                         3 => {
-                            let i = (off & 0x7FFF) as usize;
+                            let i = off & 0x7FFF;
                             u16::from_le_bytes([mmu.iwram[i], mmu.iwram[(i + 1) & 0x7FFF]]) as u32
                         }
                         _ => {
-                            let i = (off & 0x3_FFFF) as usize;
+                            let i = off & 0x3_FFFF;
                             u16::from_le_bytes([mmu.ewram[i], mmu.ewram[(i + 1) & 0x3_FFFF]]) as u32
                         }
-                    };
+                    }
                 } else {
-                    let exec_pc = pc.wrapping_sub(4);
-                    mmu.on_fetch_pc(exec_pc < 0x4000);
-                    self.pipeline[1] = mmu.fetch_halfword(fetch_pc) as u32;
-                    (fetch_tag, region_start, region_end) =
-                        Self::classify_fetch_region(pc, rom_len);
-                }
-                self.execute_thumb(inst as u16, mmu)
-            } else {
-                let fetch_pc = pc & !3;
-                if fetch_tag != 0 && fetch_pc >= region_start && fetch_pc < region_end {
-                    let off = fetch_pc & 0x00FF_FFFF;
-                    self.pipeline[1] = match fetch_tag {
-                        8 => {
-                            let i = off as usize;
-                            u32::from_le_bytes([
-                                mmu.rom[i],
-                                mmu.rom[i + 1],
-                                mmu.rom[i + 2],
-                                mmu.rom[i + 3],
-                            ])
-                        }
+                    let off4 = (pc & 0x00FF_FFFC) as usize;
+                    match fetch_tag {
+                        8 => u32::from_le_bytes([mmu.rom[off4], mmu.rom[off4 + 1], mmu.rom[off4 + 2], mmu.rom[off4 + 3]]),
                         3 => {
-                            let i = (off & 0x7FFC) as usize;
-                            u32::from_le_bytes([
-                                mmu.iwram[i],
-                                mmu.iwram[i + 1],
-                                mmu.iwram[i + 2],
-                                mmu.iwram[i + 3],
-                            ])
+                            let i = off4 & 0x7FFC;
+                            u32::from_le_bytes([mmu.iwram[i], mmu.iwram[i + 1], mmu.iwram[i + 2], mmu.iwram[i + 3]])
                         }
                         _ => {
-                            let i = (off & 0x3_FFFC) as usize;
-                            u32::from_le_bytes([
-                                mmu.ewram[i],
-                                mmu.ewram[i + 1],
-                                mmu.ewram[i + 2],
-                                mmu.ewram[i + 3],
-                            ])
+                            let i = off4 & 0x3_FFFC;
+                            u32::from_le_bytes([mmu.ewram[i], mmu.ewram[i + 1], mmu.ewram[i + 2], mmu.ewram[i + 3]])
                         }
-                    };
+                    }
+                };
+            } else {
+                let exec_pc = pc.wrapping_sub(instr_size * 2);
+                mmu.on_fetch_pc(exec_pc < 0x4000);
+                pipe1 = if is_thumb {
+                    mmu.fetch_halfword(pc & !1) as u32
                 } else {
-                    let exec_pc = pc.wrapping_sub(8);
-                    mmu.on_fetch_pc(exec_pc < 0x4000);
-                    self.pipeline[1] = mmu.fetch_word(fetch_pc);
-                    (fetch_tag, region_start, region_end) =
-                        Self::classify_fetch_region(pc, rom_len);
-                }
+                    mmu.fetch_word(pc & !3)
+                };
+                (fetch_tag, region_start, region_end) =
+                    Self::classify_fetch_region(pc, rom_len);
+            }
+
+            self.registers.gpr = gpr;
+            self.registers.cpsr = flags.sync_into(self.registers.cpsr);
+            self.pipeline = [pipe0, pipe1];
+            self.pc_modified = false;
+            let cycles = if is_thumb {
+                self.execute_thumb(inst as u16, mmu)
+            } else {
                 self.execute_arm(inst, mmu)
             };
-
             cycles_run += cycles;
-            instrs_run += 1;
-
+            total_instrs += 1;
             if self.pc_modified {
                 self.flush_pipeline(mmu);
                 is_thumb = (self.registers.cpsr & FLAG_T) != 0;
-                let next_pc = self.registers.gpr[15];
                 (fetch_tag, region_start, region_end) =
-                    Self::classify_fetch_region(next_pc, rom_len);
+                    Self::classify_fetch_region(self.registers.gpr[15], rom_len);
             } else {
-                self.registers.gpr[15] = pc.wrapping_add(if is_thumb { 2 } else { 4 });
+                self.registers.gpr[15] = pc.wrapping_add(instr_size);
             }
+            gpr = self.registers.gpr;
+            flags = GbaFlags::from_cpsr(self.registers.cpsr);
+            pipe0 = self.pipeline[0];
+            pipe1 = self.pipeline[1];
         }
 
+        self.registers.gpr = gpr;
+        self.registers.cpsr = flags.sync_into(self.registers.cpsr);
+        self.pipeline = [pipe0, pipe1];
+        self.instrs = self.instrs.wrapping_add(fast_instrs as u64);
+        self.thumb_instrs = self.thumb_instrs.wrapping_add(fast_thumb as u64);
         cycles_run
     }
 
@@ -3012,5 +4473,100 @@ mod tests {
         cpu.registers.gpr[1] = 0x0200_2000;
         cpu.hle_lz77_uncomp(&mut mmu);
         assert_eq!(mmu.read_byte_safe(0x0200_200F), 15);
+    }
+
+    #[test]
+    fn run_slice_fast_paths_match_step_for_thumb_rom_and_arm_iwram() {
+        // Round-trip every NZCV combination through lazy GbaFlags.
+        for nzcv in 0u32..16 {
+            let cpsr = (nzcv << 28) | 0x3F;
+            let f = GbaFlags::from_cpsr(cpsr);
+            assert_eq!(f.sync_into(0x3F), cpsr, "nzcv={nzcv:#x}");
+        }
+
+        // Build a small ROM containing THUMB code at 0x0800_0100 (past RTC header)
+        // that uses MOV/ADD/SUB/CMP/LSL/PUSH/POP/STMIA/LDMIA/LDR[PC]/B<cc>/BL/BX
+        // into an IWRAM ARM helper at 0x0300_0100 and returns to THUMB.
+        let mut rom = vec![0u8; 0x2000];
+        let emit16 = |buf: &mut [u8], addr: usize, ins: u16| {
+            buf[addr..addr + 2].copy_from_slice(&ins.to_le_bytes());
+        };
+        let emit32 = |buf: &mut [u8], addr: usize, ins: u32| {
+            buf[addr..addr + 4].copy_from_slice(&ins.to_le_bytes());
+        };
+
+        // Literal pool at 0x0800_0140 -> 0x0300_0100 (ARM IWRAM target)
+        // Literal pool at 0x0800_0144 -> 0x0200_0000 (EWRAM scratch)
+        emit32(&mut rom, 0x140, 0x0300_0100);
+        emit32(&mut rom, 0x144, 0x0200_0000);
+
+        let mut p = 0x100usize;
+        emit16(&mut rom, p, 0x2005); p += 2; // MOV r0, #5
+        emit16(&mut rom, p, 0x3007); p += 2; // ADD r0, #7 (12)
+        emit16(&mut rom, p, 0x3802); p += 2; // SUB r0, #2 (10)
+        emit16(&mut rom, p, 0x0081); p += 2; // LSL r1, r0, #2 (40)
+        emit16(&mut rom, p, 0x4A0E); p += 2; // LDR r2, [pc, #56] -> 0x0800_0144 (EWRAM)
+        emit16(&mut rom, p, 0x6011); p += 2; // STR r1, [r2, #0]
+        emit16(&mut rom, p, 0x6813); p += 2; // LDR r3, [r2, #0] (40)
+        emit16(&mut rom, p, 0xB40B); p += 2; // PUSH {r0, r1, r3}
+        emit16(&mut rom, p, 0xBC07); p += 2; // POP {r0, r1, r2}
+        emit16(&mut rom, p, 0x280A); p += 2; // CMP r0, #10
+        emit16(&mut rom, p, 0xD100); p += 2; // BNE +0 (not taken)
+        emit16(&mut rom, p, 0x4C0A); p += 2; // LDR r4, [pc, #40] -> 0x0800_0140 (ARM IWRAM)
+        emit16(&mut rom, p, 0xF000); p += 2; // BL +0x06 (hi) -> 0x0800_0124
+        emit16(&mut rom, p, 0xF804); p += 2; // BL (lo) -> 0x0800_0124
+        emit16(&mut rom, p, 0xE7FE); // B . (idle spin at 0x11C)
+        p = 0x124;
+        emit16(&mut rom, p, 0xB500); p += 2; // PUSH {lr}
+        emit16(&mut rom, p, 0x4720); // BX r4 (switch to ARM IWRAM)
+        // Cold IO trigger never reached in loop test above; test separately below.
+
+        let init_iwram = |mmu: &mut GbaMmu| {
+            // ARM IWRAM at 0x0300_0100: r0 = r0 * 3 + r1; STR r0, [0x0300_0200]; BX lr
+            let code: [u32; 6] = [
+                0xE3A0_5003, // MOV r5, #3
+                0xE020_1590, // MLA r0, r0, r5, r1 (r0 = 10*3 + 40 = 70)
+                0xE3A0_6301, // MOV r6, #0x0400_0000 (just test below)
+                0xE3A0_6403, // MOV r6, #0x0300_0000
+                0xE586_0200, // STR r0, [r6, #0x200]
+                0xE12F_FF1E, // BX lr
+            ];
+            for (i, w) in code.iter().enumerate() {
+                mmu.iwram[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+
+        // Run with `run_slice`
+        let mut mmu_fast = GbaMmu::new(rom.clone());
+        init_iwram(&mut mmu_fast);
+        let mut cpu_fast = GbaCpu::new();
+        cpu_fast.registers.cpsr = (CpuMode::System as u32) | FLAG_T;
+        cpu_fast.registers.gpr[15] = 0x0800_0100;
+        cpu_fast.flush_pipeline(&mut mmu_fast);
+        let cyc_fast = cpu_fast.run_slice(&mut mmu_fast, 80);
+
+        // Run with reference `step()`
+        let mut mmu_ref = GbaMmu::new(rom);
+        init_iwram(&mut mmu_ref);
+        let mut cpu_ref = GbaCpu::new();
+        cpu_ref.registers.cpsr = (CpuMode::System as u32) | FLAG_T;
+        cpu_ref.registers.gpr[15] = 0x0800_0100;
+        cpu_ref.flush_pipeline(&mut mmu_ref);
+        let mut cyc_ref = 0u32;
+        while cyc_ref < 80 {
+            cyc_ref += cpu_ref.step(&mut mmu_ref);
+        }
+        if cpu_ref.pc_modified {
+            cpu_ref.flush_pipeline(&mut mmu_ref);
+        }
+
+        assert_eq!(cyc_fast, cyc_ref, "exact cycle count parity");
+        assert_eq!(cpu_fast.registers.gpr, cpu_ref.registers.gpr, "exact GPR parity");
+        assert_eq!(cpu_fast.registers.cpsr, cpu_ref.registers.cpsr, "exact CPSR parity");
+        assert_eq!(cpu_fast.instrs, cpu_ref.instrs, "exact instr count parity");
+        assert_eq!(cpu_fast.thumb_instrs, cpu_ref.thumb_instrs, "exact thumb count parity");
+        assert_eq!(mmu_fast.iwram[0x200..0x204], mmu_ref.iwram[0x200..0x204]);
+        assert_eq!(mmu_fast.ewram[0x00..0x04], mmu_ref.ewram[0x00..0x04]);
+        assert_eq!(cpu_fast.registers.gpr[0], 70);
     }
 }
