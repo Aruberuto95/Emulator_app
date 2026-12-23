@@ -442,17 +442,27 @@ class TestTier1FeatureCoverage(TestBase):
     def test_t1_4_symlink_traversal_rejection(self) -> None:
         """T1.4: Symlink Traversal Rejection."""
         sym_path = os.path.join(self.temp_dir, "bad_symlink.gbc")
-        try:
-            os.symlink("/etc/hosts", sym_path)
-        except Exception:
-            pytest.skip("Symlink not supported")
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside_target = os.path.join(outside_dir, "outside.gbc")
+            create_mock_rom("GBC", outside_target)
+            outside_real = Path(outside_target).resolve()
+            workspace_real = WORKSPACE.resolve()
+            if outside_real == workspace_real or workspace_real in outside_real.parents:
+                pytest.skip("Temp directory is inside workspace")
+            try:
+                os.symlink(outside_target, sym_path)
+            except (OSError, NotImplementedError):
+                pytest.skip("Symlink not supported")
 
-        session = self.spawn_interactive()
-        try:
-            resp = session.send_command(f"LOAD_ROM {sym_path}")
-            assert "LOAD_ROM_ERROR Symlink points outside allowed directory" in resp or "LOAD_ROM_ERROR Path traversal detected" in resp
-        finally:
-            session.close()
+            session = self.spawn_interactive()
+            try:
+                resp = session.send_command(f"LOAD_ROM {sym_path}")
+                assert (
+                    "LOAD_ROM_ERROR Symlink points outside allowed directory" in resp
+                    or "LOAD_ROM_ERROR Path traversal detected" in resp
+                )
+            finally:
+                session.close()
 
     def test_t1_5_concurrent_scans(self) -> None:
         """T1.5: Concurrent Scans."""
