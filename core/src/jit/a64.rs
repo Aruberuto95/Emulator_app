@@ -5,6 +5,7 @@
 //! invalidation live exclusively in [`crate::jit::exec_mem`].
 
 /// AArch64 general-purpose register encoding (0..=31).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reg {
@@ -115,12 +116,6 @@ impl A64Emitter {
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.buf.len()
-    }
-
-    /// True if no instructions have been emitted yet.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     /// Borrow the emitted machine code bytes.
@@ -260,12 +255,6 @@ impl A64Emitter {
         self.emit(0x9100_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
     }
 
-    /// `SUB Xd, Xn, #imm12` (`imm12 < 4096`).
-    pub fn sub_imm_64(&mut self, rd: Reg, rn: Reg, imm12: u32) {
-        debug_assert!(imm12 < 4096);
-        self.emit(0xD100_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
-    }
-
     /// `CMP Wn, #imm12` (`SUBS WZR, Wn, #imm12`).
     pub fn cmp_imm_32(&mut self, rn: Reg, imm12: u32) {
         self.subs_imm_32(Reg::SpZr, rn, imm12);
@@ -316,6 +305,11 @@ impl A64Emitter {
         self.emit(0x8B00_0000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
 
+    /// `ADD Xd, Xn, Wm, UXTW` (zero-extend 32-bit offset into 64-bit base).
+    pub fn add_uxtw_64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x8B20_4000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
     /// `CMP Wn, Wm`.
     pub fn cmp_reg_32(&mut self, rn: Reg, rm: Reg) {
         self.subs_reg_32(Reg::SpZr, rn, rm);
@@ -324,11 +318,6 @@ impl A64Emitter {
     /// `CMP Xn, Xm`.
     pub fn cmp_reg_64(&mut self, rn: Reg, rm: Reg) {
         self.emit(0xEB00_001F | (rm.idx() << 16) | (rn.idx() << 5));
-    }
-
-    /// `CMN Wn, Wm`.
-    pub fn cmn_reg_32(&mut self, rn: Reg, rm: Reg) {
-        self.adds_reg_32(Reg::SpZr, rn, rm);
     }
 
     // --- Logical ---
@@ -361,6 +350,66 @@ impl A64Emitter {
     /// `TST Wn, Wm` (`ANDS WZR, Wn, Wm`).
     pub fn tst_reg_32(&mut self, rn: Reg, rm: Reg) {
         self.ands_reg_32(Reg::SpZr, rn, rm);
+    }
+
+    /// Encode a single contiguous circular run of 1-bits as ARMv8 32-bit `(immr, imms)`.
+    pub fn encode_bitmask_32(val: u32) -> Option<(u32, u32)> {
+        if val == 0 || val == u32::MAX {
+            return None;
+        }
+        let r = val.trailing_zeros();
+        let shifted = val.rotate_right(r);
+        if shifted.wrapping_add(1).is_power_of_two() {
+            let width = shifted.trailing_ones();
+            return Some(((32 - r) & 31, width - 1));
+        }
+        let inv = !val;
+        let r0 = inv.trailing_zeros();
+        let shifted0 = inv.rotate_right(r0);
+        if shifted0.wrapping_add(1).is_power_of_two() {
+            let zeros = shifted0.trailing_ones();
+            let width = 32 - zeros;
+            let lsb = (r0 + zeros) & 31;
+            return Some(((32 - lsb) & 31, width - 1));
+        }
+        None
+    }
+
+    /// `AND Wd, Wn, #mask` for contiguous 32-bit bitmasks, falling back to
+    /// `mov_imm32` + `AND` via `scratch` if `mask` is not encodable.
+    pub fn and_mask_32(&mut self, rd: Reg, rn: Reg, mask: u32, scratch: Reg) {
+        if mask == u32::MAX {
+            if rd != rn {
+                self.mov_rr_32(rd, rn);
+            }
+        } else if mask == 0 {
+            self.mov_imm32(rd, 0);
+        } else if let Some((immr, imms)) = Self::encode_bitmask_32(mask) {
+            self.emit(0x1200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+        } else {
+            self.mov_imm32(scratch, mask);
+            self.and_reg_32(rd, rn, scratch);
+        }
+    }
+
+    /// `ORR Wd, Wn, #mask` for contiguous 32-bit bitmasks.
+    pub fn orr_imm_32(&mut self, rd: Reg, rn: Reg, mask: u32) -> bool {
+        if let Some((immr, imms)) = Self::encode_bitmask_32(mask) {
+            self.emit(0x3200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `TST Wn, #mask` for contiguous 32-bit bitmasks, falling back via `scratch`.
+    pub fn tst_mask_32(&mut self, rn: Reg, mask: u32, scratch: Reg) {
+        if let Some((immr, imms)) = Self::encode_bitmask_32(mask) {
+            self.emit(0x7200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | Reg::SpZr.idx());
+        } else {
+            self.mov_imm32(scratch, mask);
+            self.tst_reg_32(rn, scratch);
+        }
     }
 
     // --- Shifts, Bitfields & Multiply ---
@@ -436,6 +485,31 @@ impl A64Emitter {
         self.emit(0x1B00_0000 | (rm.idx() << 16) | (ra.idx() << 10) | (rn.idx() << 5) | rd.idx());
     }
 
+    /// `LSLV Wd, Wn, Wm`.
+    pub fn lslv_32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x1AC0_2000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LSRV Wd, Wn, Wm`.
+    pub fn lsrv_32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x1AC0_2400 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `ASRV Wd, Wn, Wm`.
+    pub fn asrv_32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x1AC0_2800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `RORV Wd, Wn, Wm`.
+    pub fn rorv_32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x1AC0_2C00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `MUL Xd, Xn, Xm` (`MADD Xd, Xn, Xm, XZR`).
+    pub fn mul_64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x9B00_7C00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
     /// `SMADDL Xd, Wn, Wm, Xa` (`Xa + sx(Wn) * sx(Wm)`).
     pub fn smaddl(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
         self.emit(0x9B20_0000 | (rm.idx() << 16) | (ra.idx() << 10) | (rn.idx() << 5) | rd.idx());
@@ -472,12 +546,6 @@ impl A64Emitter {
         self.emit(0xD53B_4200 | rd.idx());
     }
 
-    /// `CSET Wd, cond` (`CSINC Wd, WZR, WZR, invert(cond)`).
-    pub fn cset_32(&mut self, rd: Reg, cond: Cond) {
-        let inv = cond.invert() as u32;
-        self.emit(0x1A9F_07E0 | (inv << 12) | rd.idx());
-    }
-
     // --- Load / Store (unsigned scaled offset) ---
 
     /// `LDR Wt, [Xn, #off]` (`off` multiple of 4, `< 16384`).
@@ -496,12 +564,6 @@ impl A64Emitter {
     pub fn ldr_uoff_64(&mut self, rt: Reg, rn: Reg, off: u32) {
         debug_assert!(off % 8 == 0 && off < 32768);
         self.emit(0xF940_0000 | ((off / 8) << 10) | (rn.idx() << 5) | rt.idx());
-    }
-
-    /// `STR Xt, [Xn, #off]` (`off` multiple of 8, `< 32768`).
-    pub fn str_uoff_64(&mut self, rt: Reg, rn: Reg, off: u32) {
-        debug_assert!(off % 8 == 0 && off < 32768);
-        self.emit(0xF900_0000 | ((off / 8) << 10) | (rn.idx() << 5) | rt.idx());
     }
 
     /// `LDR Wt, [Xn, Xm]` (unscaled 64-bit register index).
@@ -534,6 +596,30 @@ impl A64Emitter {
         self.emit(0x3820_6800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
     }
 
+    /// `LDRSB Wt, [Xn, Xm]` (sign-extended byte to 32-bit).
+    pub fn ldrsb_reg_32(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x38E0_6800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+
+    /// `LDRSH Wt, [Xn, Xm]` (sign-extended halfword to 32-bit).
+    pub fn ldrsh_reg_32(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.emit(0x78E0_6800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+
+    /// `STP Wt1, Wt2, [Xn, #off]` (32-bit signed offset, multiple of 4 in `-256..=252`).
+    pub fn stp_32_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) {
+        debug_assert!(off % 4 == 0 && (-256..=252).contains(&off));
+        let imm7 = ((off / 4) as u32) & 0x7F;
+        self.emit(0x2900_0000 | (imm7 << 15) | (rt2.idx() << 10) | (rn.idx() << 5) | rt1.idx());
+    }
+
+    /// `LDP Wt1, Wt2, [Xn, #off]` (32-bit signed offset, multiple of 4 in `-256..=252`).
+    pub fn ldp_32_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) {
+        debug_assert!(off % 4 == 0 && (-256..=252).contains(&off));
+        let imm7 = ((off / 4) as u32) & 0x7F;
+        self.emit(0x2940_0000 | (imm7 << 15) | (rt2.idx() << 10) | (rn.idx() << 5) | rt1.idx());
+    }
+
     /// `STP Xt1, Xt2, [Xn, #off]!` (pre-index, `off` multiple of 8 in `-512..=504`).
     pub fn stp_64_pre(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) {
         debug_assert!(off % 8 == 0 && (-512..=504).contains(&off));
@@ -563,6 +649,13 @@ impl A64Emitter {
     }
 
     // --- Branches & Calls ---
+
+    /// Emit `B` directly to a known earlier/later byte offset `target`.
+    pub fn b_to(&mut self, target: usize) {
+        let delta = (target as isize - self.len() as isize) / 4;
+        debug_assert!((-0x200_0000..0x200_0000).contains(&delta));
+        self.emit(0x1400_0000 | ((delta as u32) & 0x03FF_FFFF));
+    }
 
     /// Emit placeholder `B` and return its byte offset for [`Self::patch_b`].
     pub fn b_placeholder(&mut self) -> usize {
@@ -611,13 +704,6 @@ impl A64Emitter {
     pub fn cbz_64_placeholder(&mut self, rt: Reg) -> usize {
         let site = self.len();
         self.emit(0xB400_0000 | rt.idx());
-        site
-    }
-
-    /// Emit placeholder `CBNZ Xt` and return site for [`Self::patch_cb`].
-    pub fn cbnz_64_placeholder(&mut self, rt: Reg) -> usize {
-        let site = self.len();
-        self.emit(0xB500_0000 | rt.idx());
         site
     }
 
@@ -673,5 +759,46 @@ mod tests {
         e.ret();
         // Delta = +2 instructions -> imm19 = 2 << 5 = 0x40, cond = Eq (0).
         assert_eq!(&e.as_slice()[0..4], &0x5400_0040u32.to_le_bytes());
+    }
+
+    #[test]
+    fn new_fastmem_and_dispatch_encodings_match_arm_manual() {
+        let mut e = A64Emitter::new();
+        e.mul_64(Reg::R9, Reg::R10, Reg::R11);
+        e.add_uxtw_64(Reg::R16, Reg::R24, Reg::R10);
+        e.lslv_32(Reg::R0, Reg::R1, Reg::R2);
+        e.lsrv_32(Reg::R0, Reg::R1, Reg::R2);
+        e.asrv_32(Reg::R0, Reg::R1, Reg::R2);
+        e.rorv_32(Reg::R0, Reg::R1, Reg::R2);
+        e.ldp_32_off(Reg::R10, Reg::R11, Reg::R16, 8);
+        e.stp_32_off(Reg::R10, Reg::R11, Reg::R16, -8);
+        e.b_to(0);
+
+        let w = |i: usize| u32::from_le_bytes(e.as_slice()[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(w(0), 0x9B0B_7D49); // MUL X9, X10, X11
+        assert_eq!(w(1), 0x8B2A_4310); // ADD X16, X24, W10, UXTW
+        assert_eq!(w(2), 0x1AC2_2020); // LSLV W0, W1, W2
+        assert_eq!(w(3), 0x1AC2_2420); // LSRV W0, W1, W2
+        assert_eq!(w(4), 0x1AC2_2820); // ASRV W0, W1, W2
+        assert_eq!(w(5), 0x1AC2_2C20); // RORV W0, W1, W2
+        assert_eq!(w(6), 0x2941_2E0A); // LDP W10, W11, [X16, #8]
+        assert_eq!(w(7), 0x293F_2E0A); // STP W10, W11, [X16, #-8]
+        assert_eq!(w(8), 0x17FF_FFF8); // B -8 instructions
+
+        // Bitmask logical immediate encoding: contiguous ones/rotations vs non-bitmask fallback.
+        assert_eq!(A64Emitter::encode_bitmask_32(0x3FFF), Some((0, 13)));
+        assert_eq!(A64Emitter::encode_bitmask_32(0xFFFF_FFFC), Some((30, 29)));
+        assert_eq!(A64Emitter::encode_bitmask_32(0x1234_5678), None);
+        let mut em = A64Emitter::new();
+        em.and_mask_32(Reg::R9, Reg::R10, 0x3FFF, Reg::R12);
+        assert_eq!(em.len(), 4, "bitmask AND must emit a single instruction");
+        let and_word = u32::from_le_bytes(em.as_slice()[0..4].try_into().unwrap());
+        assert_eq!(and_word, 0x1200_3549); // AND W9, W10, #0x3FFF
+        assert!(em.orr_imm_32(Reg::R9, Reg::R10, 1));
+        assert_eq!(em.len(), 8, "bitmask ORR must emit a single instruction");
+        let orr_word = u32::from_le_bytes(em.as_slice()[4..8].try_into().unwrap());
+        assert_eq!(orr_word, 0x3200_0149); // ORR W9, W10, #1
+        em.and_mask_32(Reg::R9, Reg::R10, 0x1234_5678, Reg::R12);
+        assert!(em.len() > 8, "non-bitmask AND must materialize into scratch");
     }
 }

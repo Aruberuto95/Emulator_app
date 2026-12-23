@@ -407,16 +407,16 @@ impl TcmWindow {
     }
 }
 
-const CODE_PAGE_BITS: u32 = 12;
+pub const CODE_PAGE_BITS: u32 = 10;
 pub const CODE_MASK_ARM9: u8 = 1;
 pub const CODE_MASK_ARM7: u8 = 2;
-const CODE_PAGES_MAIN: usize = MAIN_RAM_BYTES >> CODE_PAGE_BITS;
-const CODE_PAGES_ITCM: usize = ITCM_BYTES >> CODE_PAGE_BITS;
-const CODE_PAGES_ARM7_WRAM: usize = ARM7_WRAM_BYTES >> CODE_PAGE_BITS;
+pub const CODE_PAGES_MAIN: usize = MAIN_RAM_BYTES >> CODE_PAGE_BITS;
+pub const CODE_PAGES_ITCM: usize = ITCM_BYTES >> CODE_PAGE_BITS;
+pub const CODE_PAGES_ARM7_WRAM: usize = ARM7_WRAM_BYTES >> CODE_PAGE_BITS;
 const CODE_PAGES_BIOS9: usize = (16 * 1024) >> CODE_PAGE_BITS;
 const CODE_PAGES_BIOS7: usize = (16 * 1024) >> CODE_PAGE_BITS;
 const CODE_PAGES_SHARED: usize = SHARED_WRAM_BYTES >> CODE_PAGE_BITS;
-const CODE_BASE_SHARED: usize =
+pub const CODE_BASE_SHARED: usize =
     CODE_PAGES_MAIN + CODE_PAGES_ITCM + CODE_PAGES_ARM7_WRAM + CODE_PAGES_BIOS9 + CODE_PAGES_BIOS7;
 const CODE_PAGES: usize = CODE_BASE_SHARED + CODE_PAGES_SHARED;
 
@@ -913,13 +913,93 @@ impl NdsMmu {
     pub fn in_itcm_arm9(&self, addr: u32) -> bool { self.itcm_win.contains(addr) }
     #[inline(always)]
     pub fn in_dtcm_arm9(&self, addr: u32) -> bool { self.dtcm_win.contains(addr) }
-    /// True if either enabled TCM window overlaps the `0x02xx_xxxx` Main RAM region.
+    /// True if either enabled TCM window overlaps the base 4 MiB Main RAM window (`0x0200_0000..0x0240_0000`).
     #[inline(always)]
     pub fn tcm_overlaps_main_ram(&self) -> bool {
+        self.tcm_overlaps_region(0x0200_0000, 0x0240_0000)
+    }
+
+    // --- JIT fastmem accessors ---
+    /// True if either enabled TCM window overlaps `[lo, hi)`.
+    #[inline(always)]
+    pub fn tcm_overlaps_region(&self, lo: u32, hi: u32) -> bool {
         let overlaps = |win: &TcmWindow| {
-            win.size != 0 && win.base < 0x0300_0000 && win.base.saturating_add(win.size) > 0x0200_0000
+            win.size != 0 && win.base < hi && win.base.saturating_add(win.size) > lo
         };
         overlaps(&self.itcm_win) || overlaps(&self.dtcm_win)
+    }
+
+    /// True if an enabled ITCM window overlaps `[lo, hi)`.
+    #[inline(always)]
+    pub fn itcm_overlaps_region(&self, lo: u32, hi: u32) -> bool {
+        self.itcm_win.size != 0
+            && self.itcm_win.base < hi
+            && self.itcm_win.base.saturating_add(self.itcm_win.size) > lo
+    }
+
+    /// True if an enabled DTCM window overlaps `[lo, hi)`.
+    #[inline(always)]
+    pub fn dtcm_overlaps_region(&self, lo: u32, hi: u32) -> bool {
+        self.dtcm_win.size != 0
+            && self.dtcm_win.base < hi
+            && self.dtcm_win.base.saturating_add(self.dtcm_win.size) > lo
+    }
+
+    /// True if enabled ITCM and DTCM windows overlap each other.
+    #[inline(always)]
+    pub fn itcm_overlaps_dtcm(&self) -> bool {
+        self.itcm_win.size != 0
+            && self.dtcm_win.size != 0
+            && self.itcm_win.base < self.dtcm_win.base.saturating_add(self.dtcm_win.size)
+            && self.dtcm_win.base < self.itcm_win.base.saturating_add(self.itcm_win.size)
+    }
+
+    /// Enabled DTCM window `(base, size)`. Returns `(0, 0)` when disabled.
+    #[inline(always)]
+    pub fn dtcm_window(&self) -> (u32, u32) {
+        (self.dtcm_win.base, self.dtcm_win.size)
+    }
+
+    /// Enabled ITCM window `(base, size)`. Returns `(0, 0)` when disabled.
+    #[inline(always)]
+    pub fn itcm_window(&self) -> (u32, u32) {
+        (self.itcm_win.base, self.itcm_win.size)
+    }
+
+    /// Resolve ARM9's active `0x03xx_xxxx` Shared WRAM window to `(ptr, mask, code_page_base)`.
+    /// Returns `(null, 0, 0)` in mode 3 (unmapped).
+    #[inline(always)]
+    pub fn shared_wram_fastmem_arm9(&mut self) -> (*mut u8, u32, u32) {
+        let base_ptr = self.shared_wram.as_mut_ptr();
+        match self.wram_control & 3 {
+            0 => (base_ptr, 0x7FFF, CODE_BASE_SHARED as u32),
+            1 => (
+                base_ptr.wrapping_add(0x4000),
+                0x3FFF,
+                (CODE_BASE_SHARED + (0x4000 >> CODE_PAGE_BITS)) as u32,
+            ),
+            2 => (base_ptr, 0x3FFF, CODE_BASE_SHARED as u32),
+            _ => (std::ptr::null_mut(), 0, 0),
+        }
+    }
+
+    /// Resolve ARM7's active `0x0300_0000..0x037F_FFFF` WRAM window to `(ptr, mask, code_page_base)`.
+    #[inline(always)]
+    pub fn shared_wram_fastmem_arm7(&mut self) -> (*mut u8, u32, u32) {
+        match self.wram_control & 3 {
+            3 => (self.shared_wram.as_mut_ptr(), 0x7FFF, CODE_BASE_SHARED as u32),
+            2 => (
+                self.shared_wram.as_mut_ptr().wrapping_add(0x4000),
+                0x3FFF,
+                (CODE_BASE_SHARED + (0x4000 >> CODE_PAGE_BITS)) as u32,
+            ),
+            1 => (self.shared_wram.as_mut_ptr(), 0x3FFF, CODE_BASE_SHARED as u32),
+            _ => (
+                self.arm7_wram.as_mut_ptr(),
+                0xFFFF,
+                (CODE_PAGES_MAIN + CODE_PAGES_ITCM) as u32,
+            ),
+        }
     }
     pub fn itcm_enabled(&self) -> bool { (self.arm9_cp15.control & (1 << 18)) != 0 }
     pub fn dtcm_enabled(&self) -> bool { (self.arm9_cp15.control & (1 << 16)) != 0 }

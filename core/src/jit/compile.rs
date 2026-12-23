@@ -208,6 +208,31 @@ pub struct JitContext {
     /// Direct pointer to `NdsMmu::code_block_pages` so inline fastmem stores
     /// fall back to the thunk whenever a page holds compiled code.
     pub code_block_pages: *const u8,
+    /// Direct base pointer to 16 KiB `NdsMmu::dtcm` (ARM9 only), or null when
+    /// disabled / overlapping ITCM / watch armed. Appended past offset 168 so
+    /// Win64 offsets `0..=152` stay bit-identical.
+    pub dtcm: *mut u8,
+    /// Active DTCM window base address (page-aligned).
+    pub dtcm_base: u32,
+    /// Active DTCM window size in bytes (`0` when disabled).
+    pub dtcm_size: u32,
+    /// Direct base pointer to 32 KiB `NdsMmu::itcm` (ARM9 only), or null when
+    /// disabled / watch armed.
+    pub itcm: *mut u8,
+    /// Active ITCM window base address (page-aligned).
+    pub itcm_base: u32,
+    /// Active ITCM window size in bytes (`0` when disabled).
+    pub itcm_size: u32,
+    /// Direct base pointer to 64 KiB `NdsMmu::arm7_wram` (ARM7 only), or null.
+    pub arm7_wram: *mut u8,
+    /// Direct pointer to the currently mapped `0x0300_0000..0x037F_FFFF` WRAM
+    /// slice (resolved from `WRAMCNT` at block entry), or null when unmapped
+    /// or shadowed by TCM / watch.
+    pub shared_wram_win: *mut u8,
+    /// Mirror mask for `shared_wram_win` (`0x7FFF`, `0x3FFF`, or `0xFFFF`).
+    pub shared_wram_mask: u32,
+    /// Starting index inside `code_block_pages` for `shared_wram_win`.
+    pub shared_wram_page_base: u32,
 }
 
 impl JitContext {
@@ -247,6 +272,16 @@ impl JitContext {
             code_epoch: 0,
             main_ram: std::ptr::null_mut(),
             code_block_pages: std::ptr::null(),
+            dtcm: std::ptr::null_mut(),
+            dtcm_base: 0,
+            dtcm_size: 0,
+            itcm: std::ptr::null_mut(),
+            itcm_base: 0,
+            itcm_size: 0,
+            arm7_wram: std::ptr::null_mut(),
+            shared_wram_win: std::ptr::null_mut(),
+            shared_wram_mask: 0,
+            shared_wram_page_base: 0,
         }
     }
 }
@@ -272,6 +307,7 @@ pub const CTX_EXIT_IDX: i32 = 120;
 /// Offset of [`JitContext::retired`].
 pub const CTX_RETIRED: i32 = 124;
 /// Offset of [`JitContext::cpu`].
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub const CTX_CPU: i32 = 128;
 /// Offset of [`JitContext::cycles`].
 pub const CTX_CYCLES: i32 = 136;
@@ -282,11 +318,32 @@ pub const CTX_BUDGET: i32 = 144;
 /// Offset of [`JitContext::last_exit`].
 pub const CTX_LAST_EXIT: i32 = 148;
 /// Offset of [`JitContext::code_epoch`].
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub const CTX_CODE_EPOCH: i32 = 152;
 /// Offset of [`JitContext::main_ram`].
 pub const CTX_MAIN_RAM: i32 = 160;
 /// Offset of [`JitContext::code_block_pages`].
 pub const CTX_CODE_PAGES: i32 = 168;
+/// Offset of [`JitContext::dtcm`].
+pub const CTX_DTCM: i32 = 176;
+/// Offset of [`JitContext::dtcm_base`].
+pub const CTX_DTCM_BASE: i32 = 184;
+/// Offset of [`JitContext::dtcm_size`].
+pub const CTX_DTCM_SIZE: i32 = 188;
+/// Offset of [`JitContext::itcm`].
+pub const CTX_ITCM: i32 = 192;
+/// Offset of [`JitContext::itcm_base`].
+pub const CTX_ITCM_BASE: i32 = 200;
+/// Offset of [`JitContext::itcm_size`].
+pub const CTX_ITCM_SIZE: i32 = 204;
+/// Offset of [`JitContext::arm7_wram`].
+pub const CTX_ARM7_WRAM: i32 = 208;
+/// Offset of [`JitContext::shared_wram_win`].
+pub const CTX_SHARED_WRAM_WIN: i32 = 216;
+/// Offset of [`JitContext::shared_wram_mask`].
+pub const CTX_SHARED_WRAM_MASK: i32 = 224;
+/// Offset of [`JitContext::shared_wram_page_base`].
+pub const CTX_SHARED_WRAM_PAGE_BASE: i32 = 228;
 
 /// Read IRQ exits carry the trace instruction index without allocating a
 /// successor slot. The runner reconstructs their pipeline only when taken.
@@ -311,6 +368,7 @@ impl EmitCfg {
     /// The NDS ARM9 (ARM946E-S, ARMv5TE).
     pub const ARM9: Self = Self { armv5: true, bus: thunks::BusKind::Arm9 };
     /// The NDS ARM7 (ARM7TDMI, ARMv4T).
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
     pub const ARM7: Self = Self { armv5: false, bus: thunks::BusKind::Arm7 };
 
     /// The thunk address a generated `call` targets for `access`.
@@ -480,16 +538,25 @@ pub(crate) fn decode_body(
                 i += 1;
                 continue;
             }
-            if (w & 0xF800) == 0xF000
-                && i + 1 < body.len()
-                && (body[i + 1].1 & 0xF800) == 0xF800
-            {
-                let target =
-                    crate::jit::block::thumb_bl_target(body[i].0, inst, body[i + 1].1 as u16);
-                out.push(Instr::TBl(ThumbBl { target }));
-                out.push(Instr::TBlPad(ThumbBl { target }));
-                i += 2;
-                continue;
+            if (w & 0xF800) == 0xF000 && i + 1 < body.len() {
+                if (body[i + 1].1 & 0xF800) == 0xF800 {
+                    let target =
+                        crate::jit::block::thumb_bl_target(body[i].0, inst, body[i + 1].1 as u16);
+                    out.push(Instr::TBl(ThumbBl { target }));
+                    out.push(Instr::TBlPad(ThumbBl { target }));
+                    i += 2;
+                    continue;
+                }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if allow_exchange && cfg.armv5 && (body[i + 1].1 & 0xF800) == 0xE800 {
+                    let target =
+                        crate::jit::block::thumb_bl_target(body[i].0, inst, body[i + 1].1 as u16)
+                            & !3;
+                    out.push(Instr::TBl(ThumbBl { target }));
+                    out.push(Instr::TBlxPad(ThumbBl { target }));
+                    i += 2;
+                    continue;
+                }
             }
             if allow_exchange && (w & 0xFF00) == 0x4700 {
                 let link = (w & 0x80) != 0;
@@ -514,7 +581,15 @@ pub(crate) fn decode_body(
         out
     } else {
         body.iter()
-            .map_while(|&(_, inst)| decode_dispatch(inst, allow_exchange, cfg.armv5))
+            .map_while(|&(addr, inst)| {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if allow_exchange && cfg.armv5 && crate::jit::block::is_blx_imm(inst) {
+                    let target = crate::jit::block::blx_imm_target(addr, inst);
+                    return Some(Instr::BlxImm { target });
+                }
+                let _ = addr;
+                decode_dispatch(inst, allow_exchange, cfg.armv5)
+            })
             .collect()
     }
 }
@@ -904,6 +979,8 @@ fn emit_msr(e: &mut Emitter, m: Msr, pc: u32, cfg: EmitCfg) {
 }
 
 /// ARM's T flag in CPSR: bit 5.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(dead_code)]
 const T_BIT: u32 = 1 << 5;
 
 /// Emit MUL/MLA or a long multiply, mirroring `arm_multiply` /
@@ -1533,6 +1610,9 @@ pub(crate) enum Shift {
     Asr32,
     /// `RRX`, written as `ROR #0`: a 33-bit rotate right through the carry.
     Rrx,
+    /// Register-specified shift amount (`Rs & 0xFF`). AArch64 backend only.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Reg { op: ShiftOp, rs: u32 },
 }
 
 impl Shift {
@@ -1544,6 +1624,8 @@ impl Shift {
             Self::By { carry_bit, .. } => Some(carry_bit),
             Self::Lsr32 | Self::Asr32 => Some(31),
             Self::Rrx => Some(0),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Reg { .. } => None,
         }
     }
 
@@ -1892,6 +1974,53 @@ pub(crate) struct ThumbBl {
     pub(crate) target: u32,
 }
 
+/// ARMv5TE DSP extension operation (Q-saturating ALU & signed 16-bit multiplies).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DspKind {
+    QAdd,
+    QSub,
+    QdAdd,
+    QdSub,
+    Smla { x: bool, y: bool },
+    Smlaw { y: bool },
+    Smulw { y: bool },
+    Smlal { x: bool, y: bool },
+    Smul { x: bool, y: bool },
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DspOp {
+    pub(crate) cond: ArmCond,
+    pub(crate) kind: DspKind,
+    pub(crate) rd: u32,
+    pub(crate) rn: u32,
+    pub(crate) rs: u32,
+    pub(crate) rm: u32,
+}
+
+/// ARMv5TE `LDRD`/`STRD` doubleword transfer (`rd` and `rd | 1`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DoubleTransfer {
+    pub(crate) cond: ArmCond,
+    pub(crate) load: bool,
+    pub(crate) pre: bool,
+    pub(crate) up: bool,
+    pub(crate) writeback: bool,
+    pub(crate) rn: u32,
+    pub(crate) rd: u32,
+    pub(crate) offset: HalfOffset,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl DoubleTransfer {
+    pub(crate) fn writes_base(&self) -> bool {
+        self.writeback || !self.pre
+    }
+}
+
 /// One translatable ARM instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Instr {
@@ -1900,12 +2029,6 @@ pub(crate) enum Instr {
     Half(HalfTransfer),
     Mul(Multiply),
     Clz(Clz),
-    /// An unconditional CP15 transfer `execute_cp15_transfer` has no arm for
-    /// — the cache-maintenance ops, an architectural no-op on this emulator
-    /// (unmatched MCR does nothing; unmatched MRC writes Rd's own value
-    /// back). One cycle. `Arm9Cpu::step`'s intercept skips the retirement
-    /// counters for these where the ARM7's coprocessor path bumps them; the
-    /// block counts uniformly, a documented diagnostic-only skew on the ARM9.
     CopNop,
     Branch(DirectBranch),
     Block(BlockTransfer),
@@ -1914,19 +2037,19 @@ pub(crate) enum Instr {
     Msr(Msr),
     TBranch(ThumbBranch),
     TBl(ThumbBl),
-    /// The `BL` pair's second half: a placeholder that keeps addresses 1:1
-    /// with the body. Charges the second half's 3 cycles, and — when the pair
-    /// is terminal — performs the PC redirect.
     TBlPad(ThumbBl),
-    /// Thumb F5 `BX`/`BLX` (`thumb_hi_reg` op 3): interworking, R15 takes the
-    /// register VERBATIM, T from bit 0; `BLX` (ARMv5, H1) links
-    /// `LR = (pc - 2) | 1` **after** the target register is read — `BLX lr`
-    /// must branch to the old LR. One cycle. A dispatching terminator.
     TBx { link: bool, rs: u32 },
-    /// Thumb F14 `POP {list, pc}` (`thumb_push_pop`): per-register rotating
-    /// word reads, SP written back before the PC, `load_pc` interworking on
-    /// the popped value. Three cycles flat. A dispatching terminator.
     TPop { list: u8 },
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Dsp(DspOp),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Double(DoubleTransfer),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    BlxImm { target: u32 },
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    TBlxPad(ThumbBl),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    TMul { rd: u32, rs: u32 },
 }
 
 impl Instr {
@@ -1937,6 +2060,8 @@ impl Instr {
             Self::Transfer(t) => t.load && !t.byte,
             Self::Block(b) => b.load,
             Self::TPop { .. } => true,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Double(d) => d.load,
             _ => false,
         }
     }
@@ -1952,6 +2077,10 @@ impl Instr {
             Self::Block(b) => b.cond,
             Self::Mrs(m) => m.cond,
             Self::TBranch(t) => t.cond,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Dsp(d) => d.cond,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Double(d) => d.cond,
             // The scanner only ever forms the unconditional encodings — and
             // `CopNop` decodes only when unconditional by construction.
             Self::CopNop
@@ -1961,6 +2090,8 @@ impl Instr {
             | Self::TBlPad(_)
             | Self::TBx { .. }
             | Self::TPop { .. } => ArmCond::ALWAYS,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::BlxImm { .. } | Self::TBlxPad(_) | Self::TMul { .. } => ArmCond::ALWAYS,
         }
     }
 
@@ -1969,9 +2100,6 @@ impl Instr {
     /// sum, and a conditional instruction's is only known at run time.
     pub(crate) fn cycles(&self) -> u32 {
         match self {
-            // `arm_psr_transfer` returns 1 for both directions; the F19 `BL`
-            // first half and `thumb_hi_reg` (BX included) are 1 too. CLZ and
-            // the CP15/coprocessor no-op each consume a single cycle.
             Self::DataProc(_)
             | Self::Mrs(_)
             | Self::Msr(_)
@@ -1986,15 +2114,12 @@ impl Instr {
             | Self::TBranch(_)
             | Self::TBlPad(_)
             | Self::TPop { .. } => 3,
-            // `arm_multiply` returns 4 flat; `arm_multiply_long` 5 flat.
-            Self::Mul(m) => {
-                if m.long.is_some() {
-                    5
-                } else {
-                    4
-                }
-            }
+            Self::Mul(m) => if m.long.is_some() { 5 } else { 4 },
             Self::Block(b) => b.cycle_cost,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Dsp(_) | Self::TMul { .. } => 1,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Double(_) | Self::BlxImm { .. } | Self::TBlxPad(_) => 3,
         }
     }
 
@@ -2008,18 +2133,15 @@ impl Instr {
             Self::Transfer(_) => 2,
             Self::Branch(_) => 4,
             Self::Block(_) => 3,
-            // Class 0 with a register operand: bucket 0, bumped before the
-            // handler in `execute_arm`. The halfword space, the multiply
-            // family and CLZ live there too.
             Self::Exchange(_) | Self::Half(_) | Self::Mrs(_) | Self::Mul(_) | Self::Clz(_) => 0,
-            // The coprocessor bucket — what the ARM7's class-3 path bumps.
             Self::CopNop => 5,
             Self::Msr(m) => usize::from(m.imm_form),
-            // Thumb retirements never touch `arm_class_hist`; the value is
-            // unused (`hist_for` zeroes Thumb histograms and the conditional
-            // bump is skipped for Thumb bodies).
             Self::TBranch(_) | Self::TBl(_) | Self::TBlPad(_) | Self::TBx { .. }
             | Self::TPop { .. } => 4,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Dsp(_) | Self::Double(_) => 0,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::BlxImm { .. } | Self::TBlxPad(_) | Self::TMul { .. } => 4,
         }
     }
 
@@ -2032,6 +2154,8 @@ impl Instr {
             Self::DataProc(d) => d.rd == 15,
             Self::Transfer(t) => t.load && t.rd == 15,
             Self::TBx { .. } | Self::TPop { .. } => true,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::BlxImm { .. } | Self::TBlxPad(_) => true,
             Self::Half(_)
             | Self::Mul(_)
             | Self::Clz(_)
@@ -2042,6 +2166,8 @@ impl Instr {
             | Self::TBranch(_)
             | Self::TBl(_)
             | Self::TBlPad(_) => false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Dsp(_) | Self::Double(_) | Self::TMul { .. } => false,
         }
     }
 }
@@ -2135,9 +2261,17 @@ fn decode_thumb(inst: u16) -> Option<Instr> {
             0xC => (0xC, FlagMode::NzOnly, reg(rs)),    // ORR
             0xE => (0xE, FlagMode::NzOnly, reg(rs)),    // BIC
             0xF => (0xF, FlagMode::NzOnly, reg(rs)),    // MVN
-            // 0x2/0x3/0x4/0x7 shift by a *register* amount, and 0xD is MUL.
-            // Neither has an ARM data-processing equivalent here; both are
-            // later work.
+            // 0x2/0x3/0x4/0x7 shift by a register amount, and 0xD is MUL (AArch64 backend).
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            0x2 => (0xD, FlagMode::Logical, Operand2::Register { rm: rd, shift: Shift::Reg { op: ShiftOp::Shl, rs } }),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            0x3 => (0xD, FlagMode::Logical, Operand2::Register { rm: rd, shift: Shift::Reg { op: ShiftOp::Shr, rs } }),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            0x4 => (0xD, FlagMode::Logical, Operand2::Register { rm: rd, shift: Shift::Reg { op: ShiftOp::Sar, rs } }),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            0x7 => (0xD, FlagMode::Logical, Operand2::Register { rm: rd, shift: Shift::Reg { op: ShiftOp::Ror, rs } }),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            0xD => return Some(Instr::TMul { rd, rs }),
             _ => return None,
         };
         let rn = if (i >> 6) & 0xF == 0x9 { rs } else { rd };
@@ -2237,20 +2371,108 @@ fn decode_thumb(inst: u16) -> Option<Instr> {
         }));
     }
 
-    // **F14 PUSH/POP and F15 LDMIA/STMIA are declined.**
-    //
-    // The interpreter transfers these register by register through
-    // `CpuBus::read_word`/`write_word`, which mask `addr & !3` *and*, on the
-    // read side, rotate the loaded word by `(addr & 3) * 8`. The ARM emitter
-    // this would otherwise reuse goes through `read_words`/`write_words`, which
-    // take the address as given — matching the interpreter's ARM path, not its
-    // Thumb one.
-    //
-    // The differential harness found both halves at 4000 seeds: `thumb seed
-    // 104` (memory written at unaligned offsets) and, after masking alone,
-    // `thumb seed 90` (`r0: 0x500fe8bd vs 0xe8bd500f` — the missing rotate).
-    // Emitting a per-word rotate to serve a base alignment real code never
-    // produces is not worth the encoding; the interpreter keeps them.
+    // F7/F8 register-offset and halfword/sign-extended load/store (AArch64 backend).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if (i & 0xF000) == 0x5000 {
+        let ro = (i >> 6) & 7;
+        let rb = (i >> 3) & 7;
+        let rd = i & 7;
+        if (i & 0x0200) == 0 {
+            return Some(Instr::Transfer(SingleTransfer {
+                cond: always,
+                load: (i & 0x0800) != 0,
+                byte: (i & 0x0400) != 0,
+                pre: true,
+                up: true,
+                writeback: false,
+                rn: rb,
+                rd,
+                offset: TransferOffset::Reg { rm: ro, shift: Shift::Pass },
+                align_base: false,
+            }));
+        }
+        let s = (i & 0x0400) != 0;
+        let h = (i & 0x0800) != 0;
+        let (load, kind) = match (s, h) {
+            (false, false) => (false, HalfKind::Half),
+            (false, true) => (true, HalfKind::Half),
+            (true, false) => (true, HalfKind::SignedByte),
+            (true, true) => (true, HalfKind::SignedHalf),
+        };
+        return Some(Instr::Half(HalfTransfer {
+            cond: always,
+            load,
+            kind,
+            pre: true,
+            up: true,
+            writeback: false,
+            rn: rb,
+            rd,
+            offset: HalfOffset::Reg(ro),
+        }));
+    }
+
+    // F10 halfword immediate load/store (AArch64 backend).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if (i & 0xF000) == 0x8000 {
+        return Some(Instr::Half(HalfTransfer {
+            cond: always,
+            load: (i & 0x0800) != 0,
+            kind: HalfKind::Half,
+            pre: true,
+            up: true,
+            writeback: false,
+            rn: (i >> 3) & 7,
+            rd: i & 7,
+            offset: HalfOffset::Imm(((i >> 6) & 0x1F) << 1),
+        }));
+    }
+
+    // F14 PUSH/POP without PC (matches `GbaCpu::thumb_push_pop` with 3-cycle cost).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if (i & 0xF600) == 0xB400 {
+        let load = (i & 0x0800) != 0;
+        let r_bit = (i & 0x0100) != 0;
+        if !(load && r_bit) {
+            let mut list = (i & 0xFF) as u16;
+            if r_bit {
+                list |= 1 << 14;
+            }
+            if list == 0 {
+                return None;
+            }
+            return Some(Instr::Block(BlockTransfer {
+                cond: always,
+                load,
+                pre: !load,
+                up: load,
+                writeback: true,
+                rn: 13,
+                list,
+                cycle_cost: 3,
+            }));
+        }
+    }
+
+    // F15 LDMIA/STMIA (matches `GbaCpu::thumb_block` with 3-cycle cost).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if (i & 0xF000) == 0xC000 {
+        let list = (i & 0xFF) as u16;
+        if list == 0 {
+            return None;
+        }
+        return Some(Instr::Block(BlockTransfer {
+            cond: always,
+            load: (i & 0x0800) != 0,
+            pre: false,
+            up: true,
+            writeback: true,
+            rn: (i >> 8) & 7,
+            list,
+            cycle_cost: 3,
+        }));
+    }
+
     // F5 hi-register operations. `BX`/`BLX` and any R15 destination are
     // excluded by the scanner; rejecting them here too keeps a disagreement
     // from becoming a miscompile.
@@ -2296,6 +2518,7 @@ fn decode_thumb(inst: u16) -> Option<Instr> {
 /// * **opcode 8..=B with S clear rejected** — that is the MSR/MRS window, and
 ///   the DSP signed-multiply family (bit 7 set, bit 4 clear, which the first
 ///   test does *not* catch) lies entirely inside it.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
 fn decode(inst: u32) -> Option<Instr> {
     decode_dispatch(inst, false, true)
 }
@@ -2312,6 +2535,10 @@ fn decode(inst: u32) -> Option<Instr> {
 fn decode_dispatch(inst: u32, dispatch: bool, armv5: bool) -> Option<Instr> {
     let cond = inst >> 28;
     if cond == 0xF {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if dispatch && armv5 && crate::jit::block::is_blx_imm(inst) {
+            return None; // handled with instruction address in decode_body
+        }
         return None; // the ARMv5 NV space is BLX, not a condition
     }
     if dispatch && crate::jit::block::is_register_exchange(inst) {
@@ -2334,6 +2561,15 @@ fn decode_dispatch(inst: u32, dispatch: bool, armv5: bool) -> Option<Instr> {
         return decode_transfer_any_rd(inst, ArmCond(cond)).map(Instr::Transfer);
     }
     match (inst >> 26) & 3 {
+        // ARMv5TE `LDRD`/`STRD` (L clear, SH = 10/11).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        0 if armv5
+            && (inst & 0x0200_0090) == 0x0000_0090
+            && (inst & 0x0010_0000) == 0
+            && (inst >> 5) & 3 >= 2 =>
+        {
+            decode_double(inst, ArmCond(cond)).map(Instr::Double)
+        }
         // The halfword/signed extension space: class 0, bit 25 clear, bits 7
         // and 4 set, SH non-zero (SH == 0 is MUL/SWP). Checked before data
         // processing, whose bit-4 test would otherwise reject it.
@@ -2387,6 +2623,15 @@ fn decode_dispatch(inst: u32, dispatch: bool, armv5: bool) -> Option<Instr> {
                 mask |= 0x0000_00FF;
             }
             Some(Instr::Msr(Msr { mask, operand, imm_form }))
+        }
+        // ARMv5TE DSP saturating ALU & signed 16-bit multiplies.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        0 if armv5
+            && (inst & 0x0F80_0000) == 0x0100_0000
+            && (inst & 0x0010_0000) == 0
+            && (((inst >> 4) & 0xF) == 0b0101 || ((inst & 0x80) != 0 && (inst & 0x10) == 0)) =>
+        {
+            decode_dsp(inst, ArmCond(cond)).map(Instr::Dsp)
         }
         0 => decode_data_proc(inst, ArmCond(cond)).map(Instr::DataProc),
         1 => decode_transfer(inst, ArmCond(cond)).map(Instr::Transfer),
@@ -2486,7 +2731,88 @@ fn decode_multiply(inst: u32, cond: ArmCond) -> Option<Multiply> {
     Some(m)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn decode_dsp(inst: u32, cond: ArmCond) -> Option<DspOp> {
+    let op = (inst >> 21) & 0x3;
+    let rd_hi = (inst >> 16) & 0xF;
+    let rn_lo = (inst >> 12) & 0xF;
+    let rs = (inst >> 8) & 0xF;
+    let rm = inst & 0xF;
+    if ((inst >> 4) & 0xF) == 0b0101 {
+        let (rd, rn) = (rn_lo, rd_hi);
+        if rd == 15 || rn == 15 || rm == 15 {
+            return None;
+        }
+        let kind = match op {
+            0b00 => DspKind::QAdd,
+            0b01 => DspKind::QSub,
+            0b10 => DspKind::QdAdd,
+            _ => DspKind::QdSub,
+        };
+        return Some(DspOp { cond, kind, rd, rn, rs, rm });
+    }
+    let x = (inst & 0x20) != 0;
+    let y = (inst & 0x40) != 0;
+    let (rd, rn) = (rd_hi, rn_lo);
+    if rd == 15 || rs == 15 || rm == 15 {
+        return None;
+    }
+    let kind = match op {
+        0b00 => {
+            if rn == 15 { return None; }
+            DspKind::Smla { x, y }
+        }
+        0b01 => {
+            if x {
+                DspKind::Smulw { y }
+            } else {
+                if rn == 15 { return None; }
+                DspKind::Smlaw { y }
+            }
+        }
+        0b10 => {
+            if rn == 15 { return None; }
+            DspKind::Smlal { x, y }
+        }
+        _ => DspKind::Smul { x, y },
+    };
+    Some(DspOp { cond, kind, rd, rn, rs, rm })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn decode_double(inst: u32, cond: ArmCond) -> Option<DoubleTransfer> {
+    let sh = (inst >> 5) & 3;
+    let load = sh == 2;
+    let rd = (inst >> 12) & 0xF;
+    let rn = (inst >> 16) & 0xF;
+    if rd >= 14 {
+        return None;
+    }
+    let offset = if (inst & 0x0040_0000) != 0 {
+        HalfOffset::Imm(((inst >> 4) & 0xF0) | (inst & 0xF))
+    } else {
+        let rm = inst & 0xF;
+        if rm == 15 { return None; }
+        HalfOffset::Reg(rm)
+    };
+    let t = DoubleTransfer {
+        cond,
+        load,
+        pre: (inst & 0x0100_0000) != 0,
+        up: (inst & 0x0080_0000) != 0,
+        writeback: (inst & 0x0020_0000) != 0,
+        rn,
+        rd,
+        offset,
+    };
+    if rn == 15 && t.writes_base() {
+        return None;
+    }
+    Some(t)
+}
+
 /// `LDM`/`STM` without the S bit.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
 fn decode_block(inst: u32, cond: ArmCond) -> Option<BlockTransfer> {
     decode_block_dispatch(inst, cond, false)
 }
@@ -2594,19 +2920,23 @@ fn decode_data_proc(inst: u32, cond: ArmCond) -> Option<DataProcImm> {
 /// `is_pc_data_proc`.
 fn decode_data_proc_any_rd(inst: u32, cond: ArmCond) -> Option<DataProcImm> {
     let immediate_form = (inst & 0x0200_0000) != 0;
-    if !immediate_form && (inst & 0x10) != 0 {
-        return None; // register-specified shift, or one of the special encodings
+    let reg_shift = !immediate_form && (inst & 0x10) != 0;
+    if reg_shift {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        return None;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if (inst & 0x80) != 0 {
+            return None; // bit 7 set -> MUL/SWP/halfword/DSP extension space
+        }
     }
 
     let opcode = (inst >> 21) & 0xF;
     let set_flags = (inst & 0x0010_0000) != 0;
-    // The MSR/MRS window, which also contains the DSP signed multiplies. With S
-    // clear the interpreter either performs a PSR transfer or, when bits 7-4 are
-    // non-zero, executes a result-discarding no-op; declining covers both.
     if !set_flags && (0x8..=0xB).contains(&opcode) {
         return None;
     }
     let rd = (inst >> 12) & 0xF;
+    let rn = (inst >> 16) & 0xF;
 
     let operand = if immediate_form {
         let imm = inst & 0xFF;
@@ -2617,6 +2947,24 @@ fn decode_data_proc_any_rd(inst: u32, cond: ArmCond) -> Option<DataProcImm> {
             let v = imm.rotate_right(rot);
             Operand2::Immediate { value: v, carry: Some((v >> 31) & 1 != 0) }
         }
+    } else if reg_shift {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let rm = inst & 0xF;
+            let rs = (inst >> 8) & 0xF;
+            if rn == 15 || rm == 15 || rs == 15 || rd == 15 {
+                return None;
+            }
+            let op = match (inst >> 5) & 3 {
+                0 => ShiftOp::Shl,
+                1 => ShiftOp::Shr,
+                2 => ShiftOp::Sar,
+                _ => ShiftOp::Ror,
+            };
+            Operand2::Register { rm, shift: Shift::Reg { op, rs } }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        unreachable!()
     } else {
         Operand2::Register {
             rm: inst & 0xF,
@@ -2631,7 +2979,7 @@ fn decode_data_proc_any_rd(inst: u32, cond: ArmCond) -> Option<DataProcImm> {
     } else {
         FlagMode::Arithmetic
     };
-    Some(DataProcImm { cond, opcode, rn: (inst >> 16) & 0xF, rd, flags, operand, align_rn: false })
+    Some(DataProcImm { cond, opcode, rn, rd, flags, operand, align_rn: false })
 }
 
 // ---------------------------------------------------------------------------
@@ -3445,5 +3793,57 @@ mod tests {
         let c = compile(&seq(0x0200_0000, &[0xE281_0001, 0x1282_0002]), false).unwrap();
         assert_eq!(c.instructions, 2);
         assert_eq!(c.unconditional_hist[1], 1, "only the AL one is known to retire");
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod a64_layout_tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    /// Verifies every `CTX_*` numeric offset baked into AArch64 codegen against
+    /// the real `#[repr(C)] JitContext` layout, preserving Win64 offsets `0..=152`.
+    #[test]
+    fn context_offsets_match_the_declared_layout_a64() {
+        assert_eq!(offset_of!(JitContext, gpr) as i32, CTX_GPR);
+        assert_eq!(offset_of!(JitContext, cpsr) as i32, CTX_CPSR);
+        assert_eq!(offset_of!(JitContext, exec_lr) as i32, CTX_EXEC_LR);
+        assert_eq!(offset_of!(JitContext, mmu) as i32, CTX_MMU);
+        assert_eq!(offset_of!(JitContext, pc_modified) as i32, CTX_PC_MODIFIED);
+        assert_eq!(offset_of!(JitContext, class_hits) as i32, CTX_CLASS_HITS);
+        assert_eq!(offset_of!(JitContext, extra_cycles) as i32, CTX_EXTRA_CYCLES);
+        assert_eq!(offset_of!(JitContext, words) as i32, CTX_WORDS);
+        assert_eq!(offset_of!(JitContext, exit_idx) as i32, CTX_EXIT_IDX);
+        assert_eq!(offset_of!(JitContext, retired) as i32, CTX_RETIRED);
+        assert_eq!(offset_of!(JitContext, cpu) as i32, CTX_CPU);
+        assert_eq!(offset_of!(JitContext, cycles) as i32, CTX_CYCLES);
+        assert_eq!(offset_of!(JitContext, stop) as i32, CTX_STOP);
+        assert_eq!(offset_of!(JitContext, budget) as i32, CTX_BUDGET);
+        assert_eq!(offset_of!(JitContext, last_exit) as i32, CTX_LAST_EXIT);
+        assert_eq!(offset_of!(JitContext, code_epoch) as i32, CTX_CODE_EPOCH);
+        assert_eq!(offset_of!(JitContext, main_ram) as i32, CTX_MAIN_RAM);
+        assert_eq!(offset_of!(JitContext, code_block_pages) as i32, CTX_CODE_PAGES);
+        assert_eq!(offset_of!(JitContext, dtcm) as i32, CTX_DTCM);
+        assert_eq!(offset_of!(JitContext, dtcm_base) as i32, CTX_DTCM_BASE);
+        assert_eq!(offset_of!(JitContext, dtcm_size) as i32, CTX_DTCM_SIZE);
+        assert_eq!(offset_of!(JitContext, itcm) as i32, CTX_ITCM);
+        assert_eq!(offset_of!(JitContext, itcm_base) as i32, CTX_ITCM_BASE);
+        assert_eq!(offset_of!(JitContext, itcm_size) as i32, CTX_ITCM_SIZE);
+        assert_eq!(offset_of!(JitContext, arm7_wram) as i32, CTX_ARM7_WRAM);
+        assert_eq!(offset_of!(JitContext, shared_wram_win) as i32, CTX_SHARED_WRAM_WIN);
+        assert_eq!(offset_of!(JitContext, shared_wram_mask) as i32, CTX_SHARED_WRAM_MASK);
+        assert_eq!(offset_of!(JitContext, shared_wram_page_base) as i32, CTX_SHARED_WRAM_PAGE_BASE);
+    }
+
+    /// A block truncated mid-body (second instruction unsupported on ARM7) must
+    /// not expose a fall-through link target past the undecoded instruction.
+    #[test]
+    fn truncated_block_leaves_main_target_none() {
+        let slots = LinkSlots { addrs: [0x1000, 0x2000, 0x3000] };
+        let body = [(0x0200_0000, 0xE281_0001), (0x0200_0004, 0xEF00_0000)]; // ADD + SWI
+        let c = compile_with(&body, false, Some(&slots), None, EmitCfg::ARM9).unwrap();
+        assert_eq!(c.instructions, 1);
+        assert_eq!(c.exits.len(), 1);
+        assert_eq!(c.exits[0].target, None, "truncated block must not link fall-through");
     }
 }

@@ -99,6 +99,21 @@ pub fn is_mrs_cpsr(inst: u32) -> bool {
         && ((inst >> 12) & 0xF) != 15
 }
 
+/// An unconditional ARMv5 `BLX(imm)` in the NV encoding space (`1111_101H_imm24`).
+pub fn is_blx_imm(inst: u32) -> bool {
+    (inst >> 28) == 0xF && (inst & 0x0E00_0000) == 0x0A00_0000
+}
+
+/// Target address (without bit 0) of an ARMv5 `BLX(imm)` at `addr`.
+pub fn blx_imm_target(addr: u32, inst: u32) -> u32 {
+    let h = (inst >> 24) & 1;
+    let mut offset = (inst & 0x00FF_FFFF) as i32;
+    if (offset & 0x0080_0000) != 0 {
+        offset |= !0x00FF_FFFF;
+    }
+    ((addr.wrapping_add(8) as i32).wrapping_add(offset << 2) as u32) | (h << 1)
+}
+
 /// An unconditional `BX Rm` / `BLX Rm` — a run-time branch a dispatching block
 /// may **end with**. Conditional forms keep two live successors and still stop
 /// the block the old way.
@@ -214,6 +229,7 @@ impl Block {
     ///
     /// Only meaningful for [`BlockExit::Interpret`]; the other exits consumed
     /// their last instruction.
+    #[cfg(test)]
     pub fn exit_address(&self) -> u32 {
         let step = if self.thumb { 2 } else { 4 };
         match self.body().last() {
@@ -223,6 +239,7 @@ impl Block {
     }
 
     /// Guest address execution continues at when nothing branches away.
+    #[cfg(test)]
     pub fn fall_through(&self) -> u32 {
         self.exit_address()
     }
@@ -243,6 +260,7 @@ impl Block {
 /// against a plain array and so it cannot accidentally perform a *data* read on
 /// the guest bus — scanning must never pop the IPC FIFO or advance the gamecard
 /// cursor, and the type makes that impossible rather than merely unlikely.
+#[cfg(test)]
 pub fn scan<F: FnMut(u32) -> u32>(start: u32, fetch: F) -> Block {
     scan_state(start, false, false, fetch)
 }
@@ -253,6 +271,7 @@ pub fn scan<F: FnMut(u32) -> u32>(start: u32, fetch: F) -> Block {
 /// `follow_conditional` lets the trace continue down the fall-through of one
 /// conditional direct branch; the translator then emits its taken path as an
 /// early exit. Off leaves the scanner's previous behaviour exactly.
+#[cfg(test)]
 pub fn scan_state<F: FnMut(u32) -> u32>(
     start: u32,
     thumb: bool,
@@ -265,15 +284,29 @@ pub fn scan_state<F: FnMut(u32) -> u32>(
 /// [`scan_state`], with `dispatch` letting an unconditional `BX`/`BLX(reg)` or
 /// `LDM {..,pc}` **end** the body (as [`BlockExit::AfterExchange`]) instead of
 /// stopping before it. Off leaves the previous behaviour exactly.
+#[cfg(test)]
 pub fn scan_state_dispatch<F: FnMut(u32) -> u32>(
     start: u32,
     thumb: bool,
     follow_conditional: bool,
     dispatch: bool,
+    fetch: F,
+) -> Block {
+    scan_state_dispatch_arch(start, thumb, follow_conditional, dispatch, false, fetch)
+}
+
+/// [`scan_state_dispatch`], parameterized on ARMv5TE (`armv5`) so ARM9 can also
+/// terminate dispatching blocks on `BLX(imm)` and Thumb `F19 BLX`.
+pub fn scan_state_dispatch_arch<F: FnMut(u32) -> u32>(
+    start: u32,
+    thumb: bool,
+    follow_conditional: bool,
+    dispatch: bool,
+    armv5: bool,
     mut fetch: F,
 ) -> Block {
     if thumb {
-        return scan_thumb(start, follow_conditional, dispatch, fetch);
+        return scan_thumb(start, follow_conditional, dispatch, armv5, fetch);
     }
     let mut body = [(0u32, 0u32); MAX_BODY_INSTRS];
     let mut body_len = 0usize;
@@ -346,7 +379,8 @@ pub fn scan_state_dispatch<F: FnMut(u32) -> u32>(
             && (is_register_exchange(instruction)
                 || is_pc_load_multiple(instruction)
                 || is_pc_data_proc(instruction)
-                || is_pc_single_load(instruction))
+                || is_pc_single_load(instruction)
+                || (armv5 && is_blx_imm(instruction)))
         {
             body[body_len] = (addr, instruction);
             body_len += 1;
@@ -424,6 +458,7 @@ fn scan_thumb<F: FnMut(u32) -> u32>(
     start: u32,
     follow_conditional: bool,
     dispatch: bool,
+    armv5: bool,
     mut fetch: F,
 ) -> Block {
     let mut body = [(0u32, 0u32); MAX_BODY_INSTRS];
@@ -471,6 +506,12 @@ fn scan_thumb<F: FnMut(u32) -> u32>(
                     continue;
                 }
                 return done(body, body_len, BlockExit::AfterBranch);
+            }
+            if dispatch && armv5 && (second & 0xF800) == 0xE800 {
+                body[body_len] = (addr, instruction);
+                body[body_len + 1] = (addr.wrapping_add(2), second);
+                body_len += 2;
+                return done(body, body_len, BlockExit::AfterExchange);
             }
             return done(
                 body,
@@ -782,7 +823,7 @@ pub fn ends_block(inst: u32) -> Option<ExitReason> {
 
         // ---- Class 1: LDR/STR.
         1 => {
-            if rd == 15 {
+            if rd == 15 && (inst & 0x0010_0000) != 0 {
                 return Some(ExitReason::WritesPc); // LDR pc
             }
             // ...and the *base* register is written too, whenever the W bit is

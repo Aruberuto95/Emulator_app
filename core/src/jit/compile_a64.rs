@@ -8,10 +8,12 @@
 //! - `X19` = `CTX` (`*mut JitContext`), callee-saved
 //! - `X20` = `GPR_BASE` (`*mut u32`, `&mut cpu.registers.gpr[0]`), callee-saved
 //! - `W21` = `CPSR` (ARM bit positions: N=31, Z=30, C=29, V=28), callee-saved
-//! - `X22` = `MAIN_RAM` (`ctx.main_ram`, null when TCM overlaps or watch armed), callee-saved
+//! - `X22` = `MAIN_RAM` (`ctx.main_ram`, null when shadowed or watch armed), callee-saved
 //! - `X23` = `CODE_PAGES` (`ctx.code_block_pages`), callee-saved
+//! - `X24` = `FAST_AUX` (`ctx.dtcm` on ARM9, `ctx.arm7_wram` on ARM7), callee-saved
+//! - `W25..W28`, `W4..W7` = block-local dirty-tracked `RegCache` (top 8 guest regs)
 //! - `X29`/`X30` = frame pointer / link register, saved on stack (16-byte SP alignment)
-//! - `W9..W15`, `W0..W7`, `X16`, `X17` = volatile scratch (never live across thunk calls)
+//! - `W9..W15`, `W0..W3`, `X16`, `X17` = volatile scratch (`W4..W7` spilled on cold thunk calls)
 //!
 //! # Flag Semantics
 //! ARMv8-A `PSTATE.NZCV` shares the exact bit positions (31:28) and carry
@@ -23,12 +25,15 @@ use crate::jit::compile::{
     decode_body, hist_for, ArmCond, BlockTransfer, Clz, Compiled, CompiledExit, DataProcImm,
     DirectBranch, DispatchPlan, EarlyExit, EmitCfg, Exchange, FlagMode, HalfKind, HalfOffset,
     HalfTransfer, Instr, LinkSlots, Mrs, Msr, MsrOperand, Multiply, Operand2, Shift, ShiftOp,
-    SingleTransfer, TransferOffset, CTX_BUDGET, CTX_CLASS_HITS,
-    CTX_CODE_PAGES, CTX_CPSR, CTX_CYCLES, CTX_EXEC_LR, CTX_EXIT_IDX, CTX_EXTRA_CYCLES,
-    CTX_GPR, CTX_LAST_EXIT, CTX_MAIN_RAM, CTX_MMU, CTX_PC_MODIFIED, CTX_RETIRED, CTX_STOP,
-    CTX_WORDS, READ_IRQ_EXIT_BASE,
+    SingleTransfer, TransferOffset, CTX_ARM7_WRAM, CTX_BUDGET, CTX_CLASS_HITS, CTX_CODE_PAGES,
+    CTX_CPSR, CTX_CYCLES, CTX_DTCM, CTX_DTCM_BASE, CTX_DTCM_SIZE, CTX_EXEC_LR, CTX_EXIT_IDX,
+    CTX_EXTRA_CYCLES, CTX_GPR, CTX_ITCM, CTX_ITCM_BASE, CTX_ITCM_SIZE, CTX_LAST_EXIT,
+    CTX_MAIN_RAM, CTX_MMU, CTX_PC_MODIFIED, CTX_RETIRED, CTX_SHARED_WRAM_MASK,
+    CTX_SHARED_WRAM_PAGE_BASE, CTX_SHARED_WRAM_WIN, CTX_STOP, CTX_WORDS, READ_IRQ_EXIT_BASE,
+    DoubleTransfer, DspKind, DspOp,
 };
 use crate::jit::exec_mem::thunks;
+use crate::nds::mmu::{CODE_PAGES_ITCM, CODE_PAGES_MAIN, CODE_PAGE_BITS};
 
 // Callee-saved pinned registers.
 const CTX: Reg = Reg::R19;
@@ -36,6 +41,8 @@ const GPR_BASE: Reg = Reg::R20;
 const CPSR: Reg = Reg::R21;
 const MAIN_RAM: Reg = Reg::R22;
 const CODE_PAGES: Reg = Reg::R23;
+/// `ctx.dtcm` on ARM9 (`armv5 == true`), `ctx.arm7_wram` on ARM7 (`armv5 == false`).
+const FAST_AUX: Reg = Reg::R24;
 
 // Caller-saved scratch registers (never live across thunk calls).
 const T0: Reg = Reg::R9;
@@ -46,6 +53,454 @@ const T4: Reg = Reg::R13;
 const T5: Reg = Reg::R14;
 const IP0: Reg = Reg::R16;
 const IP1: Reg = Reg::R17;
+
+// Flag bitmask for backward NZCV liveness & PSTATE carryover.
+const FL_N: u8 = 1 << 3;
+const FL_Z: u8 = 1 << 2;
+const FL_C: u8 = 1 << 1;
+const FL_V: u8 = 1 << 0;
+const FL_NZ: u8 = FL_N | FL_Z;
+const FL_NZCV: u8 = FL_N | FL_Z | FL_C | FL_V;
+
+/// Condition flags consulted by ARM condition code `cond`.
+#[inline]
+fn cond_flag_mask(cond: u32) -> u8 {
+    match cond & 0xF {
+        0 | 1 => FL_Z,
+        2 | 3 => FL_C,
+        4 | 5 => FL_N,
+        6 | 7 => FL_V,
+        8 | 9 => FL_C | FL_Z,
+        10 | 11 => FL_N | FL_V,
+        12 | 13 => FL_N | FL_Z | FL_V,
+        _ => 0,
+    }
+}
+
+/// Guest-register read/write bitmasks (`bit r` = `gpr[r]`, ignoring `r15`).
+fn instr_reg_masks(op: &Instr) -> (u16, u16) {
+    let bit = |r: u32| if r < 15 { 1u16 << r } else { 0u16 };
+    match *op {
+        Instr::DataProc(d) => {
+            let mut rd_m = if matches!(d.opcode, 0xD | 0xF) { 0 } else { bit(d.rn) };
+            if let Operand2::Register { rm, shift } = d.operand {
+                rd_m |= bit(rm);
+                if let Shift::Reg { rs, .. } = shift {
+                    rd_m |= bit(rs);
+                }
+            }
+            let wr_m = if d.discards_result() { 0 } else { bit(d.rd) };
+            (rd_m, wr_m)
+        }
+        Instr::Transfer(t) => {
+            let mut rd_m = bit(t.rn);
+            if let TransferOffset::Reg { rm, .. } = t.offset {
+                rd_m |= bit(rm);
+            }
+            let mut wr_m = 0u16;
+            if t.load {
+                wr_m |= bit(t.rd);
+            } else {
+                rd_m |= bit(t.rd);
+            }
+            if t.writes_base() {
+                wr_m |= bit(t.rn);
+            }
+            (rd_m, wr_m)
+        }
+        Instr::Half(h) => {
+            let mut rd_m = bit(h.rn);
+            if let HalfOffset::Reg(rm) = h.offset {
+                rd_m |= bit(rm);
+            }
+            let mut wr_m = 0u16;
+            if h.load {
+                wr_m |= bit(h.rd);
+            } else {
+                rd_m |= bit(h.rd);
+            }
+            if h.writes_base() {
+                wr_m |= bit(h.rn);
+            }
+            (rd_m, wr_m)
+        }
+        Instr::Mul(m) => {
+            let mut rd_m = bit(m.rm) | bit(m.rs);
+            let mut wr_m = bit(m.rd);
+            if m.long.is_some() {
+                wr_m |= bit(m.rn);
+                if m.accumulate {
+                    rd_m |= bit(m.rn) | bit(m.rd);
+                }
+            } else if m.accumulate {
+                rd_m |= bit(m.rn);
+            }
+            (rd_m, wr_m)
+        }
+        Instr::Clz(c) => (bit(c.rm), bit(c.rd)),
+        Instr::CopNop => (0, 0),
+        Instr::Branch(b) => (0, if b.link { bit(14) } else { 0 }),
+        Instr::Block(b) => {
+            let list = b.list & 0x7FFF;
+            let mut rd_m = bit(b.rn);
+            let mut wr_m = if b.writes_base() { bit(b.rn) } else { 0 };
+            if b.load {
+                wr_m |= list;
+            } else {
+                rd_m |= list;
+            }
+            (rd_m, wr_m)
+        }
+        Instr::Exchange(x) => (bit(x.rm), if x.link { bit(14) } else { 0 }),
+        Instr::Mrs(m) => (0, bit(m.rd)),
+        Instr::Msr(m) => {
+            let rd_m = match m.operand {
+                MsrOperand::Imm(_) => 0,
+                MsrOperand::Reg(rm) => bit(rm),
+            };
+            (rd_m, 0)
+        }
+        Instr::TBranch(_) | Instr::TBlPad(_) => (0, 0),
+        Instr::TBl(_) => (0, bit(14)),
+        Instr::TBx { link, rs } => (bit(rs), if link { bit(14) } else { 0 }),
+        Instr::TPop { list } => (bit(13), bit(13) | u16::from(list)),
+        Instr::Dsp(d) => match d.kind {
+            DspKind::QAdd | DspKind::QSub | DspKind::QdAdd | DspKind::QdSub => {
+                (bit(d.rm) | bit(d.rn), bit(d.rd))
+            }
+            DspKind::Smla { .. } | DspKind::Smlaw { .. } => {
+                (bit(d.rm) | bit(d.rs) | bit(d.rn), bit(d.rd))
+            }
+            DspKind::Smlal { .. } => {
+                (bit(d.rm) | bit(d.rs) | bit(d.rn) | bit(d.rd), bit(d.rn) | bit(d.rd))
+            }
+            DspKind::Smul { .. } | DspKind::Smulw { .. } => (bit(d.rm) | bit(d.rs), bit(d.rd)),
+        },
+        Instr::Double(d) => {
+            let mut rd_m = bit(d.rn);
+            if let HalfOffset::Reg(rm) = d.offset {
+                rd_m |= bit(rm);
+            }
+            let pair = bit(d.rd) | bit(d.rd | 1);
+            let mut wr_m = if d.writes_base() { bit(d.rn) } else { 0 };
+            if d.load {
+                wr_m |= pair;
+            } else {
+                rd_m |= pair;
+            }
+            (rd_m, wr_m)
+        }
+        Instr::BlxImm { .. } | Instr::TBlxPad(_) => (0, bit(14)),
+        Instr::TMul { rd, rs } => (bit(rd) | bit(rs), bit(rd)),
+    }
+}
+
+/// Host registers dedicated to block-local guest register caching.
+/// Slots `0..4` are callee-saved (`X25..X28`); slots `4..8` are caller-saved
+/// (`X4..X7`, spilled to `[SP, #96..128]` only inside cold thunk slow paths).
+const CACHE_REGS: [(Reg, bool); 8] = [
+    (Reg::R25, true),
+    (Reg::R26, true),
+    (Reg::R27, true),
+    (Reg::R28, true),
+    (Reg::R4, false),
+    (Reg::R5, false),
+    (Reg::R6, false),
+    (Reg::R7, false),
+];
+
+/// Block-local dirty-tracked guest register cache.
+struct RegCache {
+    map: [i8; 15],
+    guest: [u8; 8],
+    loaded: u8,
+    dirty: u8,
+}
+
+impl RegCache {
+    fn for_block(decoded: &[Instr], armv5: bool) -> Self {
+        let mut score = [0u32; 15];
+        for op in decoded {
+            let (r, w) = instr_reg_masks(op);
+            let m = r | w;
+            for reg in 0..15usize {
+                if (m & (1 << reg)) != 0 {
+                    score[reg] += if (w & (1 << reg)) != 0 { 2 } else { 1 };
+                }
+            }
+        }
+        // Slight boost for SP/LR since prologues/epilogues/calls touch them repeatedly.
+        if armv5 && score[14] > 0 {
+            score[14] += 1;
+        }
+        if score[13] > 0 {
+            score[13] += 1;
+        }
+        let mut order: Vec<(usize, u32)> = score
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, s)| s >= 2)
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut map = [-1i8; 15];
+        let mut guest = [0u8; 8];
+        for (slot, &(g, _)) in order.iter().take(CACHE_REGS.len()).enumerate() {
+            map[g] = slot as i8;
+            guest[slot] = g as u8;
+        }
+        Self { map, guest, loaded: 0, dirty: 0 }
+    }
+
+    #[inline]
+    fn slot_of(&self, r: u32) -> Option<usize> {
+        if r < 15 {
+            let s = self.map[r as usize];
+            if s >= 0 { Some(s as usize) } else { None }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn host_of(&self, r: u32) -> Option<Reg> {
+        self.slot_of(r).map(|s| CACHE_REGS[s].0)
+    }
+
+    #[inline]
+    fn ensure_loaded(&mut self, e: &mut A64Emitter, r: u32) {
+        if let Some(s) = self.slot_of(r) {
+            if (self.loaded & (1 << s)) == 0 {
+                e.ldr_uoff_32(CACHE_REGS[s].0, GPR_BASE, r * 4);
+                self.loaded |= 1 << s;
+            }
+        }
+    }
+
+    #[inline]
+    fn preload_mask(&mut self, e: &mut A64Emitter, mask: u16) {
+        for r in 0..15u32 {
+            if (mask & (1 << r)) != 0 {
+                self.ensure_loaded(e, r);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_dirty_mask(&mut self, mask: u16) {
+        for r in 0..15u32 {
+            if (mask & (1 << r)) != 0 {
+                if let Some(s) = self.slot_of(r) {
+                    self.loaded |= 1 << s;
+                    self.dirty |= 1 << s;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn read_direct(&mut self, e: &mut A64Emitter, r: u32, pc: u32, fallback: Reg) -> Reg {
+        if r == 15 {
+            e.mov_imm32(fallback, pc);
+            return fallback;
+        }
+        if let Some(s) = self.slot_of(r) {
+            let host = CACHE_REGS[s].0;
+            if (self.loaded & (1 << s)) == 0 {
+                e.ldr_uoff_32(host, GPR_BASE, r * 4);
+                self.loaded |= 1 << s;
+            }
+            return host;
+        }
+        e.ldr_uoff_32(fallback, GPR_BASE, r * 4);
+        fallback
+    }
+
+    #[inline]
+    fn read_to(&mut self, e: &mut A64Emitter, dst: Reg, r: u32, pc: u32) {
+        if r == 15 {
+            e.mov_imm32(dst, pc);
+        } else if let Some(s) = self.slot_of(r) {
+            let host = CACHE_REGS[s].0;
+            if (self.loaded & (1 << s)) == 0 {
+                e.ldr_uoff_32(host, GPR_BASE, r * 4);
+                self.loaded |= 1 << s;
+            }
+            if dst != host {
+                e.mov_rr_32(dst, host);
+            }
+        } else {
+            e.ldr_uoff_32(dst, GPR_BASE, r * 4);
+        }
+    }
+
+    #[inline]
+    fn write_from(&mut self, e: &mut A64Emitter, r: u32, src: Reg) {
+        if r == 15 {
+            e.str_uoff_32(src, GPR_BASE, 15 * 4);
+        } else if let Some(s) = self.slot_of(r) {
+            let host = CACHE_REGS[s].0;
+            if src != host {
+                e.mov_rr_32(host, src);
+            }
+            self.loaded |= 1 << s;
+            self.dirty |= 1 << s;
+        } else {
+            e.str_uoff_32(src, GPR_BASE, r * 4);
+        }
+    }
+
+    /// Emit stores for every currently dirty slot without clearing compile-time flags.
+    fn flush_dirty_snapshot(&self, e: &mut A64Emitter) {
+        for s in 0..CACHE_REGS.len() {
+            if (self.dirty & (1 << s)) != 0 {
+                e.str_uoff_32(CACHE_REGS[s].0, GPR_BASE, u32::from(self.guest[s]) * 4);
+            }
+        }
+    }
+
+    /// Flush all dirty slots and drop all cached values (required before `MSR` bank swap).
+    fn flush_and_invalidate_all(&mut self, e: &mut A64Emitter) {
+        self.flush_dirty_snapshot(e);
+        self.dirty = 0;
+        self.loaded = 0;
+    }
+
+    /// Spill loaded caller-saved cache registers (`X4..X7`) around a cold thunk call.
+    fn save_caller_saved(&self, e: &mut A64Emitter) -> (bool, bool) {
+        let p0 = (self.loaded & ((1 << 4) | (1 << 5))) != 0;
+        let p1 = (self.loaded & ((1 << 6) | (1 << 7))) != 0;
+        if p0 {
+            e.stp_64_off(Reg::R4, Reg::R5, Reg::SpZr, 96);
+        }
+        if p1 {
+            e.stp_64_off(Reg::R6, Reg::R7, Reg::SpZr, 112);
+        }
+        (p0, p1)
+    }
+
+    fn restore_caller_saved(&self, e: &mut A64Emitter, saved: (bool, bool)) {
+        if saved.1 {
+            e.ldp_64_off(Reg::R6, Reg::R7, Reg::SpZr, 112);
+        }
+        if saved.0 {
+            e.ldp_64_off(Reg::R4, Reg::R5, Reg::SpZr, 96);
+        }
+    }
+}
+
+/// Backward flag-liveness analysis over `decoded`: returns flags potentially read after `i`.
+fn compute_flags_live_after(decoded: &[Instr]) -> Vec<u8> {
+    let mut out = vec![FL_NZCV; decoded.len()];
+    let mut live = FL_NZCV;
+    for i in (0..decoded.len()).rev() {
+        out[i] = live;
+        let op = &decoded[i];
+        let cond = op.cond().0;
+        if cond == 0xE {
+            match *op {
+                Instr::DataProc(d) => {
+                    match d.flags {
+                        FlagMode::Arithmetic => live &= !FL_NZCV,
+                        FlagMode::NzOnly => live &= !FL_NZ,
+                        FlagMode::Logical => {
+                            live &= !FL_NZ;
+                            let writes_c = match d.operand {
+                                Operand2::Immediate { carry, .. } => carry.is_some(),
+                                Operand2::Register { shift, .. } => shift.carry_bit().is_some(),
+                            };
+                            if writes_c {
+                                live &= !FL_C;
+                            }
+                        }
+                        FlagMode::None => {}
+                    }
+                    if matches!(d.opcode, 0x5 | 0x6 | 0x7) {
+                        live |= FL_C;
+                    }
+                    if matches!(d.operand, Operand2::Register { shift: Shift::Rrx, .. }) {
+                        live |= FL_C;
+                    }
+                }
+                Instr::Mul(m) if m.set_flags => live &= !FL_NZ,
+                Instr::TMul { .. } => live &= !FL_NZ,
+                Instr::Mrs(m) if !m.spsr => live |= FL_NZCV,
+                Instr::Msr(_)
+                | Instr::Exchange(_)
+                | Instr::TBx { .. }
+                | Instr::TPop { .. }
+                | Instr::BlxImm { .. }
+                | Instr::TBlxPad(_) => {
+                    live |= FL_NZCV;
+                }
+                Instr::Block(b) if b.loads_pc() => live |= FL_NZCV,
+                Instr::Transfer(t) if t.load && t.rd == 15 => live |= FL_NZCV,
+                _ => {}
+            }
+        } else {
+            // Conditional ops keep `live` from fall-through; add condition + op reads.
+            live |= cond_flag_mask(cond);
+            match *op {
+                Instr::DataProc(d) => {
+                    if matches!(d.opcode, 0x5 | 0x6 | 0x7)
+                        || matches!(d.operand, Operand2::Register { shift: Shift::Rrx, .. })
+                    {
+                        live |= FL_C;
+                    }
+                }
+                Instr::Mrs(m) if !m.spsr => live |= FL_NZCV,
+                Instr::Branch(_) | Instr::TBranch(_) => live |= FL_NZCV,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Tracks PSTATE flags that have not yet been copied back to pinned `CPSR` (`W21`).
+struct FlagTracker {
+    valid: u8,
+    dirty: u8,
+}
+
+impl FlagTracker {
+    fn new() -> Self {
+        Self { valid: 0, dirty: 0 }
+    }
+
+    fn flush_snapshot(&self, e: &mut A64Emitter) {
+        if self.dirty == 0 {
+            return;
+        }
+        let mask = if (self.dirty & (FL_C | FL_V)) != 0 {
+            0xF000_0000
+        } else {
+            0xC000_0000
+        };
+        update_nzcv_from_pstate(e, mask);
+    }
+
+    fn flush(&mut self, e: &mut A64Emitter) {
+        self.flush_snapshot(e);
+        self.valid = 0;
+        self.dirty = 0;
+    }
+
+    fn ensure_cond(&mut self, e: &mut A64Emitter, cond: u32) {
+        let need = cond_flag_mask(cond);
+        if (self.valid & need) != need {
+            self.flush(e);
+            e.msr_nzcv(CPSR);
+            self.valid = FL_NZCV;
+        }
+    }
+
+    fn record_write(&mut self, written: u8, live_after: u8) {
+        self.valid = written;
+        self.dirty = written & live_after;
+    }
+}
 
 /// Compile a scanned guest trace into AAPCS64 machine code.
 pub fn compile_with(
@@ -67,8 +522,12 @@ pub fn compile_with(
     let lead = step * 2;
     let final_pc = addrs[decoded.len() - 1].wrapping_add(step).wrapping_add(lead);
 
+    let flags_live_after = compute_flags_live_after(&decoded);
+    let mut rc = RegCache::for_block(&decoded, cfg.armv5);
+    let mut ft = FlagTracker::new();
+
     let mut e = A64Emitter::new();
-    emit_prologue(&mut e);
+    emit_prologue(&mut e, cfg);
     let body_entry = e.len();
 
     let mut unconditional_hist = [0u64; 6];
@@ -80,39 +539,64 @@ pub fn compile_with(
     for (i, op) in decoded.iter().enumerate() {
         let terminal = i + 1 == decoded.len();
         let read_irq_exit = cfg.armv5 && op.reads_word_memory() && !terminal;
+        let live_after = flags_live_after[i];
         if terminal || read_irq_exit {
-            // Capture pre-instruction LR for diagnostics (`arm9_exec_lr`).
-            e.ldr_uoff_32(T0, GPR_BASE, 14 * 4);
-            e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
+            if cfg.armv5 {
+                rc.read_to(&mut e, T0, 14, addrs[i].wrapping_add(lead));
+                e.str_uoff_32(T0, CTX, CTX_EXEC_LR as u32);
+            }
             if terminal {
                 store_imm32(&mut e, GPR_BASE, 15 * 4, final_pc);
             }
         }
 
         let pc = addrs[i].wrapping_add(lead);
+        let mut fast_read_bypass = None;
         if op.cond() == ArmCond::ALWAYS {
             cycles += op.cycles();
             unconditional_hist[op.hist_bucket()] += 1;
-            emit_instr(&mut e, op, pc, terminal, cfg);
+            fast_read_bypass = emit_instr(
+                &mut e,
+                &mut rc,
+                &mut ft,
+                op,
+                pc,
+                terminal,
+                cfg,
+                read_irq_exit,
+                live_after,
+            );
         } else {
             cycles += 1;
             worst_extra += op.cycles().saturating_sub(1);
-            e.msr_nzcv(CPSR);
-            let skip = e.b_cond_placeholder(Cond::from_arm(op.cond().0).invert());
-            if !thumb {
-                inc_ctx_u32(&mut e, (CTX_CLASS_HITS + (op.hist_bucket() as i32) * 4) as u32, 1);
-            }
-            if op.cycles() > 1 {
-                inc_ctx_u32(&mut e, CTX_EXTRA_CYCLES as u32, op.cycles() - 1);
-            }
+            let (read_mask, write_mask) = instr_reg_masks(op);
+            // Preload all cached regs touched by the conditional op before branching
+            // so both taken and skipped paths share identical cache occupancy.
+            rc.preload_mask(&mut e, read_mask | write_mask);
+            ft.ensure_cond(&mut e, op.cond().0);
             let taken_target = match op {
                 Instr::Branch(b) => Some(pc.wrapping_add((b.offset << 2) as u32)),
                 Instr::TBranch(t) => Some((pc as i32).wrapping_add(t.delta) as u32),
                 _ => None,
             };
             let early = !terminal && taken_target.is_some();
+            // For conditional non-branch ops, materialize flags to CPSR before the
+            // branch if the conditional op itself could modify flags or touch memory.
+            let flush_before_cond = !early && !matches!(op, Instr::Branch(_) | Instr::TBranch(_));
+            if flush_before_cond {
+                ft.flush(&mut e);
+            }
+            let skip = e.b_cond_placeholder(Cond::from_arm(op.cond().0).invert());
+            if cfg!(test) && !thumb {
+                inc_ctx_u32(&mut e, (CTX_CLASS_HITS + (op.hist_bucket() as i32) * 4) as u32, 1);
+            }
+            if op.cycles() > 1 {
+                inc_ctx_u32(&mut e, CTX_EXTRA_CYCLES as u32, op.cycles() - 1);
+            }
             if early {
-                emit_branch_taken_exit(&mut e, op, pc);
+                ft.flush_snapshot(&mut e);
+                emit_branch_taken_exit(&mut e, &mut rc, op, pc);
+                rc.flush_dirty_snapshot(&mut e);
                 early_exit = Some(EarlyExit { cycles, last_addr: addrs[i] });
                 let hist = hist_for(thumb, &unconditional_hist);
                 match link {
@@ -128,12 +612,27 @@ pub fn compile_with(
                             start,
                         },
                         &hist,
+                        None,
                     )),
                     None => emit_epilogue(&mut e, cycles, i + 1, &hist),
                 }
             } else {
-                emit_instr(&mut e, op, pc, terminal, cfg);
+                let mut inner_ft = FlagTracker::new();
+                fast_read_bypass = emit_instr(
+                    &mut e,
+                    &mut rc,
+                    &mut inner_ft,
+                    op,
+                    pc,
+                    terminal,
+                    cfg,
+                    read_irq_exit,
+                    live_after,
+                );
+                inner_ft.flush(&mut e);
                 if let (true, Some(slots), Some(target)) = (terminal, link, taken_target) {
+                    ft.flush_snapshot(&mut e);
+                    rc.flush_dirty_snapshot(&mut e);
                     exits.push(emit_linked_exit(
                         &mut e,
                         slots,
@@ -146,15 +645,23 @@ pub fn compile_with(
                             start,
                         },
                         &hist_for(thumb, &unconditional_hist),
+                        None,
                     ));
+                } else if !flush_before_cond && (matches!(op, Instr::Branch(_) | Instr::TBranch(_))) {
+                    // Taken path already exited or was non-branch; keep fall-through ft intact.
+                }
+                if write_mask != 0 {
+                    rc.mark_dirty_mask(write_mask);
                 }
             }
             e.patch_b_cond(skip);
         }
 
         if read_irq_exit {
+            ft.flush(&mut e);
             e.ldr_uoff_32(T0, CTX, CTX_STOP as u32);
             let no_irq = e.cbz_32_placeholder(T0);
+            rc.flush_dirty_snapshot(&mut e);
             store_imm32(&mut e, GPR_BASE, 15 * 4, pc.wrapping_add(step));
             let index = (READ_IRQ_EXIT_BASE + i as u32) as u8;
             let hist = hist_for(thumb, &unconditional_hist);
@@ -172,6 +679,7 @@ pub fn compile_with(
                             start,
                         },
                         &hist,
+                        None,
                     );
                 }
                 None => {
@@ -180,10 +688,14 @@ pub fn compile_with(
                 }
             }
             e.patch_cb(no_irq);
+            if let Some(site) = fast_read_bypass {
+                e.patch_b(site);
+            }
         }
     }
 
     let fall_through = addrs[decoded.len() - 1].wrapping_add(step);
+    let full = decoded.len() == body.len();
     let last_op = decoded.last().copied();
     let main_target = match last_op {
         Some(Instr::Branch(b)) if b.cond == ArmCond::ALWAYS => {
@@ -194,7 +706,7 @@ pub fn compile_with(
         }
         Some(Instr::TBlPad(b)) => Some(b.target),
         Some(op) if op.is_runtime_branch() => None,
-        _ => Some(fall_through),
+        _ => full.then_some(fall_through),
     };
     let main_sets_pc = matches!(
         last_op,
@@ -206,6 +718,26 @@ pub fn compile_with(
         || last_op.is_some_and(|op| op.is_runtime_branch());
     let main_dispatch = last_op.is_some_and(|op| op.is_runtime_branch());
     let main_hist = hist_for(thumb, &unconditional_hist);
+
+    // Flush deferred flags & dirty cached registers before leaving/chaining.
+    ft.flush(&mut e);
+    rc.flush_dirty_snapshot(&mut e);
+
+    // Direct self-loop back-edge when provably side-effect-free (no store, no MSR,
+    // and no ARM9 word read that could trigger a Gamecard IRQ).
+    let has_store_or_msr = decoded.iter().any(|op| {
+        matches!(op, Instr::Msr(_))
+            || matches!(op, Instr::Transfer(t) if !t.load)
+            || matches!(op, Instr::Half(h) if !h.load)
+            || matches!(op, Instr::Block(b) if !b.load)
+            || matches!(op, Instr::Double(d) if !d.load)
+            || (cfg.armv5 && op.reads_word_memory())
+    });
+    let self_loop_target = if link.is_some() && main_target == Some(start) && !has_store_or_msr {
+        Some(body_entry)
+    } else {
+        None
+    };
 
     if let Some(slots) = link {
         let shape = ExitShape {
@@ -219,7 +751,7 @@ pub fn compile_with(
         let exit = if let (true, Some(plan)) = (main_dispatch, dispatch) {
             emit_dispatch_exit(&mut e, plan, shape, &main_hist)
         } else {
-            emit_linked_exit(&mut e, slots, shape, &main_hist)
+            emit_linked_exit(&mut e, slots, shape, &main_hist, self_loop_target)
         };
         exits.push(exit);
     } else {
@@ -252,12 +784,14 @@ struct ExitShape {
     start: u32,
 }
 
-fn emit_prologue(e: &mut A64Emitter) {
-    // Save callee-saved registers (64 bytes, 16-byte aligned).
-    e.stp_64_pre(Reg::Fp, Reg::Lr, Reg::SpZr, -64);
+fn emit_prologue(e: &mut A64Emitter, cfg: EmitCfg) {
+    // Save callee-saved registers (128 bytes, 16-byte aligned; 96..128 spills X4..X7 on cold thunks).
+    e.stp_64_pre(Reg::Fp, Reg::Lr, Reg::SpZr, -128);
     e.stp_64_off(CTX, GPR_BASE, Reg::SpZr, 16);
     e.stp_64_off(CPSR, MAIN_RAM, Reg::SpZr, 32);
-    e.stp_64_off(CODE_PAGES, Reg::R24, Reg::SpZr, 48);
+    e.stp_64_off(CODE_PAGES, FAST_AUX, Reg::SpZr, 48);
+    e.stp_64_off(Reg::R25, Reg::R26, Reg::SpZr, 64);
+    e.stp_64_off(Reg::R27, Reg::R28, Reg::SpZr, 80);
 
     // X0 = *mut JitContext.
     e.mov_rr_64(CTX, Reg::R0);
@@ -265,13 +799,17 @@ fn emit_prologue(e: &mut A64Emitter) {
     e.ldr_uoff_32(CPSR, CTX, CTX_CPSR as u32);
     e.ldr_uoff_64(MAIN_RAM, CTX, CTX_MAIN_RAM as u32);
     e.ldr_uoff_64(CODE_PAGES, CTX, CTX_CODE_PAGES as u32);
+    let aux_off = if cfg.armv5 { CTX_DTCM } else { CTX_ARM7_WRAM };
+    e.ldr_uoff_64(FAST_AUX, CTX, aux_off as u32);
 }
 
 fn emit_restore_and_ret(e: &mut A64Emitter) {
-    e.ldp_64_off(CODE_PAGES, Reg::R24, Reg::SpZr, 48);
+    e.ldp_64_off(Reg::R27, Reg::R28, Reg::SpZr, 80);
+    e.ldp_64_off(Reg::R25, Reg::R26, Reg::SpZr, 64);
+    e.ldp_64_off(CODE_PAGES, FAST_AUX, Reg::SpZr, 48);
     e.ldp_64_off(CPSR, MAIN_RAM, Reg::SpZr, 32);
     e.ldp_64_off(CTX, GPR_BASE, Reg::SpZr, 16);
-    e.ldp_64_post(Reg::Fp, Reg::Lr, Reg::SpZr, 64);
+    e.ldp_64_post(Reg::Fp, Reg::Lr, Reg::SpZr, 128);
     e.ret();
 }
 
@@ -280,11 +818,14 @@ fn emit_bank_counters(e: &mut A64Emitter, static_cycles: u32, retired: usize, hi
     if static_cycles > 0 {
         inc_ctx_u32(e, CTX_CYCLES as u32, static_cycles);
     }
+    #[cfg(test)]
     for (b, &n) in hist.iter().enumerate() {
         if n > 0 {
             inc_ctx_u32(e, (CTX_CLASS_HITS + (b as i32) * 4) as u32, n as u32);
         }
     }
+    #[cfg(not(test))]
+    let _ = hist;
 }
 
 fn emit_epilogue(e: &mut A64Emitter, static_cycles: u32, retired: usize, hist: &[u64; 6]) {
@@ -317,12 +858,13 @@ fn emit_linked_exit(
     slots: &LinkSlots,
     shape: ExitShape,
     hist: &[u64; 6],
+    self_loop_target: Option<usize>,
 ) -> CompiledExit {
     emit_bank_counters(e, shape.cycles, shape.retired, hist);
     let epilogue_offset = if shape.target.is_none() {
         emit_exit_epilogue(e, &shape)
     } else {
-        // Break chain if budget spent or stop flag set.
+        // Break chain if budget spent (and stop flag set unless provably side-effect-free self-loop).
         e.ldr_uoff_32(T0, CTX, CTX_CYCLES as u32);
         e.ldr_uoff_32(T1, CTX, CTX_EXTRA_CYCLES as u32);
         e.add_reg_32(T0, T0, T1);
@@ -330,18 +872,28 @@ fn emit_linked_exit(
         e.cmp_reg_32(T0, T1);
         let budget_spent = e.b_cond_placeholder(Cond::Cs);
 
-        e.ldr_uoff_32(T0, CTX, CTX_STOP as u32);
-        let stopped = e.cbnz_32_placeholder(T0);
+        let stopped = if self_loop_target.is_some() {
+            None
+        } else {
+            e.ldr_uoff_32(T0, CTX, CTX_STOP as u32);
+            Some(e.cbnz_32_placeholder(T0))
+        };
 
         if shape.sets_pc {
             e.str_uoff_32(Reg::SpZr, CTX, CTX_PC_MODIFIED as u32);
         }
-        e.mov_imm64(IP0, slots.addrs[usize::from(shape.index)]);
-        e.ldr_uoff_64(IP1, IP0, 0);
-        e.br(IP1);
+        if let Some(target_off) = self_loop_target {
+            e.b_to(target_off);
+        } else {
+            e.mov_imm64(IP0, slots.addrs[usize::from(shape.index)]);
+            e.ldr_uoff_64(IP1, IP0, 0);
+            e.br(IP1);
+        }
 
         e.patch_b_cond(budget_spent);
-        e.patch_cb(stopped);
+        if let Some(s) = stopped {
+            e.patch_cb(s);
+        }
         emit_exit_epilogue(e, &shape)
     };
     CompiledExit {
@@ -372,14 +924,13 @@ fn emit_dispatch_exit(
     let stopped = e.cbnz_32_placeholder(T0);
 
     // Load runtime R15 and probe DispatchSlot table (16 bytes: u32 tag, pad, u64 body).
-    // Slot hash matches `runner::dispatch_slot`:
-    // `((target >> 1).wrapping_mul(0x9E37_79B1)) & mask`.
+    // Slot hash matches `runner::dispatch_slot` bit-identically:
+    // `((u64::from(target).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as u32 & mask`.
     e.ldr_uoff_32(T0, GPR_BASE, 15 * 4);
-    e.lsr_imm_32(T1, T0, 1);
-    e.mov_imm32(T2, 0x9E37_79B1);
-    e.mul_32(T1, T1, T2);
-    e.mov_imm32(T2, plan.mask);
-    e.and_reg_32(T1, T1, T2);
+    e.mov_imm64(T2, 0x9E37_79B9_7F4A_7C15);
+    e.mul_64(T1, T0, T2);
+    e.lsr_imm_64(T1, T1, 32);
+    e.and_mask_32(T1, T1, plan.mask, T2);
     e.mov_imm64(IP0, plan.table);
     e.lsl_imm_64(T1, T1, 4); // * 16 bytes
     e.add_reg_64(IP0, IP0, T1);
@@ -441,21 +992,8 @@ fn inc_ctx_u32(e: &mut A64Emitter, off: u32, amount: u32) {
 }
 
 #[inline]
-fn load_gpr(e: &mut A64Emitter, dst: Reg, r: u32, pc: u32) {
-    if r == 15 {
-        e.mov_imm32(dst, pc);
-    } else {
-        e.ldr_uoff_32(dst, GPR_BASE, r * 4);
-    }
-}
-
-#[inline]
-fn store_gpr(e: &mut A64Emitter, r: u32, src: Reg) {
-    e.str_uoff_32(src, GPR_BASE, r * 4);
-}
-
-#[inline]
-fn emit_thunk_call(e: &mut A64Emitter, thunk: usize, takes_context: bool) {
+fn emit_thunk_call(e: &mut A64Emitter, rc: &RegCache, thunk: usize, takes_context: bool) {
+    let saved = rc.save_caller_saved(e);
     if takes_context {
         e.mov_rr_64(Reg::R0, CTX);
     } else {
@@ -463,35 +1001,70 @@ fn emit_thunk_call(e: &mut A64Emitter, thunk: usize, takes_context: bool) {
     }
     e.mov_imm64(IP0, thunk as u64);
     e.blr(IP0);
+    rc.restore_caller_saved(e, saved);
 }
 
 #[inline]
 fn update_nzcv_from_pstate(e: &mut A64Emitter, mask: u32) {
     e.mrs_nzcv(T3);
-    e.mov_imm32(T4, !mask);
-    e.and_reg_32(CPSR, CPSR, T4);
-    e.mov_imm32(T4, mask);
-    e.and_reg_32(T3, T3, T4);
-    e.orr_reg_32(CPSR, CPSR, T3);
+    if mask == 0xF000_0000 {
+        e.lsr_imm_32(T3, T3, 28);
+        e.bfi_32(CPSR, T3, 28, 4);
+    } else if mask == 0xC000_0000 {
+        e.lsr_imm_32(T3, T3, 30);
+        e.bfi_32(CPSR, T3, 30, 2);
+    } else {
+        e.and_mask_32(CPSR, CPSR, !mask, T4);
+        e.and_mask_32(T3, T3, mask, T4);
+        e.orr_reg_32(CPSR, CPSR, T3);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Instruction Emitters
 // ---------------------------------------------------------------------------
 
-fn emit_instr(e: &mut A64Emitter, op: &Instr, pc: u32, terminal: bool, cfg: EmitCfg) {
+fn emit_instr(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    ft: &mut FlagTracker,
+    op: &Instr,
+    pc: u32,
+    terminal: bool,
+    cfg: EmitCfg,
+    read_irq_exit: bool,
+    live_after: u8,
+) -> Option<usize> {
     match *op {
-        Instr::DataProc(d) => emit_data_proc(e, d, pc),
-        Instr::Transfer(t) => emit_transfer(e, t, pc, cfg),
-        Instr::Half(h) => emit_half(e, h, pc, cfg),
-        Instr::Mul(m) => emit_mul(e, m),
-        Instr::Clz(c) => emit_clz(e, c),
+        Instr::DataProc(d) => emit_data_proc(e, rc, ft, d, pc, live_after),
+        Instr::Transfer(t) => {
+            ft.flush(e);
+            return emit_transfer(e, rc, t, pc, cfg, read_irq_exit);
+        }
+        Instr::Half(h) => {
+            ft.flush(e);
+            emit_half(e, rc, h, pc, cfg);
+        }
+        Instr::Mul(m) => emit_mul(e, rc, ft, m, live_after),
+        Instr::Clz(c) => emit_clz(e, rc, c),
         Instr::CopNop => {}
-        Instr::Branch(b) => emit_branch(e, b, pc, terminal),
-        Instr::Block(b) => emit_block_transfer(e, b, pc, cfg),
-        Instr::Exchange(x) => emit_exchange(e, x, pc),
-        Instr::Mrs(m) => emit_mrs(e, m),
-        Instr::Msr(m) => emit_msr(e, m, pc, cfg),
+        Instr::Branch(b) => emit_branch(e, rc, b, pc, terminal),
+        Instr::Block(b) => {
+            ft.flush(e);
+            return emit_block_transfer(e, rc, b, pc, cfg, read_irq_exit);
+        }
+        Instr::Exchange(x) => {
+            ft.flush(e);
+            emit_exchange(e, rc, x, pc);
+        }
+        Instr::Mrs(m) => {
+            ft.flush(e);
+            emit_mrs(e, rc, m, cfg);
+        }
+        Instr::Msr(m) => {
+            ft.flush(e);
+            emit_msr(e, rc, m, pc, cfg);
+        }
         Instr::TBranch(t) => {
             if terminal {
                 let target = (pc as i32).wrapping_add(t.delta) as u32;
@@ -499,9 +1072,9 @@ fn emit_instr(e: &mut A64Emitter, op: &Instr, pc: u32, terminal: bool, cfg: Emit
                 store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
             }
         }
-        Instr::TBl(b) => {
-            let _ = b;
-            store_imm32(e, GPR_BASE, 14 * 4, pc | 1);
+        Instr::TBl(_) => {
+            e.mov_imm32(T0, pc | 1);
+            rc.write_from(e, 14, T0);
         }
         Instr::TBlPad(b) => {
             if terminal {
@@ -510,24 +1083,66 @@ fn emit_instr(e: &mut A64Emitter, op: &Instr, pc: u32, terminal: bool, cfg: Emit
             }
         }
         Instr::TBx { link, rs } => {
-            load_gpr(e, T1, rs, pc);
+            ft.flush(e);
+            rc.read_to(e, T1, rs, pc);
             if link {
-                store_imm32(e, GPR_BASE, 14 * 4, pc.wrapping_sub(2) | 1);
+                e.mov_imm32(T0, pc.wrapping_sub(2) | 1);
+                rc.write_from(e, 14, T0);
             }
-            // T := bit 0; R15 := target verbatim.
             e.bfi_32(CPSR, T1, 5, 1);
-            store_gpr(e, 15, T1);
+            e.str_uoff_32(T1, GPR_BASE, 15 * 4);
             store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
         }
-        Instr::TPop { list } => emit_thumb_pop_pc(e, list, cfg),
+        Instr::TPop { list } => {
+            ft.flush(e);
+            emit_thumb_pop_pc(e, rc, list, cfg);
+        }
+        Instr::Dsp(d) => {
+            ft.flush(e);
+            emit_dsp(e, rc, d, pc);
+        }
+        Instr::Double(d) => {
+            ft.flush(e);
+            return emit_double(e, rc, d, pc, cfg, read_irq_exit);
+        }
+        Instr::BlxImm { target } => {
+            ft.flush(e);
+            e.mov_imm32(T0, pc.wrapping_sub(4));
+            rc.write_from(e, 14, T0);
+            let _ = e.orr_imm_32(CPSR, CPSR, 1 << 5); // T = 1 (Thumb)
+            store_imm32(e, GPR_BASE, 15 * 4, target | 1);
+            store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+        }
+        Instr::TBlxPad(b) => {
+            ft.flush(e);
+            e.mov_imm32(T0, pc.wrapping_sub(2) | 1);
+            rc.write_from(e, 14, T0);
+            e.and_mask_32(CPSR, CPSR, !(1u32 << 5), T1); // T = 0 (ARM)
+            store_imm32(e, GPR_BASE, 15 * 4, b.target & !3);
+            store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+        }
+        Instr::TMul { rd, rs } => {
+            if (ft.dirty & (FL_C | FL_V)) != 0 {
+                ft.flush(e);
+            }
+            let a = rc.read_direct(e, rd, pc, T0);
+            let b = rc.read_direct(e, rs, pc, T1);
+            let dst = rc.host_of(rd).unwrap_or(T0);
+            e.mul_32(dst, a, b);
+            rc.write_from(e, rd, dst);
+            e.cmp_imm_32(dst, 0);
+            ft.record_write(FL_NZ, live_after);
+        }
     }
+    None
 }
 
-fn emit_branch_taken_exit(e: &mut A64Emitter, op: &Instr, pc: u32) {
+fn emit_branch_taken_exit(e: &mut A64Emitter, rc: &mut RegCache, op: &Instr, pc: u32) {
     match *op {
         Instr::Branch(b) => {
             if b.link {
-                store_imm32(e, GPR_BASE, 14 * 4, pc.wrapping_sub(4));
+                e.mov_imm32(T0, pc.wrapping_sub(4));
+                rc.write_from(e, 14, T0);
             }
             let target = pc.wrapping_add((b.offset << 2) as u32);
             store_imm32(e, GPR_BASE, 15 * 4, target);
@@ -541,9 +1156,10 @@ fn emit_branch_taken_exit(e: &mut A64Emitter, op: &Instr, pc: u32) {
     store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
 }
 
-fn emit_branch(e: &mut A64Emitter, b: DirectBranch, pc: u32, terminal: bool) {
+fn emit_branch(e: &mut A64Emitter, rc: &mut RegCache, b: DirectBranch, pc: u32, terminal: bool) {
     if b.link {
-        store_imm32(e, GPR_BASE, 14 * 4, pc.wrapping_sub(4));
+        e.mov_imm32(T0, pc.wrapping_sub(4));
+        rc.write_from(e, 14, T0);
     }
     if terminal {
         let target = pc.wrapping_add((b.offset << 2) as u32);
@@ -552,13 +1168,14 @@ fn emit_branch(e: &mut A64Emitter, b: DirectBranch, pc: u32, terminal: bool) {
     }
 }
 
-fn emit_exchange(e: &mut A64Emitter, x: Exchange, pc: u32) {
-    load_gpr(e, T1, x.rm, pc);
+fn emit_exchange(e: &mut A64Emitter, rc: &mut RegCache, x: Exchange, pc: u32) {
+    rc.read_to(e, T1, x.rm, pc);
     if x.link {
-        store_imm32(e, GPR_BASE, 14 * 4, pc.wrapping_sub(4));
+        e.mov_imm32(T0, pc.wrapping_sub(4));
+        rc.write_from(e, 14, T0);
     }
     e.bfi_32(CPSR, T1, 5, 1);
-    store_gpr(e, 15, T1);
+    e.str_uoff_32(T1, GPR_BASE, 15 * 4);
     store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
 }
 
@@ -568,76 +1185,88 @@ fn emit_pc_write_load(e: &mut A64Emitter, val: Reg, cfg: EmitCfg) {
     if cfg.armv5 {
         e.bfi_32(CPSR, val, 5, 1);
     } else {
-        e.mov_imm32(T2, !1u32);
-        e.and_reg_32(val, val, T2);
+        e.and_mask_32(val, val, !1u32, T2);
     }
-    store_gpr(e, 15, val);
+    e.str_uoff_32(val, GPR_BASE, 15 * 4);
     store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
 }
 
-fn emit_mrs(e: &mut A64Emitter, m: Mrs) {
+fn emit_mrs(e: &mut A64Emitter, rc: &mut RegCache, m: Mrs, cfg: EmitCfg) {
     if m.spsr {
-        emit_thunk_call(e, thunks::mrs_spsr as *const () as usize, true);
-        store_gpr(e, m.rd, Reg::R0);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::MrsSpsr), true);
+        rc.write_from(e, m.rd, Reg::R0);
     } else {
-        store_gpr(e, m.rd, CPSR);
+        rc.write_from(e, m.rd, CPSR);
     }
 }
 
-fn emit_msr(e: &mut A64Emitter, m: Msr, pc: u32, cfg: EmitCfg) {
+fn emit_msr(e: &mut A64Emitter, rc: &mut RegCache, m: Msr, pc: u32, cfg: EmitCfg) {
     match m.operand {
         MsrOperand::Imm(v) => e.mov_imm32(Reg::R1, v),
-        MsrOperand::Reg(rm) => load_gpr(e, Reg::R1, rm, pc),
+        MsrOperand::Reg(rm) => rc.read_to(e, Reg::R1, rm, pc),
     }
+    // MSR may switch CPU mode and swap banked r8..r14; flush & drop all cached regs!
+    rc.flush_and_invalidate_all(e);
     e.mov_imm32(Reg::R2, m.mask);
     e.mov_rr_32(Reg::R3, CPSR);
-    emit_thunk_call(e, cfg.thunk(thunks::Access::MsrCpsr), true);
+    emit_thunk_call(e, rc, cfg.thunk(thunks::Access::MsrCpsr), true);
     e.mov_rr_32(CPSR, Reg::R0);
 }
 
-fn emit_clz(e: &mut A64Emitter, c: Clz) {
-    e.ldr_uoff_32(T0, GPR_BASE, c.rm * 4);
-    e.clz_32(T0, T0);
-    store_gpr(e, c.rd, T0);
+fn emit_clz(e: &mut A64Emitter, rc: &mut RegCache, c: Clz) {
+    let src = rc.read_direct(e, c.rm, 0, T0);
+    let dst = rc.host_of(c.rd).unwrap_or(T0);
+    e.clz_32(dst, src);
+    rc.write_from(e, c.rd, dst);
 }
 
-fn emit_mul(e: &mut A64Emitter, m: Multiply) {
-    e.ldr_uoff_32(T0, GPR_BASE, m.rm * 4);
-    e.ldr_uoff_32(T1, GPR_BASE, m.rs * 4);
+fn emit_mul(e: &mut A64Emitter, rc: &mut RegCache, ft: &mut FlagTracker, m: Multiply, live_after: u8) {
+    if m.set_flags && (ft.dirty & (FL_C | FL_V)) != 0 {
+        ft.flush(e);
+    }
+    let rm = rc.read_direct(e, m.rm, 0, T0);
+    let rs = rc.read_direct(e, m.rs, 0, T1);
     match m.long {
         None => {
             if m.accumulate {
-                e.ldr_uoff_32(T2, GPR_BASE, m.rn * 4);
-                e.madd_32(T0, T0, T1, T2);
+                let rn = rc.read_direct(e, m.rn, 0, T2);
+                let dst = rc.host_of(m.rd).unwrap_or(T0);
+                e.madd_32(dst, rm, rs, rn);
+                rc.write_from(e, m.rd, dst);
+                if m.set_flags {
+                    e.cmp_imm_32(dst, 0);
+                    ft.record_write(FL_NZ, live_after);
+                }
             } else {
-                e.mul_32(T0, T0, T1);
-            }
-            store_gpr(e, m.rd, T0);
-            if m.set_flags {
-                e.cmp_imm_32(T0, 0);
-                update_nzcv_from_pstate(e, 0xC000_0000);
+                let dst = rc.host_of(m.rd).unwrap_or(T0);
+                e.mul_32(dst, rm, rs);
+                rc.write_from(e, m.rd, dst);
+                if m.set_flags {
+                    e.cmp_imm_32(dst, 0);
+                    ft.record_write(FL_NZ, live_after);
+                }
             }
         }
         Some(signed) => {
             if m.accumulate {
-                e.ldr_uoff_32(T2, GPR_BASE, m.rn * 4); // RdLo
-                e.ldr_uoff_32(T3, GPR_BASE, m.rd * 4); // RdHi
+                rc.read_to(e, T2, m.rn, 0);
+                rc.read_to(e, T3, m.rd, 0);
                 e.lsl_imm_64(T3, T3, 32);
                 e.add_reg_64(T2, T2, T3);
             } else {
                 e.mov_imm64(T2, 0);
             }
             if signed {
-                e.smaddl(T0, T0, T1, T2);
+                e.smaddl(T0, rm, rs, T2);
             } else {
-                e.umaddl(T0, T0, T1, T2);
+                e.umaddl(T0, rm, rs, T2);
             }
-            store_gpr(e, m.rn, T0); // RdLo
+            rc.write_from(e, m.rn, T0);
             e.lsr_imm_64(T1, T0, 32);
-            store_gpr(e, m.rd, T1); // RdHi
+            rc.write_from(e, m.rd, T1);
             if m.set_flags {
                 e.cmp_reg_64(T0, Reg::SpZr);
-                update_nzcv_from_pstate(e, 0xC000_0000);
+                ft.record_write(FL_NZ, live_after);
             }
         }
     }
@@ -681,283 +1310,879 @@ fn emit_shift(e: &mut A64Emitter, dst: Reg, src: Reg, shift: Shift, carry_reg: O
             if let Some(cr) = carry_reg {
                 e.ubfx_32(cr, src, 0, 1);
             }
-            e.ubfx_32(T5, CPSR, 29, 1); // old C in bit 0
-            e.extr_32(dst, T5, src, 1);
+            // Use `T4` (not `T5`, which callers pass as `carry_reg`) for old C.
+            e.ubfx_32(T4, CPSR, 29, 1);
+            e.extr_32(dst, T4, src, 1);
+        }
+        Shift::Reg { .. } => unreachable!("handled by emit_reg_shift"),
+    }
+}
+
+/// Emit register-specified ARM barrel shift matching `GbaCpu::reg_shift` exactly.
+/// Uses `T2..T5` as scratch; preserves `T0` and `dst`.
+fn emit_reg_shift(
+    e: &mut A64Emitter,
+    dst: Reg,
+    val: Reg,
+    amt_reg: Reg,
+    op: ShiftOp,
+    carry_reg: Option<Reg>,
+) {
+    if val != T2 {
+        e.mov_rr_32(T2, val);
+    }
+    e.and_mask_32(T3, amt_reg, 0xFF, T4);
+    if let Some(cr) = carry_reg {
+        e.ubfx_32(cr, CPSR, 29, 1);
+    }
+    let amt_zero = e.cbz_32_placeholder(T3);
+    let mut done_sites = Vec::with_capacity(4);
+    match op {
+        ShiftOp::Shl => {
+            e.cmp_imm_32(T3, 32);
+            let gt32 = e.b_cond_placeholder(Cond::Hi);
+            let eq32 = e.b_cond_placeholder(Cond::Eq);
+            if let Some(cr) = carry_reg {
+                e.mov_imm32(T4, 32);
+                e.sub_reg_32(T4, T4, T3);
+                e.lsrv_32(T4, T2, T4);
+                e.and_mask_32(cr, T4, 1, T4);
+            }
+            e.lslv_32(dst, T2, T3);
+            done_sites.push(e.b_placeholder());
+            e.patch_b_cond(eq32);
+            if let Some(cr) = carry_reg {
+                e.and_mask_32(cr, T2, 1, T4);
+            }
+            e.mov_imm32(dst, 0);
+            done_sites.push(e.b_placeholder());
+            e.patch_b_cond(gt32);
+            if let Some(cr) = carry_reg {
+                e.mov_imm32(cr, 0);
+            }
+            e.mov_imm32(dst, 0);
+            done_sites.push(e.b_placeholder());
+        }
+        ShiftOp::Shr => {
+            e.cmp_imm_32(T3, 32);
+            let gt32 = e.b_cond_placeholder(Cond::Hi);
+            let eq32 = e.b_cond_placeholder(Cond::Eq);
+            if let Some(cr) = carry_reg {
+                e.sub_imm_32(T4, T3, 1);
+                e.lsrv_32(T4, T2, T4);
+                e.and_mask_32(cr, T4, 1, T4);
+            }
+            e.lsrv_32(dst, T2, T3);
+            done_sites.push(e.b_placeholder());
+            e.patch_b_cond(eq32);
+            if let Some(cr) = carry_reg {
+                e.lsr_imm_32(cr, T2, 31);
+            }
+            e.mov_imm32(dst, 0);
+            done_sites.push(e.b_placeholder());
+            e.patch_b_cond(gt32);
+            if let Some(cr) = carry_reg {
+                e.mov_imm32(cr, 0);
+            }
+            e.mov_imm32(dst, 0);
+            done_sites.push(e.b_placeholder());
+        }
+        ShiftOp::Sar => {
+            e.cmp_imm_32(T3, 32);
+            let ge32 = e.b_cond_placeholder(Cond::Cs);
+            if let Some(cr) = carry_reg {
+                e.sub_imm_32(T4, T3, 1);
+                e.lsrv_32(T4, T2, T4);
+                e.and_mask_32(cr, T4, 1, T4);
+            }
+            e.asrv_32(dst, T2, T3);
+            done_sites.push(e.b_placeholder());
+            e.patch_b_cond(ge32);
+            if let Some(cr) = carry_reg {
+                e.lsr_imm_32(cr, T2, 31);
+            }
+            e.asr_imm_32(dst, T2, 31);
+            done_sites.push(e.b_placeholder());
+        }
+        ShiftOp::Ror => {
+            e.rorv_32(dst, T2, T3);
+            if let Some(cr) = carry_reg {
+                e.and_mask_32(T4, T3, 31, T4);
+                let ror_nz = e.cbnz_32_placeholder(T4);
+                e.lsr_imm_32(cr, T2, 31);
+                done_sites.push(e.b_placeholder());
+                e.patch_cb(ror_nz);
+                e.sub_imm_32(T4, T4, 1);
+                e.lsrv_32(T4, T2, T4);
+                e.and_mask_32(cr, T4, 1, T4);
+            }
+            done_sites.push(e.b_placeholder());
+        }
+    }
+    e.patch_cb(amt_zero);
+    if dst != T2 {
+        e.mov_rr_32(dst, T2);
+    }
+    for s in done_sites {
+        e.patch_b(s);
+    }
+}
+
+/// Helper: saturate `adds`/`subs` overflow to `(a >> 31) ^ 0x7FFF_FFFF` and set sticky Q (bit 27).
+fn emit_sat_fixup(e: &mut A64Emitter, a: Reg, res: Reg) {
+    let no_ovf = e.b_cond_placeholder(Cond::Vc);
+    e.asr_imm_32(T4, a, 31);
+    e.mov_imm32(T5, 0x7FFF_FFFF);
+    e.eor_reg_32(res, T4, T5);
+    let _ = e.orr_imm_32(CPSR, CPSR, 1 << 27);
+    e.patch_b_cond(no_ovf);
+}
+
+/// Helper: set sticky CPSR.Q (bit 27) when the preceding `adds`/`subs` overflowed,
+/// without saturating the destination register (used by `SMLAxy`/`SMLAWy`).
+fn emit_sticky_q(e: &mut A64Emitter) {
+    let no_ovf = e.b_cond_placeholder(Cond::Vc);
+    let _ = e.orr_imm_32(CPSR, CPSR, 1 << 27);
+    e.patch_b_cond(no_ovf);
+}
+
+fn emit_dsp(e: &mut A64Emitter, rc: &mut RegCache, d: DspOp, pc: u32) {
+    let rm = rc.read_direct(e, d.rm, pc, T0);
+    let dst = rc.host_of(d.rd).unwrap_or(T3);
+    match d.kind {
+        DspKind::QAdd => {
+            let rn = rc.read_direct(e, d.rn, pc, T1);
+            e.mov_rr_32(T2, rm);
+            e.adds_reg_32(dst, T2, rn);
+            emit_sat_fixup(e, T2, dst);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::QSub => {
+            let rn = rc.read_direct(e, d.rn, pc, T1);
+            e.mov_rr_32(T2, rm);
+            e.subs_reg_32(dst, T2, rn);
+            emit_sat_fixup(e, T2, dst);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::QdAdd | DspKind::QdSub => {
+            let rn = rc.read_direct(e, d.rn, pc, T1);
+            e.mov_rr_32(T2, rm);
+            e.mov_rr_32(T0, rn);
+            e.adds_reg_32(T1, T0, T0);
+            emit_sat_fixup(e, T0, T1);
+            if matches!(d.kind, DspKind::QdAdd) {
+                e.adds_reg_32(dst, T2, T1);
+            } else {
+                e.subs_reg_32(dst, T2, T1);
+            }
+            emit_sat_fixup(e, T2, dst);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::Smla { x, y } => {
+            let rs = rc.read_direct(e, d.rs, pc, T1);
+            let rn = rc.read_direct(e, d.rn, pc, T2);
+            if x { e.asr_imm_32(T0, rm, 16); } else { e.sxth_32(T0, rm); }
+            if y { e.asr_imm_32(T1, rs, 16); } else { e.sxth_32(T1, rs); }
+            e.mul_32(T0, T0, T1);
+            e.adds_reg_32(dst, T0, rn);
+            emit_sticky_q(e);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::Smul { x, y } => {
+            let rs = rc.read_direct(e, d.rs, pc, T1);
+            if x { e.asr_imm_32(T0, rm, 16); } else { e.sxth_32(T0, rm); }
+            if y { e.asr_imm_32(T1, rs, 16); } else { e.sxth_32(T1, rs); }
+            e.mul_32(dst, T0, T1);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::Smulw { y } => {
+            let rs = rc.read_direct(e, d.rs, pc, T1);
+            if y { e.asr_imm_32(T1, rs, 16); } else { e.sxth_32(T1, rs); }
+            e.smaddl(T0, rm, T1, Reg::SpZr);
+            e.lsr_imm_64(T0, T0, 16);
+            rc.write_from(e, d.rd, T0);
+        }
+        DspKind::Smlaw { y } => {
+            let rs = rc.read_direct(e, d.rs, pc, T1);
+            let rn = rc.read_direct(e, d.rn, pc, T2);
+            if y { e.asr_imm_32(T1, rs, 16); } else { e.sxth_32(T1, rs); }
+            e.smaddl(T0, rm, T1, Reg::SpZr);
+            e.lsr_imm_64(T0, T0, 16);
+            e.adds_reg_32(dst, T0, rn);
+            emit_sticky_q(e);
+            rc.write_from(e, d.rd, dst);
+        }
+        DspKind::Smlal { x, y } => {
+            let rs = rc.read_direct(e, d.rs, pc, T1);
+            if x { e.asr_imm_32(T0, rm, 16); } else { e.sxth_32(T0, rm); }
+            if y { e.asr_imm_32(T1, rs, 16); } else { e.sxth_32(T1, rs); }
+            rc.read_to(e, T2, d.rn, pc);
+            rc.read_to(e, T3, d.rd, pc);
+            e.lsl_imm_64(T3, T3, 32);
+            e.add_reg_64(T2, T2, T3);
+            e.smaddl(T0, T0, T1, T2);
+            rc.write_from(e, d.rn, T0);
+            e.lsr_imm_64(T1, T0, 32);
+            rc.write_from(e, d.rd, T1);
         }
     }
 }
 
-fn emit_data_proc(e: &mut A64Emitter, op: DataProcImm, pc: u32) {
+fn emit_double(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    d: DoubleTransfer,
+    pc: u32,
+    cfg: EmitCfg,
+    read_irq_exit: bool,
+) -> Option<usize> {
+    rc.read_to(e, T0, d.rn, pc);
+    match d.offset {
+        HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
+        HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
+    }
+    if d.up {
+        e.add_reg_32(T2, T0, T1);
+    } else {
+        e.sub_reg_32(T2, T0, T1);
+    }
+    let eff = if d.pre { T2 } else { T0 };
+    let rd_lo = d.rd;
+    let rd_hi = d.rd | 1;
+    let list = (1u16 << rd_lo) | (1u16 << rd_hi);
+
+    // Inline 8-byte fastmem over DTCM / Main RAM / Shared WRAM when not overlapping!
+    let (fast_done, slow) = emit_block_fastmem(e, rc, eff, 8, list, d.load, pc, d.rn, false, T5, cfg);
+    patch_sites(e, slow);
+
+    // Slow path: two word thunk calls matching `arm_halfword_transfer`.
+    if d.load {
+        e.mov_rr_32(Reg::R1, eff);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWord), true);
+        e.str_uoff_32(Reg::R0, CTX, CTX_WORDS as u32);
+        rc.read_to(e, T0, d.rn, pc);
+        match d.offset {
+            HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
+            HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
+        }
+        if d.up { e.add_reg_32(T2, T0, T1); } else { e.sub_reg_32(T2, T0, T1); }
+        let eff2 = if d.pre { T2 } else { T0 };
+        e.add_imm_32(Reg::R1, eff2, 4);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWord), true);
+        rc.write_from(e, rd_hi, Reg::R0);
+        e.ldr_uoff_32(T0, CTX, CTX_WORDS as u32);
+        rc.write_from(e, rd_lo, T0);
+    } else {
+        e.mov_rr_32(Reg::R1, eff);
+        rc.read_to(e, Reg::R2, rd_lo, pc);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::WriteWord), true);
+        rc.read_to(e, T0, d.rn, pc);
+        match d.offset {
+            HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
+            HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
+        }
+        if d.up { e.add_reg_32(T2, T0, T1); } else { e.sub_reg_32(T2, T0, T1); }
+        let eff2 = if d.pre { T2 } else { T0 };
+        e.add_imm_32(Reg::R1, eff2, 4);
+        rc.read_to(e, Reg::R2, rd_hi, pc);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::WriteWord), true);
+    }
+
+    let apply_wb = |e: &mut A64Emitter, rc: &mut RegCache| {
+        if d.writes_base() {
+            rc.read_to(e, T0, d.rn, pc);
+            match d.offset {
+                HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
+                HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
+            }
+            if d.up { e.add_reg_32(T0, T0, T1); } else { e.sub_reg_32(T0, T0, T1); }
+            rc.write_from(e, d.rn, T0);
+        }
+    };
+
+    if read_irq_exit && d.load {
+        apply_wb(e, rc);
+        let slow_to_irq = e.b_placeholder();
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        apply_wb(e, rc);
+        let bypass = e.b_placeholder();
+        e.patch_b(slow_to_irq);
+        Some(bypass)
+    } else {
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        apply_wb(e, rc);
+        None
+    }
+}
+
+fn emit_data_proc(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    ft: &mut FlagTracker,
+    op: DataProcImm,
+    pc: u32,
+    live_after: u8,
+) {
     let want_carry = op.needs_shifter_carry();
+    let sets_arith = op.flags == FlagMode::Arithmetic;
+
+    // Fast path for small immediate ADD/SUB/CMP/CMN directly on cached host reg.
+    if let Operand2::Immediate { value, .. } = op.operand {
+        if value < 4096 && matches!(op.opcode, 0x2 | 0x4 | 0xA | 0xB) && !(op.align_rn && op.rn == 15) {
+            if op.flags.writes_anything() && (ft.dirty & (FL_C | FL_V)) != 0 && !sets_arith {
+                ft.flush(e);
+            }
+            let rn_r = rc.read_direct(e, op.rn, pc, T0);
+            let dst = if op.discards_result() {
+                Reg::SpZr
+            } else {
+                rc.host_of(op.rd).unwrap_or(T0)
+            };
+            match (op.opcode, sets_arith) {
+                (0x2 | 0xA, true) => e.subs_imm_32(dst, rn_r, value),
+                (0x2, false) => e.sub_imm_32(dst, rn_r, value),
+                (0x4 | 0xB, true) => e.adds_imm_32(dst, rn_r, value),
+                (0x4, false) => e.add_imm_32(dst, rn_r, value),
+                _ => unreachable!(),
+            }
+            if !op.discards_result() {
+                rc.write_from(e, op.rd, dst);
+                if op.rd == 15 {
+                    store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
+                }
+            }
+            if sets_arith {
+                ft.record_write(FL_NZCV, live_after);
+            }
+            return;
+        }
+        // Fast path for MOV rd, #imm / MVN rd, #imm directly into cached host reg.
+        if matches!(op.opcode, 0xD | 0xF) && !op.flags.writes_anything() && op.rd != 15 {
+            let imm_val = if op.opcode == 0xD { value } else { !value };
+            let dst = rc.host_of(op.rd).unwrap_or(T0);
+            e.mov_imm32(dst, imm_val);
+            rc.write_from(e, op.rd, dst);
+            return;
+        }
+    }
+
+    // Flush C if RRX reads CPSR.C while dirty in PSTATE, or before reg-shift (clobbers PSTATE).
+    let is_reg_shift = matches!(op.operand, Operand2::Register { shift: Shift::Reg { .. }, .. });
+    if (is_reg_shift || matches!(op.operand, Operand2::Register { shift: Shift::Rrx, .. }))
+        && (ft.dirty != 0 || matches!(op.opcode, 0x5 | 0x6 | 0x7))
+    {
+        ft.flush(e);
+    }
+    // Flush C/V if a non-arithmetic flag write is about to clobber PSTATE C/V.
+    if op.flags.writes_anything() && !sets_arith && (ft.dirty & (FL_C | FL_V)) != 0 {
+        ft.flush(e);
+    }
+
     let const_carry: Option<bool>;
-    match op.operand {
+    let op2_r = match op.operand {
         Operand2::Immediate { value, carry } => {
             e.mov_imm32(T1, value);
             const_carry = carry;
+            T1
+        }
+        Operand2::Register { rm, shift: Shift::Reg { op: sop, rs } } => {
+            let rm_r = rc.read_direct(e, rm, pc, T2);
+            let rs_r = rc.read_direct(e, rs, pc, T4);
+            emit_reg_shift(e, T1, rm_r, rs_r, sop, want_carry.then_some(T5));
+            const_carry = None;
+            T1
         }
         Operand2::Register { rm, shift } => {
-            load_gpr(e, T2, rm, pc);
-            emit_shift(e, T1, T2, shift, want_carry.then_some(T5));
+            let rm_r = rc.read_direct(e, rm, pc, T2);
             const_carry = None;
+            if matches!(shift, Shift::Pass) && !want_carry {
+                rm_r
+            } else {
+                emit_shift(e, T1, rm_r, shift, want_carry.then_some(T5));
+                T1
+            }
         }
+    };
+
+    // Ensure C is loaded into PSTATE for ADC/SBC/RSC (after any reg-shift clobber).
+    if matches!(op.opcode, 0x5 | 0x6 | 0x7) && (is_reg_shift || (ft.valid & FL_C) == 0) {
+        if !is_reg_shift {
+            ft.flush(e);
+        }
+        e.msr_nzcv(CPSR);
+        ft.valid = FL_NZCV;
     }
 
-    // Load Rn unless opcode ignores it (MOV/MVN).
-    if !matches!(op.opcode, 0xD | 0xF) {
-        load_gpr(e, T0, op.rn, pc);
-        if op.align_rn && op.rn == 15 {
-            e.mov_imm32(T2, !3u32);
-            e.and_reg_32(T0, T0, T2);
-        }
-    }
+    let rn_r = if matches!(op.opcode, 0xD | 0xF) {
+        T0
+    } else if op.align_rn && op.rn == 15 {
+        e.mov_imm32(T0, pc & !3u32);
+        T0
+    } else {
+        rc.read_direct(e, op.rn, pc, T0)
+    };
 
-    let sets_arith = op.flags == FlagMode::Arithmetic;
-    let res = T0;
-    match op.opcode {
+    let dst = if op.discards_result() {
+        Reg::SpZr
+    } else {
+        rc.host_of(op.rd).unwrap_or(T0)
+    };
+    let res = match op.opcode {
         0x0 | 0x8 => {
             if op.flags.writes_anything() {
-                e.ands_reg_32(res, T0, T1);
+                e.ands_reg_32(dst, rn_r, op2_r);
             } else {
-                e.and_reg_32(res, T0, T1);
+                e.and_reg_32(dst, rn_r, op2_r);
             }
+            dst
         }
         0x1 | 0x9 => {
-            e.eor_reg_32(res, T0, T1);
+            let out = if op.discards_result() { T0 } else { dst };
+            e.eor_reg_32(out, rn_r, op2_r);
             if op.flags.writes_anything() {
-                e.cmp_imm_32(res, 0);
+                e.cmp_imm_32(out, 0);
             }
+            out
         }
         0x2 | 0xA => {
             if sets_arith {
-                e.subs_reg_32(res, T0, T1);
+                e.subs_reg_32(dst, rn_r, op2_r);
             } else {
-                e.sub_reg_32(res, T0, T1);
+                e.sub_reg_32(dst, rn_r, op2_r);
             }
+            dst
         }
         0x3 => {
             if sets_arith {
-                e.subs_reg_32(res, T1, T0);
+                e.subs_reg_32(dst, op2_r, rn_r);
             } else {
-                e.sub_reg_32(res, T1, T0);
+                e.sub_reg_32(dst, op2_r, rn_r);
             }
+            dst
         }
         0x4 | 0xB => {
             if sets_arith {
-                e.adds_reg_32(res, T0, T1);
+                e.adds_reg_32(dst, rn_r, op2_r);
             } else {
-                e.add_reg_32(res, T0, T1);
+                e.add_reg_32(dst, rn_r, op2_r);
             }
+            dst
         }
         0x5 => {
-            e.msr_nzcv(CPSR);
             if sets_arith {
-                e.adcs_reg_32(res, T0, T1);
+                e.adcs_reg_32(dst, rn_r, op2_r);
             } else {
-                e.adc_reg_32(res, T0, T1);
+                e.adc_reg_32(dst, rn_r, op2_r);
             }
+            dst
         }
         0x6 => {
-            e.msr_nzcv(CPSR);
             if sets_arith {
-                e.sbcs_reg_32(res, T0, T1);
+                e.sbcs_reg_32(dst, rn_r, op2_r);
             } else {
-                e.sbc_reg_32(res, T0, T1);
+                e.sbc_reg_32(dst, rn_r, op2_r);
             }
+            dst
         }
         0x7 => {
-            e.msr_nzcv(CPSR);
             if sets_arith {
-                e.sbcs_reg_32(res, T1, T0);
+                e.sbcs_reg_32(dst, op2_r, rn_r);
             } else {
-                e.sbc_reg_32(res, T1, T0);
+                e.sbc_reg_32(dst, op2_r, rn_r);
             }
+            dst
         }
         0xC => {
-            e.orr_reg_32(res, T0, T1);
+            let out = if op.discards_result() { T0 } else { dst };
+            e.orr_reg_32(out, rn_r, op2_r);
             if op.flags.writes_anything() {
-                e.cmp_imm_32(res, 0);
+                e.cmp_imm_32(out, 0);
             }
+            out
         }
         0xD => {
-            e.mov_rr_32(res, T1);
-            if op.flags.writes_anything() {
-                e.cmp_imm_32(res, 0);
+            let out = if op.discards_result() { T0 } else { dst };
+            if out != op2_r {
+                e.mov_rr_32(out, op2_r);
             }
+            if op.flags.writes_anything() {
+                e.cmp_imm_32(out, 0);
+            }
+            out
         }
         0xE => {
-            e.bic_reg_32(res, T0, T1);
+            let out = if op.discards_result() { T0 } else { dst };
+            e.bic_reg_32(out, rn_r, op2_r);
             if op.flags.writes_anything() {
-                e.cmp_imm_32(res, 0);
+                e.cmp_imm_32(out, 0);
             }
+            out
         }
         0xF => {
-            e.mvn_32(res, T1);
+            let out = if op.discards_result() { T0 } else { dst };
+            e.mvn_32(out, op2_r);
             if op.flags.writes_anything() {
-                e.cmp_imm_32(res, 0);
+                e.cmp_imm_32(out, 0);
             }
+            out
         }
         other => unreachable!("unsupported DP opcode {other}"),
-    }
+    };
 
-    match op.flags {
-        FlagMode::None => {}
-        FlagMode::Arithmetic => update_nzcv_from_pstate(e, 0xF000_0000),
-        FlagMode::NzOnly => update_nzcv_from_pstate(e, 0xC000_0000),
-        FlagMode::Logical => {
-            update_nzcv_from_pstate(e, 0xC000_0000);
-            match const_carry {
-                Some(c) => {
-                    e.mov_imm32(T3, if c { 1 } else { 0 });
-                    e.bfi_32(CPSR, T3, 29, 1);
-                }
-                None => match op.operand {
-                    Operand2::Immediate { .. } => {}
-                    Operand2::Register { shift, .. } if shift.carry_bit().is_some() => {
-                        e.bfi_32(CPSR, T5, 29, 1);
+    if matches!(op.opcode, 0x5 | 0x6 | 0x7) && !sets_arith {
+        // Non-flag-setting ADC/SBC/RSC does not disturb PSTATE.
+    } else {
+        match op.flags {
+            FlagMode::None => {}
+            FlagMode::Arithmetic => ft.record_write(FL_NZCV, live_after),
+            FlagMode::NzOnly => ft.record_write(FL_NZ, live_after),
+            FlagMode::Logical => {
+                ft.record_write(FL_NZ, live_after);
+                if (live_after & FL_C) != 0 {
+                    match const_carry {
+                        Some(c) => {
+                            e.mov_imm32(T3, if c { 1 } else { 0 });
+                            e.bfi_32(CPSR, T3, 29, 1);
+                        }
+                        None => match op.operand {
+                            Operand2::Immediate { .. } => {}
+                            Operand2::Register { shift: Shift::Reg { .. }, .. } => {
+                                e.bfi_32(CPSR, T5, 29, 1);
+                            }
+                            Operand2::Register { shift, .. } if shift.carry_bit().is_some() => {
+                                e.bfi_32(CPSR, T5, 29, 1);
+                            }
+                            Operand2::Register { .. } => {}
+                        },
                     }
-                    Operand2::Register { .. } => {}
-                },
+                }
             }
         }
     }
 
     if !op.discards_result() {
+        rc.write_from(e, op.rd, res);
         if op.rd == 15 {
-            store_gpr(e, 15, res);
             store_imm32(e, CTX, CTX_PC_MODIFIED as u32, 1);
-        } else {
-            store_gpr(e, op.rd, res);
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Memory Transfers (with Inline 4 MiB Main RAM Fastmem!)
+// Memory Transfers (Inline DTCM / Main RAM / ARM7 & Shared WRAM / ITCM Fastmem)
 // ---------------------------------------------------------------------------
 
-fn emit_addr_offset(e: &mut A64Emitter, off: TransferOffset, dst: Reg) {
+#[derive(Clone, Copy)]
+enum MemAccess {
+    Byte,
+    Half,
+    SignedByte,
+    SignedHalf,
+    Word,
+}
+
+impl MemAccess {
+    fn align_mask(self) -> u32 {
+        match self {
+            Self::Byte | Self::SignedByte => 0,
+            Self::Half | Self::SignedHalf => 1,
+            Self::Word => 3,
+        }
+    }
+
+    fn emit_fast_op(self, e: &mut A64Emitter, base: Reg, off: Reg, load: bool) {
+        if load {
+            match self {
+                Self::Byte => e.ldrb_reg(Reg::R0, base, off),
+                Self::Half => e.ldrh_reg(Reg::R0, base, off),
+                Self::SignedByte => e.ldrsb_reg_32(Reg::R0, base, off),
+                Self::SignedHalf => e.ldrsh_reg_32(Reg::R0, base, off),
+                Self::Word => e.ldr_reg_32(Reg::R0, base, off),
+            }
+        } else {
+            match self {
+                Self::Byte | Self::SignedByte => e.strb_reg(Reg::R2, base, off),
+                Self::Half | Self::SignedHalf => e.strh_reg(Reg::R2, base, off),
+                Self::Word => e.str_reg_32(Reg::R2, base, off),
+            }
+        }
+    }
+}
+
+fn emit_code_page_guard_fixed(
+    e: &mut A64Emitter,
+    off_reg: Reg,
+    page_base: u32,
+    slow_sites: &mut Vec<usize>,
+) {
+    e.lsr_imm_32(T4, off_reg, CODE_PAGE_BITS);
+    if page_base != 0 {
+        if page_base < 4096 {
+            e.add_imm_32(T4, T4, page_base);
+        } else {
+            e.mov_imm32(T5, page_base);
+            e.add_reg_32(T4, T4, T5);
+        }
+    }
+    e.ldrb_reg(T4, CODE_PAGES, T4);
+    slow_sites.push(e.cbnz_32_placeholder(T4));
+}
+
+fn emit_code_page_guard_dynamic(
+    e: &mut A64Emitter,
+    off_reg: Reg,
+    slow_sites: &mut Vec<usize>,
+) {
+    e.lsr_imm_32(T4, off_reg, CODE_PAGE_BITS);
+    e.ldr_uoff_32(T5, CTX, CTX_SHARED_WRAM_PAGE_BASE as u32);
+    e.add_reg_32(T4, T4, T5);
+    e.ldrb_reg(T4, CODE_PAGES, T4);
+    slow_sites.push(e.cbnz_32_placeholder(T4));
+}
+
+/// Emit inline fastmem checks (DTCM-first on ARM9 -> Main RAM -> WRAM -> ITCM).
+/// Expects effective address in `eff` (T0 or T2) and store value in `R2` if `!load`.
+/// Returns `(fast_done_sites, slow_sites)` to patch around the slow thunk path.
+fn emit_single_fastmem(
+    e: &mut A64Emitter,
+    eff: Reg,
+    access: MemAccess,
+    load: bool,
+    cfg: EmitCfg,
+) -> (Vec<usize>, Vec<usize>) {
+    let align_mask = access.align_mask();
+    let mut fast_done = Vec::with_capacity(5);
+    let mut slow = Vec::with_capacity(5);
+
+    // 1. ARM9 DTCM first (NitroSDK stack lives here; non-executable -> zero code-page check!).
+    if cfg.armv5 {
+        let no_dtcm = e.cbz_64_placeholder(FAST_AUX);
+        e.ldr_uoff_32(T3, CTX, CTX_DTCM_BASE as u32);
+        e.sub_reg_32(T3, eff, T3);
+        e.ldr_uoff_32(T4, CTX, CTX_DTCM_SIZE as u32);
+        e.cmp_reg_32(T3, T4);
+        let not_dtcm = e.b_cond_placeholder(Cond::Cs);
+        if align_mask != 0 {
+            e.tst_mask_32(eff, align_mask, T4);
+            slow.push(e.b_cond_placeholder(Cond::Ne));
+        }
+        e.and_mask_32(T3, T3, 0x3FFF, T4);
+        access.emit_fast_op(e, FAST_AUX, T3, load);
+        fast_done.push(e.b_placeholder());
+        e.patch_cb(no_dtcm);
+        e.patch_b_cond(not_dtcm);
+    }
+
+    // 2. Main RAM (`0x02xx_xxxx`, masked to 4 MiB mirror).
+    let no_main = e.cbz_64_placeholder(MAIN_RAM);
+    e.lsr_imm_32(T3, eff, 24);
+    e.cmp_imm_32(T3, 0x02);
+    let not_main = e.b_cond_placeholder(Cond::Ne);
+    if align_mask != 0 {
+        e.tst_mask_32(eff, align_mask, T4);
+        slow.push(e.b_cond_placeholder(Cond::Ne));
+    }
+    e.and_mask_32(T3, eff, 0x003F_FFFF, T4);
+    if !load {
+        emit_code_page_guard_fixed(e, T3, 0, &mut slow);
+    }
+    access.emit_fast_op(e, MAIN_RAM, T3, load);
+    fast_done.push(e.b_placeholder());
+    e.patch_cb(no_main);
+    e.patch_b_cond(not_main);
+
+    // 3. `0x03xx_xxxx`: ARM7 WRAM (`0x0380_0000`) & Shared WRAM window (`WRAMCNT`-resolved).
+    e.lsr_imm_32(T3, eff, 24);
+    e.cmp_imm_32(T3, 0x03);
+    let not_wram = e.b_cond_placeholder(Cond::Ne);
+    if align_mask != 0 {
+        e.tst_mask_32(eff, align_mask, T4);
+        slow.push(e.b_cond_placeholder(Cond::Ne));
+    }
+    if !cfg.armv5 {
+        e.tst_mask_32(eff, 0x0080_0000, T4);
+        let is_shared = e.b_cond_placeholder(Cond::Eq);
+        e.and_mask_32(T3, eff, 0xFFFF, T4);
+        if !load {
+            emit_code_page_guard_fixed(e, T3, (CODE_PAGES_MAIN + CODE_PAGES_ITCM) as u32, &mut slow);
+        }
+        access.emit_fast_op(e, FAST_AUX, T3, load);
+        fast_done.push(e.b_placeholder());
+        e.patch_b_cond(is_shared);
+    }
+    e.ldr_uoff_64(IP0, CTX, CTX_SHARED_WRAM_WIN as u32);
+    slow.push(e.cbz_64_placeholder(IP0));
+    e.ldr_uoff_32(T4, CTX, CTX_SHARED_WRAM_MASK as u32);
+    e.and_reg_32(T3, eff, T4);
+    if !load {
+        emit_code_page_guard_dynamic(e, T3, &mut slow);
+    }
+    access.emit_fast_op(e, IP0, T3, load);
+    fast_done.push(e.b_placeholder());
+    e.patch_b_cond(not_wram);
+
+    // 4. ARM9 ITCM (code/literal pools & data writes with code-page guard).
+    if cfg.armv5 {
+        e.ldr_uoff_64(IP0, CTX, CTX_ITCM as u32);
+        slow.push(e.cbz_64_placeholder(IP0));
+        e.ldr_uoff_32(T3, CTX, CTX_ITCM_BASE as u32);
+        e.sub_reg_32(T3, eff, T3);
+        e.ldr_uoff_32(T4, CTX, CTX_ITCM_SIZE as u32);
+        e.cmp_reg_32(T3, T4);
+        slow.push(e.b_cond_placeholder(Cond::Cs));
+        if align_mask != 0 {
+            e.tst_mask_32(eff, align_mask, T4);
+            slow.push(e.b_cond_placeholder(Cond::Ne));
+        }
+        e.and_mask_32(T3, T3, 0x7FFF, T4);
+        if !load {
+            emit_code_page_guard_fixed(e, T3, CODE_PAGES_MAIN as u32, &mut slow);
+        }
+        access.emit_fast_op(e, IP0, T3, load);
+        fast_done.push(e.b_placeholder());
+    } else {
+        slow.push(e.b_placeholder());
+    }
+
+    (fast_done, slow)
+}
+
+fn emit_addr_offset(e: &mut A64Emitter, rc: &mut RegCache, off: TransferOffset, dst: Reg, pc: u32) {
     match off {
         TransferOffset::Imm(imm) => e.mov_imm32(dst, imm),
         TransferOffset::Reg { rm, shift } => {
-            e.ldr_uoff_32(T2, GPR_BASE, rm * 4);
-            emit_shift(e, dst, T2, shift, None);
+            let src = rc.read_direct(e, rm, pc, T2);
+            if matches!(shift, Shift::Pass) {
+                e.mov_rr_32(dst, src);
+            } else {
+                emit_shift(e, dst, src, shift, None);
+            }
         }
     }
 }
 
-fn emit_transfer(e: &mut A64Emitter, t: SingleTransfer, pc: u32, cfg: EmitCfg) {
-    load_gpr(e, T0, t.rn, pc);
+fn emit_transfer(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    t: SingleTransfer,
+    pc: u32,
+    cfg: EmitCfg,
+    read_irq_exit: bool,
+) -> Option<usize> {
+    rc.read_to(e, T0, t.rn, pc);
     if t.align_base && t.rn == 15 {
-        e.mov_imm32(T2, !3u32);
-        e.and_reg_32(T0, T0, T2);
+        e.and_mask_32(T0, T0, !3u32, T2);
     }
-    emit_addr_offset(e, t.offset, T1);
+    emit_addr_offset(e, rc, t.offset, T1, pc);
     if t.up {
-        e.add_reg_32(T2, T0, T1); // post/effective
+        e.add_reg_32(T2, T0, T1);
     } else {
         e.sub_reg_32(T2, T0, T1);
     }
     let eff = if t.pre { T2 } else { T0 };
 
     if t.writes_base() && t.load {
-        store_gpr(e, t.rn, T2);
+        rc.write_from(e, t.rn, T2);
+    }
+    if !t.load {
+        if t.rd == 15 {
+            // ARM `STR pc` stores `addr + 12` (`pc + 4`).
+            e.mov_imm32(Reg::R2, pc.wrapping_add(4));
+        } else {
+            rc.read_to(e, Reg::R2, t.rd, pc);
+        }
     }
 
-    // Inline Main RAM fastmem (`0x02xx_xxxx` masked to 4 MiB; stores check code_block_pages).
-    let no_fast = e.cbz_64_placeholder(MAIN_RAM);
-    e.lsr_imm_32(T3, eff, 24);
-    e.cmp_imm_32(T3, 0x02);
-    let not_main = e.b_cond_placeholder(Cond::Ne);
+    let access = if t.byte { MemAccess::Byte } else { MemAccess::Word };
+    let (fast_done, slow) = emit_single_fastmem(e, eff, access, t.load, cfg);
 
-    let unaligned_site = if !t.byte {
-        e.mov_imm32(T3, 3);
-        e.tst_reg_32(eff, T3);
-        Some(e.b_cond_placeholder(Cond::Ne))
-    } else {
-        None
-    };
+    patch_sites(e, slow);
 
-    e.mov_imm32(T3, 0x003F_FFFF);
-    e.and_reg_32(T3, eff, T3);
-
-    let code_page_site = if !t.load {
-        e.lsr_imm_32(T4, T3, 12);
-        e.ldrb_reg(T4, CODE_PAGES, T4);
-        Some(e.cbnz_32_placeholder(T4))
-    } else {
-        None
-    };
-
+    e.mov_rr_32(Reg::R1, eff);
     if t.load {
         if t.byte {
-            e.ldrb_reg(Reg::R0, MAIN_RAM, T3);
+            emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadByte), false);
         } else {
-            e.ldr_reg_32(Reg::R0, MAIN_RAM, T3);
+            emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWord), true);
         }
     } else {
-        load_gpr(e, Reg::R2, t.rd, pc);
-        if t.byte {
-            e.strb_reg(Reg::R2, MAIN_RAM, T3);
-        } else {
-            e.str_reg_32(Reg::R2, MAIN_RAM, T3);
-        }
-    }
-    let fast_done = e.b_placeholder();
-
-    // Slow path: call exact bus thunk.
-    e.patch_cb(no_fast);
-    e.patch_b_cond(not_main);
-    if let Some(s) = unaligned_site {
-        e.patch_b_cond(s);
-    }
-    if let Some(s) = code_page_site {
-        e.patch_cb(s);
-    }
-
-    if t.load {
-        e.mov_rr_32(Reg::R1, eff);
-        if t.byte {
-            emit_thunk_call(e, cfg.thunk(thunks::Access::ReadByte), false);
-        } else {
-            emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWord), true);
-        }
-    } else {
-        e.mov_rr_32(Reg::R1, eff);
-        load_gpr(e, Reg::R2, t.rd, pc);
-        let access = if t.byte {
+        let th = if t.byte {
             thunks::Access::WriteByte
         } else {
             thunks::Access::WriteWord
         };
-        emit_thunk_call(e, cfg.thunk(access), true);
+        emit_thunk_call(e, rc, cfg.thunk(th), true);
     }
 
-    e.patch_b(fast_done);
-
-    if t.load {
+    let mut bypass_irq = None;
+    if read_irq_exit && t.load && !t.byte {
         if t.rd == 15 {
             emit_pc_write_load(e, Reg::R0, cfg);
         } else {
-            store_gpr(e, t.rd, Reg::R0);
+            rc.write_from(e, t.rd, Reg::R0);
         }
-    } else if t.writes_base() {
-        // Recompute writeback base after thunk (volatile regs were clobbered).
-        load_gpr(e, T0, t.rn, pc);
-        emit_addr_offset(e, t.offset, T1);
-        if t.up {
-            e.add_reg_32(T0, T0, T1);
+        let slow_to_irq = e.b_placeholder();
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        if t.rd == 15 {
+            emit_pc_write_load(e, Reg::R0, cfg);
         } else {
-            e.sub_reg_32(T0, T0, T1);
+            rc.write_from(e, t.rd, Reg::R0);
         }
-        store_gpr(e, t.rn, T0);
+        bypass_irq = Some(e.b_placeholder());
+        e.patch_b(slow_to_irq);
+    } else {
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        if t.load {
+            if t.rd == 15 {
+                emit_pc_write_load(e, Reg::R0, cfg);
+            } else {
+                rc.write_from(e, t.rd, Reg::R0);
+            }
+        } else if t.writes_base() {
+            rc.read_to(e, T0, t.rn, pc);
+            emit_addr_offset(e, rc, t.offset, T1, pc);
+            if t.up {
+                e.add_reg_32(T0, T0, T1);
+            } else {
+                e.sub_reg_32(T0, T0, T1);
+            }
+            rc.write_from(e, t.rn, T0);
+        }
+    }
+    bypass_irq
+}
+
+fn patch_sites(e: &mut A64Emitter, sites: Vec<usize>) {
+    for s in sites {
+        let w = u32::from_le_bytes([
+            e.as_slice()[s],
+            e.as_slice()[s + 1],
+            e.as_slice()[s + 2],
+            e.as_slice()[s + 3],
+        ]);
+        if (w & 0xFC00_0000) == 0x1400_0000 {
+            e.patch_b(s);
+        } else if (w & 0xFF00_0000) == 0x5400_0000 {
+            e.patch_b_cond(s);
+        } else {
+            e.patch_cb(s);
+        }
     }
 }
 
-fn emit_half(e: &mut A64Emitter, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
-    load_gpr(e, T0, t.rn, pc);
+fn emit_half(e: &mut A64Emitter, rc: &mut RegCache, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
+    rc.read_to(e, T0, t.rn, pc);
     match t.offset {
         HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
-        HalfOffset::Reg(rm) => e.ldr_uoff_32(T1, GPR_BASE, rm * 4),
+        HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
     }
     if t.up {
         e.add_reg_32(T2, T0, T1);
@@ -967,110 +2192,322 @@ fn emit_half(e: &mut A64Emitter, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
     let eff = if t.pre { T2 } else { T0 };
 
     if t.writes_base() && t.load {
-        store_gpr(e, t.rn, T2);
+        rc.write_from(e, t.rn, T2);
+    }
+    if !t.load {
+        rc.read_to(e, Reg::R2, t.rd, pc);
     }
 
-    // Inline Main RAM fastmem for aligned halfword / byte accesses.
-    let no_fast = e.cbz_64_placeholder(MAIN_RAM);
-    e.lsr_imm_32(T3, eff, 24);
-    e.cmp_imm_32(T3, 0x02);
-    let not_main = e.b_cond_placeholder(Cond::Ne);
-
-    let unaligned_site = if t.kind != HalfKind::SignedByte {
-        e.mov_imm32(T3, 1);
-        e.tst_reg_32(eff, T3);
-        Some(e.b_cond_placeholder(Cond::Ne))
-    } else {
-        None
+    let access = match t.kind {
+        HalfKind::Half => MemAccess::Half,
+        HalfKind::SignedByte => MemAccess::SignedByte,
+        HalfKind::SignedHalf => MemAccess::SignedHalf,
     };
+    let (fast_done, slow) = emit_single_fastmem(e, eff, access, t.load, cfg);
 
-    e.mov_imm32(T3, 0x003F_FFFF);
-    e.and_reg_32(T3, eff, T3);
+    patch_sites(e, slow);
 
-    let code_page_site = if !t.load {
-        e.lsr_imm_32(T4, T3, 12);
-        e.ldrb_reg(T4, CODE_PAGES, T4);
-        Some(e.cbnz_32_placeholder(T4))
-    } else {
-        None
-    };
-
+    e.mov_rr_32(Reg::R1, eff);
     if t.load {
         match t.kind {
-            HalfKind::Half => e.ldrh_reg(Reg::R0, MAIN_RAM, T3),
+            HalfKind::Half => emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadHalfword), false),
             HalfKind::SignedByte => {
-                e.ldrb_reg(Reg::R0, MAIN_RAM, T3);
+                emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadByte), false);
                 e.sxtb_32(Reg::R0, Reg::R0);
             }
             HalfKind::SignedHalf => {
-                e.ldrh_reg(Reg::R0, MAIN_RAM, T3);
-                e.sxth_32(Reg::R0, Reg::R0);
-            }
-        }
-    } else {
-        load_gpr(e, Reg::R2, t.rd, pc);
-        e.strh_reg(Reg::R2, MAIN_RAM, T3);
-    }
-    let fast_done = e.b_placeholder();
-
-    e.patch_cb(no_fast);
-    e.patch_b_cond(not_main);
-    if let Some(s) = unaligned_site {
-        e.patch_b_cond(s);
-    }
-    if let Some(s) = code_page_site {
-        e.patch_cb(s);
-    }
-
-    if t.load {
-        e.mov_rr_32(Reg::R1, eff);
-        match t.kind {
-            HalfKind::Half => emit_thunk_call(e, cfg.thunk(thunks::Access::ReadHalfword), false),
-            HalfKind::SignedByte => {
-                emit_thunk_call(e, cfg.thunk(thunks::Access::ReadByte), false);
-                e.sxtb_32(Reg::R0, Reg::R0);
-            }
-            HalfKind::SignedHalf => {
-                // ARM7/ARM9: odd-address LDRSH sign-extends the single byte at `eff`.
-                e.mov_imm32(T3, 1);
-                e.tst_reg_32(eff, T3);
+                e.tst_mask_32(eff, 1, T3);
                 let is_odd = e.b_cond_placeholder(Cond::Ne);
-                emit_thunk_call(e, cfg.thunk(thunks::Access::ReadHalfword), false);
+                emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadHalfword), false);
                 e.sxth_32(Reg::R0, Reg::R0);
                 let sh_done = e.b_placeholder();
                 e.patch_b_cond(is_odd);
                 e.mov_rr_32(Reg::R1, eff);
-                emit_thunk_call(e, cfg.thunk(thunks::Access::ReadByte), false);
+                emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadByte), false);
                 e.sxtb_32(Reg::R0, Reg::R0);
                 e.patch_b(sh_done);
             }
         }
     } else {
-        e.mov_rr_32(Reg::R1, eff);
-        load_gpr(e, Reg::R2, t.rd, pc);
-        emit_thunk_call(e, cfg.thunk(thunks::Access::WriteHalfword), true);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::WriteHalfword), true);
     }
 
-    e.patch_b(fast_done);
+    for s in fast_done {
+        e.patch_b(s);
+    }
 
     if t.load {
-        store_gpr(e, t.rd, Reg::R0);
+        rc.write_from(e, t.rd, Reg::R0);
     } else if t.writes_base() {
-        load_gpr(e, T0, t.rn, pc);
+        rc.read_to(e, T0, t.rn, pc);
         match t.offset {
             HalfOffset::Imm(imm) => e.mov_imm32(T1, imm),
-            HalfOffset::Reg(rm) => e.ldr_uoff_32(T1, GPR_BASE, rm * 4),
+            HalfOffset::Reg(rm) => rc.read_to(e, T1, rm, pc),
         }
         if t.up {
             e.add_reg_32(T0, T0, T1);
         } else {
             e.sub_reg_32(T0, T0, T1);
         }
-        store_gpr(e, t.rn, T0);
+        rc.write_from(e, t.rn, T0);
     }
 }
 
-fn emit_block_transfer(e: &mut A64Emitter, b: BlockTransfer, pc: u32, cfg: EmitCfg) {
+/// Emit `LDP`/`STP` burst sequence over `list` using host base pointer `ptr_reg`,
+/// reading/writing directly through `RegCache` when slots are allocated.
+fn emit_ldp_stp_regs(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    ptr_reg: Reg,
+    list: u16,
+    load: bool,
+    pc: u32,
+    rn: u32,
+    stores_written_back_base: bool,
+    wb_reg: Reg,
+) {
+    let mut regs = [0u32; 16];
+    let mut n = 0usize;
+    for r in 0..16u32 {
+        if (list & (1 << r)) != 0 {
+            regs[n] = r;
+            n += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i + 1 < n {
+        let ra = regs[i];
+        let rb = regs[i + 1];
+        let off = (i * 4) as i32;
+        if load {
+            let ha = rc.host_of(ra);
+            let hb = if rb == 15 { None } else { rc.host_of(rb) };
+            let dst_a = ha.unwrap_or(T3);
+            let dst_b = if rb == 15 { Reg::R0 } else { hb.unwrap_or(T4) };
+            e.ldp_32_off(dst_a, dst_b, ptr_reg, off);
+            if ha.is_some() {
+                rc.mark_dirty_mask(1u16 << ra);
+            }
+            if hb.is_some() {
+                rc.mark_dirty_mask(1u16 << rb);
+            }
+            if ha.is_none() && hb.is_none() && rb != 15 && rb == ra + 1 {
+                e.stp_32_off(dst_a, dst_b, GPR_BASE, (ra * 4) as i32);
+            } else {
+                if ha.is_none() {
+                    e.str_uoff_32(dst_a, GPR_BASE, ra * 4);
+                }
+                if rb != 15 && hb.is_none() {
+                    e.str_uoff_32(dst_b, GPR_BASE, rb * 4);
+                }
+            }
+        } else {
+            let src_a = if ra == 15 {
+                e.mov_imm32(T3, pc.wrapping_add(4));
+                T3
+            } else if ra == rn && stores_written_back_base && i > 0 {
+                wb_reg
+            } else {
+                rc.read_direct(e, ra, pc, T3)
+            };
+            let src_b = if rb == 15 {
+                e.mov_imm32(T4, pc.wrapping_add(4));
+                T4
+            } else if rb == rn && stores_written_back_base {
+                wb_reg
+            } else {
+                rc.read_direct(e, rb, pc, T4)
+            };
+            e.stp_32_off(src_a, src_b, ptr_reg, off);
+        }
+        i += 2;
+    }
+    if i < n {
+        let r = regs[i];
+        let off = (i * 4) as u32;
+        if load {
+            let h = if r == 15 { None } else { rc.host_of(r) };
+            let dst = if r == 15 { Reg::R0 } else { h.unwrap_or(T3) };
+            e.ldr_uoff_32(dst, ptr_reg, off);
+            if r != 15 {
+                if h.is_some() {
+                    rc.mark_dirty_mask(1u16 << r);
+                } else {
+                    e.str_uoff_32(dst, GPR_BASE, r * 4);
+                }
+            }
+        } else {
+            let src = if r == 15 {
+                e.mov_imm32(T3, pc.wrapping_add(4));
+                T3
+            } else if r == rn && stores_written_back_base && i > 0 {
+                wb_reg
+            } else {
+                rc.read_direct(e, r, pc, T3)
+            };
+            e.str_uoff_32(src, ptr_reg, off);
+        }
+    }
+}
+
+fn emit_block_code_page_guard(
+    e: &mut A64Emitter,
+    off_reg: Reg,
+    span: u32,
+    page_base: u32,
+    dynamic_page_base: bool,
+    slow_sites: &mut Vec<usize>,
+) {
+    e.lsr_imm_32(T3, off_reg, CODE_PAGE_BITS);
+    if dynamic_page_base {
+        e.ldr_uoff_32(T4, CTX, CTX_SHARED_WRAM_PAGE_BASE as u32);
+        e.add_reg_32(T3, T3, T4);
+    } else if page_base != 0 {
+        if page_base < 4096 {
+            e.add_imm_32(T3, T3, page_base);
+        } else {
+            e.mov_imm32(T4, page_base);
+            e.add_reg_32(T3, T3, T4);
+        }
+    }
+    e.ldrb_reg(T3, CODE_PAGES, T3);
+    slow_sites.push(e.cbnz_32_placeholder(T3));
+    if span > 4 {
+        e.add_imm_32(T3, off_reg, span - 4);
+        e.lsr_imm_32(T3, T3, CODE_PAGE_BITS);
+        if dynamic_page_base {
+            e.ldr_uoff_32(T4, CTX, CTX_SHARED_WRAM_PAGE_BASE as u32);
+            e.add_reg_32(T3, T3, T4);
+        } else if page_base != 0 {
+            if page_base < 4096 {
+                e.add_imm_32(T3, T3, page_base);
+            } else {
+                e.mov_imm32(T4, page_base);
+                e.add_reg_32(T3, T3, T4);
+            }
+        }
+        e.ldrb_reg(T3, CODE_PAGES, T3);
+        slow_sites.push(e.cbnz_32_placeholder(T3));
+    }
+}
+
+fn emit_block_fastmem(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    start_addr: Reg,
+    span: u32,
+    list: u16,
+    load: bool,
+    pc: u32,
+    rn: u32,
+    stores_written_back_base: bool,
+    wb_reg: Reg,
+    cfg: EmitCfg,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut fast_done = Vec::with_capacity(4);
+    let mut slow = Vec::with_capacity(8);
+
+    e.tst_mask_32(start_addr, 3, T2);
+    slow.push(e.b_cond_placeholder(Cond::Ne));
+
+    // 1. ARM9 DTCM (non-executable -> zero code-page check!).
+    if cfg.armv5 {
+        let no_dtcm = e.cbz_64_placeholder(FAST_AUX);
+        e.ldr_uoff_32(T2, CTX, CTX_DTCM_BASE as u32);
+        e.sub_reg_32(T2, start_addr, T2);
+        e.ldr_uoff_32(T4, CTX, CTX_DTCM_SIZE as u32);
+        e.cmp_reg_32(T2, T4);
+        let not_dtcm = e.b_cond_placeholder(Cond::Cs);
+        // Reject transfers straddling the active DTCM window (e.g. 4 KiB / 8 KiB)
+        // as well as those wrapping the 16 KiB backing buffer.
+        e.sub_reg_32(T3, T4, T2);
+        e.mov_imm32(T4, span);
+        e.cmp_reg_32(T3, T4);
+        slow.push(e.b_cond_placeholder(Cond::Cc));
+        e.and_mask_32(T2, T2, 0x3FFF, T3);
+        e.add_imm_32(T3, T2, span);
+        e.mov_imm32(T4, 0x4000);
+        e.cmp_reg_32(T3, T4);
+        slow.push(e.b_cond_placeholder(Cond::Hi));
+        e.add_uxtw_64(IP0, FAST_AUX, T2);
+        emit_ldp_stp_regs(e, rc, IP0, list, load, pc, rn, stores_written_back_base, wb_reg);
+        fast_done.push(e.b_placeholder());
+        e.patch_cb(no_dtcm);
+        e.patch_b_cond(not_dtcm);
+    }
+
+    // 2. Main RAM (`0x02xx_xxxx`, 4 MiB).
+    let no_main = e.cbz_64_placeholder(MAIN_RAM);
+    e.lsr_imm_32(T2, start_addr, 24);
+    e.cmp_imm_32(T2, 0x02);
+    let not_main = e.b_cond_placeholder(Cond::Ne);
+    e.and_mask_32(T2, start_addr, 0x003F_FFFF, T3);
+    e.add_imm_32(T3, T2, span);
+    e.mov_imm32(T4, 0x0040_0000);
+    e.cmp_reg_32(T3, T4);
+    slow.push(e.b_cond_placeholder(Cond::Hi));
+    if !load {
+        emit_block_code_page_guard(e, T2, span, 0, false, &mut slow);
+    }
+    e.add_uxtw_64(IP0, MAIN_RAM, T2);
+    emit_ldp_stp_regs(e, rc, IP0, list, load, pc, rn, stores_written_back_base, wb_reg);
+    fast_done.push(e.b_placeholder());
+    e.patch_cb(no_main);
+    e.patch_b_cond(not_main);
+
+    // 3. `0x03xx_xxxx`: ARM7 WRAM (`0x0380_0000`) & Shared WRAM window.
+    e.lsr_imm_32(T2, start_addr, 24);
+    e.cmp_imm_32(T2, 0x03);
+    slow.push(e.b_cond_placeholder(Cond::Ne));
+    if !cfg.armv5 {
+        e.tst_mask_32(start_addr, 0x0080_0000, T3);
+        let is_shared = e.b_cond_placeholder(Cond::Eq);
+        e.and_mask_32(T2, start_addr, 0xFFFF, T3);
+        e.add_imm_32(T3, T2, span);
+        e.mov_imm32(T4, 0x1_0000);
+        e.cmp_reg_32(T3, T4);
+        slow.push(e.b_cond_placeholder(Cond::Hi));
+        if !load {
+            emit_block_code_page_guard(
+                e,
+                T2,
+                span,
+                (CODE_PAGES_MAIN + CODE_PAGES_ITCM) as u32,
+                false,
+                &mut slow,
+            );
+        }
+        e.add_uxtw_64(IP0, FAST_AUX, T2);
+        emit_ldp_stp_regs(e, rc, IP0, list, load, pc, rn, stores_written_back_base, wb_reg);
+        fast_done.push(e.b_placeholder());
+        e.patch_b_cond(is_shared);
+    }
+    e.ldr_uoff_64(IP1, CTX, CTX_SHARED_WRAM_WIN as u32);
+    slow.push(e.cbz_64_placeholder(IP1));
+    e.ldr_uoff_32(T4, CTX, CTX_SHARED_WRAM_MASK as u32);
+    e.and_reg_32(T2, start_addr, T4);
+    e.add_imm_32(T3, T2, span);
+    e.add_imm_32(T4, T4, 1);
+    e.cmp_reg_32(T3, T4);
+    slow.push(e.b_cond_placeholder(Cond::Hi));
+    if !load {
+        emit_block_code_page_guard(e, T2, span, 0, true, &mut slow);
+    }
+    e.add_uxtw_64(IP0, IP1, T2);
+    emit_ldp_stp_regs(e, rc, IP0, list, load, pc, rn, stores_written_back_base, wb_reg);
+    fast_done.push(e.b_placeholder());
+
+    (fast_done, slow)
+}
+
+fn emit_block_transfer(
+    e: &mut A64Emitter,
+    rc: &mut RegCache,
+    b: BlockTransfer,
+    pc: u32,
+    cfg: EmitCfg,
+    read_irq_exit: bool,
+) -> Option<usize> {
     let count = b.count();
     let span = b.span();
     let start_delta = match (b.up, b.pre) {
@@ -1081,85 +2518,13 @@ fn emit_block_transfer(e: &mut A64Emitter, b: BlockTransfer, pc: u32, cfg: EmitC
     };
     let wb_delta = if b.up { span as i32 } else { -(span as i32) };
 
-    load_gpr(e, T0, b.rn, pc);
-    // Compute word-aligned start address in T1 (matches `GbaCpu::arm_block_transfer`).
+    rc.read_to(e, T0, b.rn, pc);
     if start_delta >= 0 {
         e.add_imm_32(T1, T0, start_delta as u32);
     } else {
         e.sub_imm_32(T1, T0, (-start_delta) as u32);
     }
-    e.mov_imm32(T2, !3u32);
-    e.and_reg_32(T1, T1, T2);
-
-    // Inline fastmem for aligned Main RAM block transfers when not storing own base.
-    let rn_in_list = (b.list >> b.rn) & 1 != 0;
-    let can_fast = b.load || !rn_in_list;
-    let mut fast_done_site = None;
-
-    if can_fast && !b.loads_pc() {
-        let no_fast = e.cbz_64_placeholder(MAIN_RAM);
-        e.lsr_imm_32(T2, T1, 24);
-        e.cmp_imm_32(T2, 0x02);
-        let not_main = e.b_cond_placeholder(Cond::Ne);
-        e.mov_imm32(T2, 3);
-        e.tst_reg_32(T1, T2);
-        let unaligned = e.b_cond_placeholder(Cond::Ne);
-
-        e.mov_imm32(T2, 0x003F_FFFF);
-        e.and_reg_32(T2, T1, T2);
-        e.add_imm_32(T3, T2, span);
-        e.mov_imm32(T4, 0x0040_0000);
-        e.cmp_reg_32(T3, T4);
-        let oob = e.b_cond_placeholder(Cond::Hi);
-
-        let code_sites = if !b.load {
-            // Check both first and last 4 KiB page (span <= 64 bytes).
-            e.lsr_imm_32(T3, T2, 12);
-            e.ldrb_reg(T3, CODE_PAGES, T3);
-            let s0 = e.cbnz_32_placeholder(T3);
-            e.add_imm_32(T3, T2, span - 4);
-            e.lsr_imm_32(T3, T3, 12);
-            e.ldrb_reg(T3, CODE_PAGES, T3);
-            let s1 = e.cbnz_32_placeholder(T3);
-            Some((s0, s1))
-        } else {
-            None
-        };
-
-        // Fast transfer directly between Main RAM and guest register file!
-        let mut slot = 0u32;
-        for r in 0..16u32 {
-            if (b.list & (1 << r)) == 0 {
-                continue;
-            }
-            if b.load {
-                e.ldr_reg_32(T3, MAIN_RAM, T2);
-                store_gpr(e, r, T3);
-            } else {
-                if r == 15 {
-                    e.mov_imm32(T3, pc.wrapping_add(4));
-                } else {
-                    load_gpr(e, T3, r, pc);
-                }
-                e.str_reg_32(T3, MAIN_RAM, T2);
-            }
-            if slot + 1 < count {
-                e.add_imm_32(T2, T2, 4);
-            }
-            slot += 1;
-        }
-        let done = e.b_placeholder();
-        fast_done_site = Some(done);
-
-        e.patch_cb(no_fast);
-        e.patch_b_cond(not_main);
-        e.patch_b_cond(unaligned);
-        e.patch_b_cond(oob);
-        if let Some((s0, s1)) = code_sites {
-            e.patch_cb(s0);
-            e.patch_cb(s1);
-        }
-    }
+    e.and_mask_32(T1, T1, !3u32, T2);
 
     // An STM that stores its own base after the first slot writes the
     // written-back base value, matching `GbaCpu::arm_block_transfer`.
@@ -1167,17 +2532,32 @@ fn emit_block_transfer(e: &mut A64Emitter, b: BlockTransfer, pc: u32, cfg: EmitC
         && b.writeback
         && (b.list >> b.rn) & 1 != 0
         && (b.list & ((1u16 << b.rn) - 1)) != 0;
+    if stores_written_back_base {
+        if wb_delta >= 0 {
+            e.add_imm_32(T5, T0, wb_delta as u32);
+        } else {
+            e.sub_imm_32(T5, T0, (-wb_delta) as u32);
+        }
+    }
+
+    let (fast_done, slow) = emit_block_fastmem(
+        e,
+        rc,
+        T1,
+        span,
+        b.list,
+        b.load,
+        pc,
+        b.rn,
+        stores_written_back_base,
+        T5,
+        cfg,
+    );
+
+    patch_sites(e, slow);
 
     // Slow path via bulk read_words / write_words thunk.
     if !b.load {
-        if stores_written_back_base {
-            load_gpr(e, T5, b.rn, pc);
-            if wb_delta >= 0 {
-                e.add_imm_32(T5, T5, wb_delta as u32);
-            } else {
-                e.sub_imm_32(T5, T5, (-wb_delta) as u32);
-            }
-        }
         let mut slot = 0u32;
         for r in 0..16u32 {
             if (b.list & (1 << r)) == 0 {
@@ -1188,8 +2568,8 @@ fn emit_block_transfer(e: &mut A64Emitter, b: BlockTransfer, pc: u32, cfg: EmitC
             } else if r == b.rn && stores_written_back_base && slot > 0 {
                 e.str_uoff_32(T5, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
             } else {
-                load_gpr(e, T2, r, pc);
-                e.str_uoff_32(T2, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
+                let src = rc.read_direct(e, r, pc, T2);
+                e.str_uoff_32(src, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
             }
             slot += 1;
         }
@@ -1198,60 +2578,118 @@ fn emit_block_transfer(e: &mut A64Emitter, b: BlockTransfer, pc: u32, cfg: EmitC
     e.add_imm_64(Reg::R2, CTX, CTX_WORDS as u32);
     e.mov_imm32(Reg::R3, count);
     if b.load {
-        emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWords), true);
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWords), true);
         let mut slot = 0u32;
         for r in 0..15u32 {
             if (b.list & (1 << r)) == 0 {
                 continue;
             }
-            e.ldr_uoff_32(T2, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
-            store_gpr(e, r, T2);
+            let dst = rc.host_of(r).unwrap_or(T2);
+            e.ldr_uoff_32(dst, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
+            rc.write_from(e, r, dst);
             slot += 1;
         }
-    } else {
-        emit_thunk_call(e, cfg.thunk(thunks::Access::WriteWords), true);
-    }
-
-    if let Some(done) = fast_done_site {
-        e.patch_b(done);
-    }
-
-    if b.writes_base() {
-        e.ldr_uoff_32(T0, GPR_BASE, b.rn * 4);
-        if wb_delta >= 0 {
-            e.add_imm_32(T0, T0, wb_delta as u32);
-        } else {
-            e.sub_imm_32(T0, T0, (-wb_delta) as u32);
+        if b.loads_pc() {
+            let pc_slot = count - 1;
+            e.ldr_uoff_32(Reg::R0, CTX, (CTX_WORDS + (pc_slot * 4) as i32) as u32);
         }
-        store_gpr(e, b.rn, T0);
+    } else {
+        emit_thunk_call(e, rc, cfg.thunk(thunks::Access::WriteWords), true);
+    }
+
+    let mut bypass_irq = None;
+    if read_irq_exit && b.load {
+        if b.writes_base() {
+            rc.read_to(e, T0, b.rn, pc);
+            if wb_delta >= 0 {
+                e.add_imm_32(T0, T0, wb_delta as u32);
+            } else {
+                e.sub_imm_32(T0, T0, (-wb_delta) as u32);
+            }
+            rc.write_from(e, b.rn, T0);
+        }
+        let slow_to_irq = e.b_placeholder();
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        if b.writes_base() {
+            rc.read_to(e, T0, b.rn, pc);
+            if wb_delta >= 0 {
+                e.add_imm_32(T0, T0, wb_delta as u32);
+            } else {
+                e.sub_imm_32(T0, T0, (-wb_delta) as u32);
+            }
+            rc.write_from(e, b.rn, T0);
+        }
+        bypass_irq = Some(e.b_placeholder());
+        e.patch_b(slow_to_irq);
+    } else {
+        for s in fast_done {
+            e.patch_b(s);
+        }
+        if b.writes_base() {
+            rc.read_to(e, T0, b.rn, pc);
+            if wb_delta >= 0 {
+                e.add_imm_32(T0, T0, wb_delta as u32);
+            } else {
+                e.sub_imm_32(T0, T0, (-wb_delta) as u32);
+            }
+            rc.write_from(e, b.rn, T0);
+        }
     }
 
     if b.loads_pc() {
-        let pc_slot = count - 1;
-        e.ldr_uoff_32(Reg::R0, CTX, (CTX_WORDS + (pc_slot * 4) as i32) as u32);
         emit_pc_write_load(e, Reg::R0, cfg);
     }
+    bypass_irq
 }
 
-fn emit_thumb_pop_pc(e: &mut A64Emitter, list: u8, cfg: EmitCfg) {
+fn emit_thumb_pop_pc(e: &mut A64Emitter, rc: &mut RegCache, list: u8, cfg: EmitCfg) {
     let count = list.count_ones() + 1;
-    e.ldr_uoff_32(Reg::R1, GPR_BASE, 13 * 4);
+    let span = count * 4;
+    let full_list = u16::from(list) | 0x8000;
+    rc.read_to(e, T1, 13, 0);
+    e.and_mask_32(T1, T1, !3u32, T2);
+
+    let (fast_done, slow) = emit_block_fastmem(
+        e,
+        rc,
+        T1,
+        span,
+        full_list,
+        true,
+        0,
+        13,
+        false,
+        T5,
+        cfg,
+    );
+
+    patch_sites(e, slow);
+
+    rc.read_to(e, Reg::R1, 13, 0);
+    e.and_mask_32(Reg::R1, Reg::R1, !3u32, T2);
     e.add_imm_64(Reg::R2, CTX, CTX_WORDS as u32);
     e.mov_imm32(Reg::R3, count);
-    emit_thunk_call(e, cfg.thunk(thunks::Access::ReadWords), true);
+    emit_thunk_call(e, rc, cfg.thunk(thunks::Access::ReadWords), true);
 
     let mut slot = 0u32;
     for r in 0..8u32 {
         if (list & (1 << r)) != 0 {
-            e.ldr_uoff_32(T0, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
-            store_gpr(e, r, T0);
+            let dst = rc.host_of(r).unwrap_or(T0);
+            e.ldr_uoff_32(dst, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
+            rc.write_from(e, r, dst);
             slot += 1;
         }
     }
-    e.ldr_uoff_32(T0, GPR_BASE, 13 * 4);
-    e.add_imm_32(T0, T0, count * 4);
-    store_gpr(e, 13, T0);
-
     e.ldr_uoff_32(Reg::R0, CTX, (CTX_WORDS + (slot * 4) as i32) as u32);
+
+    for s in fast_done {
+        e.patch_b(s);
+    }
+
+    rc.read_to(e, T0, 13, 0);
+    e.add_imm_32(T0, T0, span);
+    rc.write_from(e, 13, T0);
     emit_pc_write_load(e, Reg::R0, cfg);
 }

@@ -61,6 +61,7 @@ pub enum ExecMemError {
     /// The offset handed to [`ExecBuffer::entry`] is not inside the written code.
     BadEntry { offset: usize, len: usize },
     /// This platform has no implementation (not Windows, or not x86-64).
+    #[allow(dead_code)]
     Unsupported,
 }
 
@@ -138,6 +139,7 @@ impl CodeBuffer {
     }
 
     /// Bytes written so far, and the offset the next byte will land at.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -164,6 +166,7 @@ impl CodeBuffer {
     }
 
     /// The code written so far, for tests and disassembly.
+    #[cfg(test)]
     pub fn as_slice(&self) -> &[u8] {
         &self.region.as_slice()[..self.len]
     }
@@ -179,8 +182,16 @@ impl CodeBuffer {
     /// [`ExecBuffer::reopen`]: after a `reopen` this buffer can already hold
     /// published blocks whose [`BlockFn`] pointers are live, so dropping it on
     /// an error would free memory that is still reachable.
+    #[cfg(test)]
     pub fn finalize(self) -> Result<ExecBuffer, (Self, ExecMemError)> {
-        if let Err(e) = self.region.make_executable() {
+        self.finalize_from(0)
+    }
+
+    /// Flip the pages back to execute-read after writing bytes starting at
+    /// `dirty_start`, invalidating instruction cache only for `[dirty_start..len]`.
+    pub fn finalize_from(self, dirty_start: usize) -> Result<ExecBuffer, (Self, ExecMemError)> {
+        let start = dirty_start.min(self.len);
+        if let Err(e) = self.region.make_executable_range(start, self.len - start) {
             return Err((self, e));
         }
         Ok(ExecBuffer { region: self.region, len: self.len })
@@ -195,6 +206,7 @@ pub struct ExecBuffer {
 
 impl ExecBuffer {
     /// Bytes of code in this buffer.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -268,6 +280,7 @@ impl Region {
         Ok(Self { ptr, len })
     }
 
+    #[cfg(test)]
     fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` came from a successful `reserve_rw(len)` and is owned by
         // `self`, so it points to `len` committed, readable, initialised (the OS
@@ -285,8 +298,8 @@ impl Region {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
-    fn make_executable(&self) -> Result<(), ExecMemError> {
-        if sys::make_rx(self.ptr, self.len) {
+    fn make_executable_range(&self, dirty_start: usize, dirty_len: usize) -> Result<(), ExecMemError> {
+        if sys::make_rx_range(self.ptr, self.len, dirty_start, dirty_len) {
             Ok(())
         } else {
             Err(ExecMemError::Protect { bytes: self.len })
@@ -805,7 +818,7 @@ mod sys {
     }
 
     /// Flip `len` bytes at `ptr` from read-write to read-execute.
-    pub(super) fn make_rx(ptr: *mut u8, len: usize) -> bool {
+    pub(super) fn make_rx_range(ptr: *mut u8, len: usize, _dirty_start: usize, _dirty_len: usize) -> bool {
         let mut old = 0u32;
         // SAFETY: `ptr`/`len` describe a live reservation made by `reserve_rw`
         // (the caller owns it and has not freed it), which is what
@@ -937,15 +950,24 @@ mod sys {
         true
     }
 
-    /// Flush ARM64 icache and lock `MAP_JIT` pages back to execute-only for this thread.
-    pub(super) fn make_rx(ptr: *mut u8, len: usize) -> bool {
+    /// Flush ARM64 icache for the newly written `[dirty_start..dirty_start+dirty_len]`
+    /// range and lock `MAP_JIT` pages back to execute-only for this thread.
+    pub(super) fn make_rx_range(
+        ptr: *mut u8,
+        len: usize,
+        dirty_start: usize,
+        dirty_len: usize,
+    ) -> bool {
         if ptr.is_null() || len == 0 {
             return false;
         }
-        // SAFETY: `ptr`/`len` describe a live mapping owned by `Region`.
+        // SAFETY: `ptr`/`len` describe a live mapping owned by `Region`, and
+        // `dirty_start + dirty_len <= len` is clamped by `CodeBuffer::finalize_from`.
         // Invalidate instruction cache BEFORE restoring execute permission.
         unsafe {
-            sys_icache_invalidate(ptr.cast::<c_void>(), len);
+            if dirty_len > 0 && dirty_start <= len && dirty_len <= len - dirty_start {
+                sys_icache_invalidate(ptr.add(dirty_start).cast::<c_void>(), dirty_len);
+            }
             pthread_jit_write_protect_np(1);
         }
         true
@@ -988,7 +1010,7 @@ mod sys {
         false
     }
 
-    pub(super) fn make_rx(_ptr: *mut u8, _len: usize) -> bool {
+    pub(super) fn make_rx_range(_ptr: *mut u8, _len: usize, _dirty_start: usize, _dirty_len: usize) -> bool {
         false
     }
 
