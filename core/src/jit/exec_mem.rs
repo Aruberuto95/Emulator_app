@@ -37,13 +37,12 @@
 
 use std::fmt;
 
-/// Host page size assumed when rounding an allocation up.
-///
-/// x86-64 Windows has a 4 KiB page and no supported configuration changes it.
-/// Rounding here (rather than letting `VirtualAlloc` round silently) keeps
-/// [`CodeBuffer::capacity`] equal to the number of bytes that were actually
-/// committed, so the same length can be handed to `VirtualProtect`.
-const PAGE_SIZE: usize = 4096;
+/// Query the host OS page size dynamically (4 KiB on Win64 x86-64, 16 KiB on
+/// Apple Silicon macOS ARM64).
+#[inline]
+fn page_size() -> usize {
+    sys::page_size()
+}
 
 /// Why an executable allocation could not be produced.
 ///
@@ -122,9 +121,10 @@ impl CodeBuffer {
     /// Reserve and commit at least `bytes` of read-write memory, rounded up to
     /// a whole page.
     pub fn with_capacity(bytes: usize) -> Result<Self, ExecMemError> {
+        let ps = page_size();
         let capacity = bytes
-            .checked_add(PAGE_SIZE - 1)
-            .map(|n| n / PAGE_SIZE * PAGE_SIZE)
+            .checked_add(ps - 1)
+            .map(|n| n / ps * ps)
             .filter(|n| *n > 0)
             .ok_or(ExecMemError::Reserve { bytes })?;
         let region = Region::reserve(capacity)?;
@@ -155,6 +155,9 @@ impl CodeBuffer {
             return Err(ExecMemError::Overflow { capacity: self.capacity(), needed: end });
         }
         let at = self.len;
+        // On macOS ARM64 MAP_JIT, ensure per-thread W^X is in write mode even if
+        // another ExecBuffer executed on this thread after with_capacity/reopen.
+        sys::ensure_rw();
         self.region.as_mut_slice()[at..end].copy_from_slice(bytes);
         self.len = end;
         Ok(at)
@@ -322,7 +325,7 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        sys::release(self.ptr);
+        sys::release(self.ptr, self.len);
     }
 }
 
@@ -565,6 +568,14 @@ pub mod thunks {
                         // `*mut GbaCpu`, the shared core both wrappers expose.
                         let gba =
                             unsafe { &mut *ctx.cpu.cast::<crate::gba::cpu::GbaCpu>() };
+                        // User mode is unprivileged: control byte (mode/I/F) cannot be modified.
+                        let mask = if crate::gba::cpu::CpuRegisters::mode_of(cpsr)
+                            == crate::gba::cpu::CpuMode::User
+                        {
+                            mask & 0xFF00_0000
+                        } else {
+                            mask
+                        };
                         let new = (cpsr & !mask) | (operand & mask);
                         if mask & 0xFF != 0 {
                             let old_mode = crate::gba::cpu::CpuRegisters::mode_of(cpsr);
@@ -816,8 +827,16 @@ mod sys {
         true
     }
 
+    #[inline]
+    pub(super) fn page_size() -> usize {
+        4096
+    }
+
+    #[inline]
+    pub(super) fn ensure_rw() {}
+
     /// Release the whole reservation at `ptr`.
-    pub(super) fn release(ptr: *mut u8) {
+    pub(super) fn release(ptr: *mut u8, _len: usize) {
         if ptr.is_null() {
             return;
         }
@@ -830,13 +849,136 @@ mod sys {
     }
 }
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod sys {
+    //! macOS ARM64 executable-memory backend using `MAP_JIT` and per-thread W^X.
+    //!
+    //! Apple Silicon requires `MAP_JIT` for dynamically generated code and strict
+    //! thread-local toggling between writable (`pthread_jit_write_protect_np(0)`)
+    //! and executable (`pthread_jit_write_protect_np(1)`). Instruction caches on
+    //! ARM64 are not coherent with data caches, so `sys_icache_invalidate` is
+    //! mandatory before transitioning back to execute mode.
+
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const PROT_READ: i32 = 0x01;
+    const PROT_WRITE: i32 = 0x02;
+    const PROT_EXEC: i32 = 0x04;
+    const MAP_PRIVATE: i32 = 0x0002;
+    const MAP_ANON: i32 = 0x1000;
+    const MAP_JIT: i32 = 0x0800;
+    const SC_PAGESIZE: i32 = 29;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn sysconf(name: i32) -> isize;
+        fn pthread_jit_write_protect_np(enabled: i32);
+        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    }
+
+    /// Query and cache the host OS page size (16 KiB on Apple Silicon).
+    #[inline]
+    pub(super) fn page_size() -> usize {
+        static CACHE: OnceLock<usize> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions or side effects.
+            let ps = unsafe { sysconf(SC_PAGESIZE) };
+            if ps > 0 { ps as usize } else { 16384 }
+        })
+    }
+
+    /// Allocate `len` bytes of `MAP_JIT` memory and enter write mode for this thread.
+    pub(super) fn reserve_rw(len: usize) -> Option<*mut u8> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: Anonymous `MAP_JIT` mapping with null hint address and fd=-1.
+        // Returns `MAP_FAILED` on error (e.g. hardened runtime without allow-jit),
+        // which is checked before returning.
+        let p = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANON | MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        if p.is_null() || p == MAP_FAILED {
+            return None;
+        }
+        // Enter writable (non-executable) mode on this thread immediately.
+        ensure_rw();
+        Some(p.cast::<u8>())
+    }
+
+    /// Switch this thread's `MAP_JIT` access to writable (non-executable).
+    #[inline]
+    pub(super) fn ensure_rw() {
+        // SAFETY: Per-thread W^X control; no pointer dereference.
+        unsafe { pthread_jit_write_protect_np(0) };
+    }
+
+    /// Re-open the region for writing under per-thread W^X.
+    #[inline]
+    pub(super) fn make_rw(_ptr: *mut u8, _len: usize) -> bool {
+        ensure_rw();
+        true
+    }
+
+    /// Flush ARM64 icache and lock `MAP_JIT` pages back to execute-only for this thread.
+    pub(super) fn make_rx(ptr: *mut u8, len: usize) -> bool {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        // SAFETY: `ptr`/`len` describe a live mapping owned by `Region`.
+        // Invalidate instruction cache BEFORE restoring execute permission.
+        unsafe {
+            sys_icache_invalidate(ptr.cast::<c_void>(), len);
+            pthread_jit_write_protect_np(1);
+        }
+        true
+    }
+
+    /// Unmap the `MAP_JIT` reservation of exact size `len`.
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: `ptr`/`len` match the exact live mapping returned by `mmap`,
+        // invoked once from `Region::drop`.
+        unsafe {
+            let _ = munmap(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+#[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
 mod sys {
     //! Fallback for hosts the recompiler does not target. Allocation always
     //! fails, so [`super::CodeBuffer::with_capacity`] returns
     //! [`super::ExecMemError::Reserve`] and the caller stays on the interpreter.
     //! Nothing here is `unsafe`, and nothing here can be reached with a
     //! non-null pointer.
+
+    #[inline]
+    pub(super) fn page_size() -> usize {
+        4096
+    }
+
+    #[inline]
+    pub(super) fn ensure_rw() {}
 
     pub(super) fn reserve_rw(_len: usize) -> Option<*mut u8> {
         None
@@ -850,7 +992,7 @@ mod sys {
         false
     }
 
-    pub(super) fn release(_ptr: *mut u8) {}
+    pub(super) fn release(_ptr: *mut u8, _len: usize) {}
 }
 
 #[cfg(test)]
@@ -897,6 +1039,37 @@ mod tests {
         assert_eq!(exec.entry(b).unwrap()(NO_CTX), 2);
     }
 
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn host_executes_generated_code_a64() {
+        // mov w0, #42 ; ret
+        let code = [0x5280_0540u32.to_le_bytes(), 0xD65F_03C0u32.to_le_bytes()].concat();
+
+        let mut buf = CodeBuffer::with_capacity(64).expect("reserve MAP_JIT page");
+        let at = buf.push(&code).expect("emit");
+        assert_eq!(at, 0);
+        assert_eq!(buf.as_slice(), code.as_slice());
+
+        let exec = buf.finalize().expect("RW -> RX");
+        let block = exec.entry(0).expect("entry at 0");
+        assert_eq!(block(NO_CTX), 42, "macOS ARM64 executed MAP_JIT code");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn offsets_address_distinct_blocks_a64() {
+        let b1 = [0x5280_0020u32.to_le_bytes(), 0xD65F_03C0u32.to_le_bytes()].concat(); // mov w0, #1; ret
+        let b2 = [0x5280_0040u32.to_le_bytes(), 0xD65F_03C0u32.to_le_bytes()].concat(); // mov w0, #2; ret
+        let mut buf = CodeBuffer::with_capacity(64).unwrap();
+        let a = buf.push(&b1).unwrap();
+        let b = buf.push(&b2).unwrap();
+        assert_eq!((a, b), (0, 8));
+
+        let exec = buf.finalize().unwrap();
+        assert_eq!(exec.entry(a).unwrap()(NO_CTX), 1);
+        assert_eq!(exec.entry(b).unwrap()(NO_CTX), 2);
+    }
+
     /// Overflow must be reported, not truncated: half an instruction that the
     /// CPU will still branch into is the worst possible failure mode.
     #[test]
@@ -905,7 +1078,7 @@ mod tests {
             return; // unsupported host; nothing to assert
         };
         let cap = buf.capacity();
-        assert_eq!(cap, PAGE_SIZE, "capacity rounds up to a whole page");
+        assert_eq!(cap, page_size(), "capacity rounds up to a whole page");
 
         buf.push(&vec![0x90; cap - 1]).expect("fits");
         let err = buf.push(&[0x90, 0x90]).expect_err("must not truncate");

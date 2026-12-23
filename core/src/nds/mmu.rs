@@ -913,6 +913,14 @@ impl NdsMmu {
     pub fn in_itcm_arm9(&self, addr: u32) -> bool { self.itcm_win.contains(addr) }
     #[inline(always)]
     pub fn in_dtcm_arm9(&self, addr: u32) -> bool { self.dtcm_win.contains(addr) }
+    /// True if either enabled TCM window overlaps the `0x02xx_xxxx` Main RAM region.
+    #[inline(always)]
+    pub fn tcm_overlaps_main_ram(&self) -> bool {
+        let overlaps = |win: &TcmWindow| {
+            win.size != 0 && win.base < 0x0300_0000 && win.base.saturating_add(win.size) > 0x0200_0000
+        };
+        overlaps(&self.itcm_win) || overlaps(&self.dtcm_win)
+    }
     pub fn itcm_enabled(&self) -> bool { (self.arm9_cp15.control & (1 << 18)) != 0 }
     pub fn dtcm_enabled(&self) -> bool { (self.arm9_cp15.control & (1 << 16)) != 0 }
     pub fn itcm_base(&self) -> u32 { self.arm9_cp15.itcm_control & 0xFFFF_F000 }

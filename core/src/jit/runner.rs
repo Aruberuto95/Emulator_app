@@ -1725,6 +1725,13 @@ impl<C: JitCore> Jit<C> {
         self.ctx.budget = budget;
         self.ctx.last_exit = start;
         self.ctx.code_epoch = C::code_epoch(mmu);
+        let allow_fastmem = !C::watch_armed(mmu) && !(C::ARMV5 && mmu.tcm_overlaps_main_ram());
+        self.ctx.main_ram = if allow_fastmem {
+            mmu.main_ram.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        self.ctx.code_block_pages = mmu.code_block_pages.as_ptr();
 
         let cycles = entry(&mut self.ctx as *mut JitContext);
         let ctx = &self.ctx;
@@ -2084,6 +2091,11 @@ impl<C: JitCore> Jit<C> {
         let mut exits: [ExitLink; MAX_EXIT_SLOTS] =
             std::array::from_fn(|_| ExitLink::none());
         let mut body_entry = 0u64;
+        // Always mark compiled code pages so inline fastmem stores fall back to
+        // thunks whenever a store hits a page containing compiled/guarded code.
+        for &(page, _) in &guard.pages[..usize::from(guard.page_count)] {
+            mmu.mark_code_page(usize::from(page), C::PAGE_MASK);
+        }
         if self.link {
             let base = entry as usize as u64;
             body_entry = base + compiled.body_entry as u64;
@@ -2102,11 +2114,6 @@ impl<C: JitCore> Jit<C> {
                     exit.target
                 };
                 exits[i].dispatch = exit.dispatch;
-            }
-            // Stores to these pages must move the link epoch. Never unset —
-            // a stale-high bit costs an extra chain break, not correctness.
-            for &(page, _) in &guard.pages[..usize::from(guard.page_count)] {
-                mmu.mark_code_page(usize::from(page), C::PAGE_MASK);
             }
             // Replacing a record drops the slot cells other blocks' baked
             // immediates point at, and leaves stale links aimed at the old
@@ -4195,9 +4202,8 @@ mod tests {
         assert!(mmu.code_page_arm9(CODE_BASE).is_some(), "main RAM");
         assert!(mmu.code_page_arm9(0x0400_0000).is_none(), "I/O");
         assert!(mmu.code_page_arm9(0x0800_0000).is_none(), "cartridge");
-        // The shared-WRAM window's mapping depends on WRAMCNT, so it is not a
-        // stable page identity and is excluded.
-        assert!(mmu.code_page_arm9(0x0240_0000).is_none(), "shared WRAM window");
+        // `0x0240_0000` is a 4 MiB Main RAM mirror on ARM9 (maps to the same page as `CODE_BASE`).
+        assert_eq!(mmu.code_page_arm9(0x0240_0000), mmu.code_page_arm9(CODE_BASE), "main RAM mirror");
     }
 
     /// The recompiler must stand down in every state where `Arm9Cpu::step` does

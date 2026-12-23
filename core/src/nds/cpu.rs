@@ -26,12 +26,12 @@ impl Snap for Cp15Registers {
 }
 
 macro_rules! impl_jit_accessors {
-    ($($method:ident($($arg:ident: $arg_ty:ty),*) -> $ret:ty;)*) => {
+    ($($method:ident => $inner:ident($($arg:ident: $arg_ty:ty),*) -> $ret:ty;)*) => {
         $(
             pub fn $method(&self, $($arg: $arg_ty),*) -> Option<$ret> {
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                { self.jit.as_ref().map(|j| j.$method($($arg),*)) }
-                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+                { self.jit.as_ref().map(|j| j.$inner($($arg),*)) }
+                #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
                 { $(let _ = $arg;)* None }
             }
         )*
@@ -39,16 +39,14 @@ macro_rules! impl_jit_accessors {
 }
 
 macro_rules! impl_jit_setters {
-    ($($method:ident(&mut self, $arg:ident: $arg_ty:ty);)*) => {
+    ($($method:ident => $inner:ident(&mut self, $arg:ident: $arg_ty:ty);)*) => {
         $(
             pub fn $method(&mut self, $arg: $arg_ty) {
-                #[cfg(all(windows, target_arch = "x86_64"))]
+                #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
                 if let Some(jit) = self.jit.as_mut() {
-                    jit.$method($arg);
+                    jit.$inner($arg);
                 }
-                #[cfg(not(all(windows, target_arch = "x86_64")))]
-                let _ = $arg;
-                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
                 let _ = $arg;
             }
         )*
@@ -220,7 +218,7 @@ impl CpuBus for Arm7Bus<'_> {
 pub struct Arm9Cpu {
     pub cpu: GbaCpu,
     pub cp15: Cp15Registers,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) jit: Option<Box<crate::jit::runner::Arm9Jit>>,
 }
 
@@ -288,10 +286,10 @@ impl Arm9Cpu {
         let mut me = Self {
             cpu,
             cp15: Cp15Registers::default(),
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
             jit: None,
         };
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         if crate::jit::runner::env_flag("EMU_ARM9_JIT", true) {
             me.set_jit_enabled(true);
         }
@@ -299,34 +297,34 @@ impl Arm9Cpu {
     }
 
     pub fn set_jit_enabled(&mut self, on: bool) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         {
             self.jit = if on { Some(Box::new(crate::jit::runner::Arm9Jit::new())) } else { None };
         }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
         let _ = on;
     }
 
     impl_jit_accessors! {
-        jit_stats() -> crate::jit::runner::JitStats;
-        jit_link_stats() -> (u64, u64);
-        jit_chain_end_counts() -> [u64; 5];
-        jit_dispatch_stats() -> u64;
-        jit_link_refusal_counts() -> [u64; 4];
-        jit_refused_target_top(n: usize) -> Vec<(u32, u64, bool, bool, u32, Option<u32>)>;
-        jit_stop_counts() -> [u64; 10];
-        jit_hot_filter_stats() -> (u64, usize);
-        jit_exit_counts() -> [u64; 14];
-        jit_empty_exit_counts() -> [u64; 14];
-        jit_chain_stats() -> (u64, u64);
-        jit_chain_loss_counts() -> [u64; 12];
-        jit_entry_exit_counts() -> [u64; 14];
+        jit_stats => stats() -> crate::jit::runner::JitStats;
+        jit_link_stats => link_stats() -> (u64, u64);
+        jit_chain_end_counts => chain_end_counts() -> [u64; 5];
+        jit_dispatch_stats => dispatch_stats() -> u64;
+        jit_link_refusal_counts => link_refusal_counts() -> [u64; 4];
+        jit_refused_target_top => refused_target_top(n: usize) -> Vec<(u32, u64, bool, bool, u32, Option<u32>)>;
+        jit_stop_counts => stop_counts() -> [u64; 10];
+        jit_hot_filter_stats => hot_filter_stats() -> (u64, usize);
+        jit_exit_counts => exit_counts() -> [u64; 14];
+        jit_empty_exit_counts => empty_exit_counts() -> [u64; 14];
+        jit_chain_stats => chain_stats() -> (u64, u64);
+        jit_chain_loss_counts => chain_loss_counts() -> [u64; 12];
+        jit_entry_exit_counts => entry_exit_counts() -> [u64; 14];
     }
 
     impl_jit_setters! {
-        set_jit_dispatch_enabled(&mut self, on: bool);
-        set_jit_link_enabled(&mut self, on: bool);
-        set_jit_diagnostics(&mut self, on: bool);
+        set_jit_dispatch_enabled => set_dispatch_enabled(&mut self, on: bool);
+        set_jit_link_enabled => set_link_enabled(&mut self, on: bool);
+        set_jit_diagnostics => set_diagnostics(&mut self, on: bool);
     }
 
     pub fn reset(&mut self, mmu: &mut NdsMmu) {
@@ -404,10 +402,14 @@ impl Arm9Cpu {
         let mut used = 0;
         while used < budget {
             let was_halted = self.cpu.halted;
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm9Core>(self, mmu, budget - used); }
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            {
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+            let jit_active = self.jit.is_some();
+            #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
+            let jit_active = false;
+            if jit_active {
+                #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+                { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm9Core>(self, mmu, budget - used); }
+            } else {
                 let before_pc = self.cpu.registers.gpr[15];
                 used += self.step(mmu);
                 if self.cpu.pc_modified
@@ -498,7 +500,7 @@ impl Arm9Cpu {
 
 pub struct Arm7Cpu {
     pub cpu: GbaCpu,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) jit: Option<Box<crate::jit::runner::Arm7Jit>>,
 }
 
@@ -515,10 +517,10 @@ impl Arm7Cpu {
         #[allow(unused_mut)]
         let mut me = Self {
             cpu,
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
             jit: None,
         };
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         if crate::jit::runner::env_flag("EMU_ARM7_JIT", true) {
             me.set_jit_enabled(true);
         }
@@ -526,32 +528,32 @@ impl Arm7Cpu {
     }
 
     pub fn set_jit_enabled(&mut self, on: bool) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         {
             self.jit = if on { Some(Box::new(crate::jit::runner::Arm7Jit::new())) } else { None };
         }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
         let _ = on;
     }
 
     impl_jit_accessors! {
-        jit_stats() -> crate::jit::runner::JitStats;
-        jit_stop_counts() -> [u64; 10];
-        jit_entry_exit_counts() -> [u64; 14];
-        jit_link_stats() -> (u64, u64);
-        jit_dispatch_stats() -> u64;
-        jit_chain_end_counts() -> [u64; 5];
-        jit_declined_top(n: usize) -> Vec<(u32, u64, u32)>;
+        jit_stats => stats() -> crate::jit::runner::JitStats;
+        jit_stop_counts => stop_counts() -> [u64; 10];
+        jit_entry_exit_counts => entry_exit_counts() -> [u64; 14];
+        jit_link_stats => link_stats() -> (u64, u64);
+        jit_dispatch_stats => dispatch_stats() -> u64;
+        jit_chain_end_counts => chain_end_counts() -> [u64; 5];
+        jit_declined_top => declined_top(n: usize) -> Vec<(u32, u64, u32)>;
     }
 
     impl_jit_setters! {
-        set_jit_diagnostics(&mut self, on: bool);
+        set_jit_diagnostics => set_diagnostics(&mut self, on: bool);
     }
 
     pub fn jit_revalidations(&self) -> Option<u64> {
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         { self.jit.as_ref().map(|j| j.revalidations) }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
         { None }
     }
 
@@ -612,10 +614,14 @@ impl Arm7Cpu {
         let mut used = 0;
         while used < budget {
             let was_halted = self.cpu.halted;
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm7Core>(self, mmu, budget - used); }
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            {
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+            let jit_active = self.jit.is_some();
+            #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
+            let jit_active = false;
+            if jit_active {
+                #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+                { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm7Core>(self, mmu, budget - used); }
+            } else {
                 let before_pc = self.cpu.registers.gpr[15];
                 used += self.step(mmu);
                 if self.cpu.pc_modified
@@ -646,7 +652,7 @@ impl Snap for Arm9Cpu {
     fn snap(&mut self, v: &mut dyn Visitor) {
         self.cpu.snap(v);
         self.cp15.snap(v);
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         if v.loading() {
             if let Some(jit) = self.jit.as_mut() {
                 jit.clear();
@@ -658,7 +664,7 @@ impl Snap for Arm9Cpu {
 impl Snap for Arm7Cpu {
     fn snap(&mut self, v: &mut dyn Visitor) {
         self.cpu.snap(v);
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
         if v.loading() {
             if let Some(jit) = self.jit.as_mut() {
                 jit.clear();
@@ -834,6 +840,7 @@ mod tests {
     fn io_poll_loop_collapses_only_pure_status_waits() {
         // LDRH r0, [r1, #6]; CMP r0, #192; BNE -4; WFI
         let (mut cpu, mut mmu) = boot_arm9(&[0xE1D1_00B6, 0xE350_00C0, 0x1AFF_FFFC, 0xEE07_0F90]);
+        cpu.set_jit_enabled(false);
         cpu.cpu.registers.gpr[1] = 0x0400_0000;
         mmu.set_vcount(10);
         assert_eq!(cpu.run(&mut mmu, 512), 512);

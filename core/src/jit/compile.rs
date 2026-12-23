@@ -42,31 +42,58 @@
 use std::ffi::c_void;
 
 use crate::jit::exec_mem::thunks;
+#[cfg(all(windows, target_arch = "x86_64"))]
 use crate::jit::x64::{AluOp, Cond, Emitter, Mem, Reg, ShiftOp};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use crate::jit::compile_a64::compile_with;
 
+/// Architecture-neutral barrel shift kind used by the shared decoder IR.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+    Ror,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// Guest register file base (`*mut u32`, 16 slots). Callee-saved under Win64.
 const GPR_BASE: Reg = Reg::Rbx;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// [`JitContext`] pointer. Callee-saved.
 const CTX: Reg = Reg::R12;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// Guest CPSR for the life of the block. Callee-saved.
 const CPSR: Reg = Reg::Rsi;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// The working value. Volatile, and deliberately not `rax`: `lahf` writes `ah`.
 const VALUE: Reg = Reg::Rdx;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// Operand 2, once a shifted register has been materialised. Volatile.
 const OP2: Reg = Reg::Rcx;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// The barrel-shifter carry-out as a 0/1, captured before the shift runs.
 const CARRY: Reg = Reg::R10;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// Flag extraction. Volatile.
 const FLAGS: Reg = Reg::Rax;
+#[cfg(all(windows, target_arch = "x86_64"))]
 /// Flag packing scratch. Volatile.
 const PACK: Reg = Reg::R8;
+#[cfg(all(windows, target_arch = "x86_64"))]
 const PACK2: Reg = Reg::R9;
 
 /// ARM CPSR flag masks.
+#[allow(dead_code)]
 const N: u32 = 1 << 31;
+#[allow(dead_code)]
 const Z: u32 = 1 << 30;
+#[allow(dead_code)]
 const C: u32 = 1 << 29;
+#[allow(dead_code)]
 const V: u32 = 1 << 28;
+#[allow(dead_code)]
 const NZCV: u32 = N | Z | C | V;
 
 /// The state a compiled block reaches through, laid out for machine code.
@@ -175,6 +202,12 @@ pub struct JitContext {
     /// store thunks compare the live value against this to detect a store that
     /// touched compiled code mid-chain.
     pub code_epoch: u64,
+    /// Direct base pointer to 4 MiB `NdsMmu::main_ram` for inline fastmem, or
+    /// null when TCM overlaps `0x02xx_xxxx` or a read-watch is armed.
+    pub main_ram: *mut u8,
+    /// Direct pointer to `NdsMmu::code_block_pages` so inline fastmem stores
+    /// fall back to the thunk whenever a page holds compiled code.
+    pub code_block_pages: *const u8,
 }
 
 impl JitContext {
@@ -212,6 +245,8 @@ impl JitContext {
             budget: 0,
             last_exit: 0,
             code_epoch: 0,
+            main_ram: std::ptr::null_mut(),
+            code_block_pages: std::ptr::null(),
         }
     }
 }
@@ -248,6 +283,10 @@ pub const CTX_BUDGET: i32 = 144;
 pub const CTX_LAST_EXIT: i32 = 148;
 /// Offset of [`JitContext::code_epoch`].
 pub const CTX_CODE_EPOCH: i32 = 152;
+/// Offset of [`JitContext::main_ram`].
+pub const CTX_MAIN_RAM: i32 = 160;
+/// Offset of [`JitContext::code_block_pages`].
+pub const CTX_CODE_PAGES: i32 = 168;
 
 /// Read IRQ exits carry the trace instruction index without allocating a
 /// successor slot. The runner reconstructs their pipeline only when taken.
@@ -275,7 +314,8 @@ impl EmitCfg {
     pub const ARM7: Self = Self { armv5: false, bus: thunks::BusKind::Arm7 };
 
     /// The thunk address a generated `call` targets for `access`.
-    fn thunk(self, access: thunks::Access) -> usize {
+    #[allow(dead_code)]
+    pub(crate) fn thunk(self, access: thunks::Access) -> usize {
         thunks::address(access, self.bus)
     }
 }
@@ -283,11 +323,13 @@ impl EmitCfg {
 /// `arm_class_hist` bucket for an instruction, matching the indices
 /// `GbaCpu::execute_arm` uses: 0 = DP register, 1 = DP immediate,
 /// 2 = single transfer, 3 = block transfer, 4 = branch, 5 = coprocessor/SWI.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn hist_slot(bucket: usize) -> Mem {
     Mem::new(CTX, CTX_CLASS_HITS + (bucket as i32) * 4)
 }
 
 /// Byte offset of guest register `r` in the register file.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn gpr_slot(r: u32) -> Mem {
     Mem::new(GPR_BASE, (r * 4) as i32)
 }
@@ -412,35 +454,15 @@ pub struct EarlyExit {
 
 /// Translate as many leading instructions of `body` as are supported.
 ///
-/// Returns `None` when the first instruction is untranslatable, so the caller
-/// interprets one and tries again — which is what guarantees forward progress
-/// however narrow the supported subset is.
-///
-/// `start` is the guest address of `body[0]`.
-pub fn compile(body: &[(u32, u32)], thumb: bool) -> Option<Compiled> {
-    compile_with(body, thumb, None, None, EmitCfg::ARM9)
-}
-
-/// [`compile`], optionally emitting **successor-linked** exits.
-///
-/// With `link` present, every exit banks its cycle/retired/histogram share into
-/// the context, checks the chain-break conditions and jumps through its slot in
-/// `link` instead of returning; the slot initially points at the exit's own
-/// epilogue, so behaviour is identical until the runner writes a link. Without
-/// `link` the emission is byte-identical to what it always was, which is what
-/// makes `EMU_ARM9_JIT_LINK` an honest single-binary A/B.
-pub fn compile_with(
+/// Shared decoder front-end used by both the Win64 x86-64 and macOS ARM64
+/// backends so ARM/Thumb decoding semantics live in one place.
+pub(crate) fn decode_body(
     body: &[(u32, u32)],
     thumb: bool,
-    link: Option<&LinkSlots>,
-    dispatch: Option<&DispatchPlan>,
+    allow_exchange: bool,
     cfg: EmitCfg,
-) -> Option<Compiled> {
-    let allow_exchange = dispatch.is_some();
-    let decoded: Vec<Instr> = if thumb {
-        // Manual loop rather than `map_while`: the F19 `BL` pair decodes as a
-        // unit (two body entries -> `TBl` + `TBlPad`, keeping addresses 1:1),
-        // which per-element iteration cannot express.
+) -> Vec<Instr> {
+    if thumb {
         let mut out = Vec::with_capacity(body.len());
         let mut i = 0;
         while i < body.len() {
@@ -469,12 +491,10 @@ pub fn compile_with(
                 i += 2;
                 continue;
             }
-            // The dispatching terminators, only in dispatch mode (the scanner
-            // only forms them there too).
             if allow_exchange && (w & 0xFF00) == 0x4700 {
                 let link = (w & 0x80) != 0;
                 if link && !cfg.armv5 {
-                    break; // Thumb BLX(reg) is ARMv5T-only; truncate = decline
+                    break;
                 }
                 out.push(Instr::TBx { link, rs: (w >> 3) & 0xF });
                 i += 1;
@@ -496,7 +516,37 @@ pub fn compile_with(
         body.iter()
             .map_while(|&(_, inst)| decode_dispatch(inst, allow_exchange, cfg.armv5))
             .collect()
-    };
+    }
+}
+
+/// Returns `None` when the first instruction is untranslatable, so the caller
+/// interprets one and tries again — which is what guarantees forward progress
+/// however narrow the supported subset is.
+///
+/// `start` is the guest address of `body[0]`.
+#[allow(dead_code)]
+pub fn compile(body: &[(u32, u32)], thumb: bool) -> Option<Compiled> {
+    compile_with(body, thumb, None, None, EmitCfg::ARM9)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+/// [`compile`], optionally emitting **successor-linked** exits.
+///
+/// With `link` present, every exit banks its cycle/retired/histogram share into
+/// the context, checks the chain-break conditions and jumps through its slot in
+/// `link` instead of returning; the slot initially points at the exit's own
+/// epilogue, so behaviour is identical until the runner writes a link. Without
+/// `link` the emission is byte-identical to what it always was, which is what
+/// makes `EMU_ARM9_JIT_LINK` an honest single-binary A/B.
+pub fn compile_with(
+    body: &[(u32, u32)],
+    thumb: bool,
+    link: Option<&LinkSlots>,
+    dispatch: Option<&DispatchPlan>,
+    cfg: EmitCfg,
+) -> Option<Compiled> {
+    let allow_exchange = dispatch.is_some();
+    let decoded = decode_body(body, thumb, allow_exchange, cfg);
     if decoded.is_empty() {
         return None;
     }
@@ -736,6 +786,7 @@ pub fn compile_with(
     })
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_instr(e: &mut Emitter, op: &Instr, pc: u32, terminal: bool, cfg: EmitCfg) {
     match op {
         Instr::DataProc(d) => emit_data_proc_imm(e, *d, pc),
@@ -810,6 +861,7 @@ fn emit_instr(e: &mut Emitter, op: &Instr, pc: u32, terminal: bool, cfg: EmitCfg
 /// the popped value written through the ARMv5 interworking rule. SP itself
 /// cannot appear in `list` (it is not encodable), so re-reading the base
 /// from the register file after each thunk call is exact.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_thumb_pop_pc(e: &mut Emitter, list: u8, cfg: EmitCfg) {
     let regs: Vec<u32> = (0..8u32).filter(|r| (list >> r) & 1 != 0).collect();
     for (k, &r) in regs.iter().enumerate() {
@@ -838,6 +890,7 @@ fn emit_thumb_pop_pc(e: &mut Emitter, list: u8, cfg: EmitCfg) {
 /// T-preservation, the bank swap a mode change requires, and raises
 /// `JitContext::stop` when the write unmasked a pending interrupt — the block
 /// ends here, so that flag is honoured before the next guest instruction.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_msr(e: &mut Emitter, m: Msr, pc: u32, cfg: EmitCfg) {
     match m.operand {
         MsrOperand::Imm(v) => e.mov_ri(VALUE, v),
@@ -860,6 +913,7 @@ const T_BIT: u32 = 1 << 5;
 /// One `imul r64` serves every form: 32-bit operands zero- or sign-extended
 /// into 64 bits produce the exact 64-bit product, whose low half is the
 /// 32-bit result.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_mul(e: &mut Emitter, m: Multiply) {
     e.mov_rm(VALUE, gpr_slot(m.rm)); // 32-bit loads zero-extend to 64
     e.mov_rm(OP2, gpr_slot(m.rs));
@@ -911,6 +965,7 @@ fn emit_mul(e: &mut Emitter, m: Multiply) {
 /// branched around because `bsr` leaves its destination undefined there.
 /// No flags — `execute_arm_reg_class`'s CLZ writes the register and nothing
 /// else.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_clz(e: &mut Emitter, c: Clz) {
     e.mov_rm(VALUE, gpr_slot(c.rm));
     e.mov_ri(PACK, 32); // the CLZ(0) answer
@@ -924,6 +979,7 @@ fn emit_clz(e: &mut Emitter, c: Clz) {
 
 /// Merge N and Z from the flags the last operation left into CPSR, leaving C
 /// **and** V alone — `set_nz`, the multiply family's S rule.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_nz_flags(e: &mut Emitter) {
     e.lahf(); // ah: bit 7 = SF, bit 6 = ZF -> eax bits 15, 14
     e.mov_rr(PACK, FLAGS);
@@ -938,6 +994,7 @@ fn emit_nz_flags(e: &mut Emitter) {
 /// the interpreter does not mask it — and the pipeline is owed a refill.
 ///
 /// Clobbers [`PACK`].
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_pc_write_interworking(e: &mut Emitter, value: Reg) {
     e.mov_rr(PACK, value);
     e.alu_ri(AluOp::And, PACK, 1);
@@ -954,6 +1011,7 @@ fn emit_pc_write_interworking(e: &mut Emitter, value: Reg) {
 /// processing writes to PC never route here on either architecture.
 ///
 /// Clobbers `value` on the ARMv4T path and [`PACK`] on the ARMv5T one.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_pc_write_load(e: &mut Emitter, value: Reg, cfg: EmitCfg) {
     if cfg.armv5 {
         emit_pc_write_interworking(e, value);
@@ -967,6 +1025,7 @@ fn emit_pc_write_load(e: &mut Emitter, value: Reg, cfg: EmitCfg) {
 /// Emit `BX Rm` / `BLX Rm`. Matches `execute_arm_reg_class`: the target is
 /// read **before** `BLX` links, so `BLX lr` branches to the old LR; the link
 /// value is `R15 - 4`, a compile-time constant inside a block.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_exchange(e: &mut Emitter, x: Exchange, pc: u32) {
     if x.rm == 15 {
         e.mov_ri(VALUE, pc);
@@ -997,6 +1056,7 @@ fn emit_exchange(e: &mut Emitter, x: Exchange, pc: u32) {
 ///   forms), which is why the address fix-up is a comparison and not a constant;
 /// * an `STM` that stores its own base **after** the first slot stores the
 ///   *written-back* value, not the register — the interpreter's `first` rule.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_block_transfer(e: &mut Emitter, b: BlockTransfer, pc: u32, cfg: EmitCfg) {
     let count = b.count();
     let span = b.span();
@@ -1093,6 +1153,7 @@ fn emit_block_transfer(e: &mut Emitter, b: BlockTransfer, pc: u32, cfg: EmitCfg)
 ///
 /// `CTX_EXIT_IDX` is 0 when a block runs to its end, so only this path writes
 /// it and the common case pays nothing.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_branch_taken_exit(e: &mut Emitter, op: &Instr, pc: u32) {
     let target = match op {
         Instr::Branch(b) => {
@@ -1109,6 +1170,7 @@ fn emit_branch_taken_exit(e: &mut Emitter, op: &Instr, pc: u32) {
     e.mov_mi(Mem::new(CTX, CTX_EXIT_IDX), 1);
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_branch(e: &mut Emitter, b: DirectBranch, pc: u32, terminal: bool) {
     // `BL` links wherever it sits: the link register is architectural state the
     // trace cannot skip.
@@ -1140,7 +1202,7 @@ fn emit_branch(e: &mut Emitter, b: DirectBranch, pc: u32, terminal: bool) {
 ///
 /// One definition, used by both epilogue sites and by [`Compiled`], so the
 /// Thumb rule cannot be applied in one place and forgotten in the other.
-fn hist_for(thumb: bool, hist: &[u64; 6]) -> [u64; 6] {
+pub(crate) fn hist_for(thumb: bool, hist: &[u64; 6]) -> [u64; 6] {
     if thumb {
         [0; 6]
     } else {
@@ -1148,6 +1210,7 @@ fn hist_for(thumb: bool, hist: &[u64; 6]) -> [u64; 6] {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_prologue(e: &mut Emitter) {
     e.push_64(GPR_BASE);
     e.push_64(CTX);
@@ -1164,6 +1227,7 @@ fn emit_prologue(e: &mut Emitter) {
 /// either. `hist` is already empty for a Thumb block — `execute_thumb` never
 /// touches `arm_class_hist`, so contributing to it would report Thumb work as
 /// ARM work in the very evidence that decides what to optimise next.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_epilogue(e: &mut Emitter, static_cycles: u32, retired: usize, hist: &[u64; 6]) {
     e.mov_mr(Mem::new(CTX, CTX_CPSR), CPSR);
     e.alu_mi(AluOp::Add, Mem::new(CTX, CTX_RETIRED), retired as u32);
@@ -1184,6 +1248,7 @@ fn emit_epilogue(e: &mut Emitter, static_cycles: u32, retired: usize, hist: &[u6
 }
 
 /// Everything one linked exit needs baked in. All compile-time constants.
+#[cfg(all(windows, target_arch = "x86_64"))]
 struct ExitShape {
     index: u8,
     target: Option<u32>,
@@ -1215,6 +1280,7 @@ struct ExitShape {
 /// The epilogue re-asserts `pc_modified` because an **unlinked** slot points
 /// here after step 3 already cleared it; a per-exit constant restores the
 /// truth either way.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_linked_exit(
     e: &mut Emitter,
     slots: &LinkSlots,
@@ -1256,6 +1322,7 @@ fn emit_linked_exit(
 /// The shared per-exit epilogue: re-assert this exit's own truth, publish
 /// CPSR, return the banked cycle total. Returns its code offset — the
 /// unlinked value for this exit's slot.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_exit_epilogue(e: &mut Emitter, shape: &ExitShape) -> usize {
     let epilogue_offset = e.len();
     e.mov_mi(Mem::new(CTX, CTX_PC_MODIFIED), u32::from(shape.sets_pc));
@@ -1279,6 +1346,7 @@ fn emit_exit_epilogue(e: &mut Emitter, shape: &ExitShape) -> usize {
 ///
 /// The hash is the same multiply-shift `Arm9Jit::hot_slot` uses, for the same
 /// reason: block starts are aligned, so low bits carry no entropy.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_dispatch_exit(
     e: &mut Emitter,
     plan: &DispatchPlan,
@@ -1350,7 +1418,7 @@ fn emit_dispatch_exit(
 
 /// An ARM condition code, with `AL` named so the common case is readable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArmCond(u32);
+pub struct ArmCond(pub(crate) u32);
 
 impl ArmCond {
     pub const ALWAYS: Self = Self(0xE);
@@ -1365,6 +1433,7 @@ impl ArmCond {
 /// The single-flag conditions are one `test` and one branch. `GE`/`LT`/`GT`/`LE`
 /// need `N == V`, which is computed by shifting V up to N's position and
 /// XOR-ing: bit 31 of the result is `N ^ V`, so `sign set` means they differ.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_condition_fails(e: &mut Emitter, cond: ArmCond) -> Vec<usize> {
     // Test one flag: the AND sets ZF when the flag is clear.
     let one = |e: &mut Emitter, mask: u32, fail_when_set: bool| -> Vec<usize> {
@@ -1452,7 +1521,7 @@ fn emit_condition_fails(e: &mut Emitter, cond: ArmCond) -> Vec<usize> {
 /// that follows overwrites CF anyway. Capturing it from the named bit before the
 /// shift runs is the only form that is correct in all cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shift {
+pub(crate) enum Shift {
     /// `LSL #0`: the register itself, carry unchanged. By far the most common
     /// form — `MOV rd,rm`, `ADD rd,rn,rm` — so it costs no shift at all.
     Pass,
@@ -1469,7 +1538,7 @@ enum Shift {
 impl Shift {
     /// The bit of the original `Rm` that becomes the shifter carry, or `None`
     /// when the shift leaves C alone.
-    fn carry_bit(self) -> Option<u8> {
+    pub(crate) fn carry_bit(self) -> Option<u8> {
         match self {
             Self::Pass => None,
             Self::By { carry_bit, .. } => Some(carry_bit),
@@ -1496,7 +1565,7 @@ impl Shift {
 
 /// How operand 2 is produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operand2 {
+pub(crate) enum Operand2 {
     /// A rotated immediate: the value *and* the shifter carry are constants.
     Immediate { value: u32, carry: Option<bool> },
     /// `Rm`, shifted by a constant amount.
@@ -1511,7 +1580,7 @@ enum Operand2 {
 /// at all. Modelling that as a mode rather than a `bool` is what lets both
 /// instruction sets share one emitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlagMode {
+pub(crate) enum FlagMode {
     /// Nothing published. Thumb F5 `ADD`/`MOV`, and any ARM form with S clear.
     None,
     /// N and Z only; C and V preserved. Thumb F3 `MOV` and the F4 logical ops.
@@ -1524,41 +1593,42 @@ enum FlagMode {
 }
 
 impl FlagMode {
-    fn writes_anything(self) -> bool {
+    pub(crate) fn writes_anything(self) -> bool {
         !matches!(self, Self::None)
     }
 }
 
 /// The decoded form of a supported data-processing instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DataProcImm {
-    cond: ArmCond,
-    opcode: u32,
-    rn: u32,
-    rd: u32,
-    flags: FlagMode,
-    operand: Operand2,
+pub(crate) struct DataProcImm {
+    pub(crate) cond: ArmCond,
+    pub(crate) opcode: u32,
+    pub(crate) rn: u32,
+    pub(crate) rd: u32,
+    pub(crate) flags: FlagMode,
+    pub(crate) operand: Operand2,
     /// Word-align R15 before using it as operand 1.
     ///
     /// Thumb's `ADD Rd, PC, #off` reads `R15 & !2`; see
     /// [`SingleTransfer::align_base`]. Only meaningful when `rn == 15`.
-    align_rn: bool,
+    pub(crate) align_rn: bool,
 }
 
 impl DataProcImm {
     /// True for the opcodes that discard their result (`TST`/`TEQ`/`CMP`/`CMN`).
-    fn discards_result(&self) -> bool {
+    pub(crate) fn discards_result(&self) -> bool {
         (0x8..=0xB).contains(&self.opcode)
     }
     /// True for the opcodes whose flags come from the barrel shifter rather than
     /// from an arithmetic carry: `AND EOR TST TEQ ORR MOV BIC MVN`.
-    fn is_logical(&self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn is_logical(&self) -> bool {
         matches!(self.opcode, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
     }
 
     /// Does the shifter carry-out need capturing before the ALU overwrites CF?
     /// Only [`FlagMode::Logical`] consumes it.
-    fn needs_shifter_carry(&self) -> bool {
+    pub(crate) fn needs_shifter_carry(&self) -> bool {
         self.flags == FlagMode::Logical
     }
 }
@@ -1567,7 +1637,7 @@ impl DataProcImm {
 /// register (bit 25 set). The shift amount is always a constant in this
 /// space — bit 4 set is the UNDEFINED-instruction window and is declined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransferOffset {
+pub(crate) enum TransferOffset {
     Imm(u32),
     /// `Rm` with a constant shift, materialised by [`emit_operand2`] with the
     /// carry left alone — an address computation publishes no flags.
@@ -1576,26 +1646,26 @@ enum TransferOffset {
 
 /// `LDR`/`LDRB`/`STR`/`STRB`, immediate or register offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SingleTransfer {
-    cond: ArmCond,
-    load: bool,
-    byte: bool,
+pub(crate) struct SingleTransfer {
+    pub(crate) cond: ArmCond,
+    pub(crate) load: bool,
+    pub(crate) byte: bool,
     /// P: add the offset before the access rather than after it.
-    pre: bool,
+    pub(crate) pre: bool,
     /// U: add rather than subtract.
-    up: bool,
+    pub(crate) up: bool,
     /// W. A post-indexed form always writes back, whatever this says.
-    writeback: bool,
-    rn: u32,
-    rd: u32,
-    offset: TransferOffset,
+    pub(crate) writeback: bool,
+    pub(crate) rn: u32,
+    pub(crate) rd: u32,
+    pub(crate) offset: TransferOffset,
     /// Word-align the base before adding the offset.
     ///
     /// Thumb's PC-relative forms read `R15 & !2`, because R15 in Thumb state is
     /// only halfword-aligned and these access words. Missing the mask puts the
     /// access two bytes out — on the right page, in the right region, reading
     /// the wrong word.
-    align_base: bool,
+    pub(crate) align_base: bool,
 }
 
 impl SingleTransfer {
@@ -1604,7 +1674,7 @@ impl SingleTransfer {
     /// The rule differs by direction, and the difference is real: a load that
     /// would write its own destination skips the writeback entirely, because
     /// the loaded value wins.
-    fn writes_base(&self) -> bool {
+    pub(crate) fn writes_base(&self) -> bool {
         let wb = self.writeback || !self.pre;
         if self.load {
             wb && self.rd != self.rn
@@ -1618,7 +1688,7 @@ impl SingleTransfer {
 /// only — `LDRD`/`STRD` (ARMv5E, L=0 with SH >= 2) move a register pair and
 /// are declined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HalfKind {
+pub(crate) enum HalfKind {
     /// `LDRH`/`STRH`: zero-extended halfword.
     Half,
     /// `LDRSB`: sign-extended byte.
@@ -1631,7 +1701,7 @@ enum HalfKind {
 /// or a plain register — no barrel shift exists in this encoding, which is
 /// why the register form is translatable here and not in the word space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HalfOffset {
+pub(crate) enum HalfOffset {
     Imm(u32),
     Reg(u32),
 }
@@ -1640,21 +1710,21 @@ enum HalfOffset {
 /// (`arm_halfword_transfer`): 3 cycles, writeback-before-destination on
 /// loads, store-then-writeback on `STRH`, `Rd == Rn` loads skip writeback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HalfTransfer {
-    cond: ArmCond,
-    load: bool,
-    kind: HalfKind,
-    pre: bool,
-    up: bool,
-    writeback: bool,
-    rn: u32,
-    rd: u32,
-    offset: HalfOffset,
+pub(crate) struct HalfTransfer {
+    pub(crate) cond: ArmCond,
+    pub(crate) load: bool,
+    pub(crate) kind: HalfKind,
+    pub(crate) pre: bool,
+    pub(crate) up: bool,
+    pub(crate) writeback: bool,
+    pub(crate) rn: u32,
+    pub(crate) rd: u32,
+    pub(crate) offset: HalfOffset,
 }
 
 impl HalfTransfer {
     /// Same direction-dependent rule as [`SingleTransfer::writes_base`].
-    fn writes_base(&self) -> bool {
+    pub(crate) fn writes_base(&self) -> bool {
         let wb = self.writeback || !self.pre;
         if self.load {
             wb && self.rd != self.rn
@@ -1670,17 +1740,17 @@ impl HalfTransfer {
 /// interpreter would read the block's synthetic R15 slot or write the PC
 /// without a refill, and real code never multiplies the program counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Multiply {
-    cond: ArmCond,
-    accumulate: bool,
-    set_flags: bool,
+pub(crate) struct Multiply {
+    pub(crate) cond: ArmCond,
+    pub(crate) accumulate: bool,
+    pub(crate) set_flags: bool,
     /// `None` = 32-bit MUL/MLA (`rd` result, `rn` accumulator);
     /// `Some(signed)` = long form (`rd` = RdHi, `rn` = RdLo).
-    long: Option<bool>,
-    rd: u32,
-    rn: u32,
-    rs: u32,
-    rm: u32,
+    pub(crate) long: Option<bool>,
+    pub(crate) rd: u32,
+    pub(crate) rn: u32,
+    pub(crate) rs: u32,
+    pub(crate) rm: u32,
 }
 
 /// A direct `B`/`BL`. Always the last instruction of its block.
@@ -1690,11 +1760,11 @@ struct Multiply {
 /// knows — and keeping `decode` address-independent is what lets a block be
 /// cached by address alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirectBranch {
-    cond: ArmCond,
-    link: bool,
+pub(crate) struct DirectBranch {
+    pub(crate) cond: ArmCond,
+    pub(crate) link: bool,
     /// Sign-extended 24-bit word offset, as encoded.
-    offset: i32,
+    pub(crate) offset: i32,
 }
 
 /// `LDM`/`STM` without the S bit.
@@ -1703,41 +1773,41 @@ struct DirectBranch {
 /// addresses and the cycle count are all compile-time constants — only the base
 /// value is a run-time quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockTransfer {
-    cond: ArmCond,
-    load: bool,
+pub(crate) struct BlockTransfer {
+    pub(crate) cond: ArmCond,
+    pub(crate) load: bool,
     /// P: the first access is offset by a word when `up == pre`.
-    pre: bool,
+    pub(crate) pre: bool,
     /// U: ascending addresses.
-    up: bool,
-    writeback: bool,
-    rn: u32,
+    pub(crate) up: bool,
+    pub(crate) writeback: bool,
+    pub(crate) rn: u32,
     /// Bit `r` set means register `r` takes part. Never contains R15 for a load
     /// (the scanner excludes that), and never empty.
-    list: u16,
+    pub(crate) list: u16,
     /// Cycles the interpreter charges.
     ///
     /// Not derivable from the register count: `arm_block_transfer` returns
     /// `count + 2`, but Thumb's `thumb_push_pop` and `thumb_block` both return
     /// **3 flat**. Charging ARM's formula for a Thumb `POP {r0-r7}` would
     /// over-report by six cycles and drag the whole peripheral schedule.
-    cycle_cost: u32,
+    pub(crate) cycle_cost: u32,
 }
 
 impl BlockTransfer {
-    fn count(&self) -> u32 {
+    pub(crate) fn count(&self) -> u32 {
         u32::from(self.list.count_ones() as u16)
     }
 
     /// Does this load distribute into R15? Only reachable when the dispatch
     /// scanner ended the block with it; the interworking write is
     /// [`emit_pc_write_interworking`].
-    fn loads_pc(&self) -> bool {
+    pub(crate) fn loads_pc(&self) -> bool {
         self.load && (self.list & 0x8000) != 0
     }
 
     /// Bytes the transfer spans.
-    fn span(&self) -> u32 {
+    pub(crate) fn span(&self) -> u32 {
         self.count() * 4
     }
 
@@ -1745,7 +1815,7 @@ impl BlockTransfer {
     ///
     /// A load that reloads its own base does not: the loaded value wins, which
     /// is the same rule single transfers follow for `Rd == Rn`.
-    fn writes_base(&self) -> bool {
+    pub(crate) fn writes_base(&self) -> bool {
         self.writeback && !(self.load && (self.list >> self.rn) & 1 != 0)
     }
 }
@@ -1756,28 +1826,28 @@ impl BlockTransfer {
 /// target **verbatim**, `pc_modified`, 3 cycles; `BLX` first links
 /// `LR = R15 - 4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Exchange {
-    link: bool,
-    rm: u32,
+pub(crate) struct Exchange {
+    pub(crate) link: bool,
+    pub(crate) rm: u32,
 }
 
 /// `MRS Rd, CPSR` — one host `mov` out of the pinned CPSR register — or
 /// `MRS Rd, SPSR`, a thunk read of the banked field the CPU owns (the ITCM
 /// IRQ trampoline's idiom, ×36k refused chain targets before it compiled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Mrs {
-    cond: ArmCond,
-    rd: u32,
-    spsr: bool,
+pub(crate) struct Mrs {
+    pub(crate) cond: ArmCond,
+    pub(crate) rd: u32,
+    pub(crate) spsr: bool,
 }
 
 /// ARMv5 `CLZ Rd, Rm`: `Rm.leading_zeros()`, one cycle, no flags. Host
 /// `bsr` plus a branched zero case (`bsr`'s destination is undefined there).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Clz {
-    cond: ArmCond,
-    rd: u32,
-    rm: u32,
+pub(crate) struct Clz {
+    pub(crate) cond: ArmCond,
+    pub(crate) rd: u32,
+    pub(crate) rm: u32,
 }
 
 /// `MSR CPSR_fields, op` — committed through a thunk that owns the parts a
@@ -1786,17 +1856,17 @@ struct Clz {
 /// block terminator, so the flag is checked before the next guest
 /// instruction, exactly as the interpreter's boundary would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Msr {
+pub(crate) struct Msr {
     /// The field mask `arm_psr_transfer` derives from bits 19/16.
-    mask: u32,
-    operand: MsrOperand,
+    pub(crate) mask: u32,
+    pub(crate) operand: MsrOperand,
     /// The immediate encoding retires in `arm_class_hist` bucket 1, the
     /// register one in bucket 0 — the interpreter bumps before dispatching.
-    imm_form: bool,
+    pub(crate) imm_form: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MsrOperand {
+pub(crate) enum MsrOperand {
     Imm(u32),
     Reg(u32),
 }
@@ -1807,9 +1877,9 @@ enum MsrOperand {
 /// (`GbaCpu::check_condition` mirrors the ARM table), so the shared
 /// condition emitter applies unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThumbBranch {
-    cond: ArmCond,
-    delta: i32,
+pub(crate) struct ThumbBranch {
+    pub(crate) cond: ArmCond,
+    pub(crate) delta: i32,
 }
 
 /// Thumb F19 `BL` **pair**. Both halves are in the body (the scanner pushes
@@ -1818,13 +1888,13 @@ struct ThumbBranch {
 /// like ARM's `BL`. The first half emits the link; the second half is
 /// [`Instr::TBlPad`], keeping the body/decoded arrays aligned 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThumbBl {
-    target: u32,
+pub(crate) struct ThumbBl {
+    pub(crate) target: u32,
 }
 
 /// One translatable ARM instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Instr {
+pub(crate) enum Instr {
     DataProc(DataProcImm),
     Transfer(SingleTransfer),
     Half(HalfTransfer),
@@ -1862,7 +1932,7 @@ enum Instr {
 impl Instr {
     /// Word reads are the only load paths that can reach the side-effecting
     /// Gamecard port. Byte/halfword reads leave IRQ state unchanged.
-    fn reads_word_memory(&self) -> bool {
+    pub(crate) fn reads_word_memory(&self) -> bool {
         match self {
             Self::Transfer(t) => t.load && !t.byte,
             Self::Block(b) => b.load,
@@ -1871,7 +1941,7 @@ impl Instr {
         }
     }
 
-    fn cond(&self) -> ArmCond {
+    pub(crate) fn cond(&self) -> ArmCond {
         match self {
             Self::DataProc(d) => d.cond,
             Self::Transfer(t) => t.cond,
@@ -1897,7 +1967,7 @@ impl Instr {
     /// Cycles the interpreter charges. `arm_data_processing` returns 1,
     /// `arm_single_transfer` 3, and a taken branch 3 — so a block's total is a
     /// sum, and a conditional instruction's is only known at run time.
-    fn cycles(&self) -> u32 {
+    pub(crate) fn cycles(&self) -> u32 {
         match self {
             // `arm_psr_transfer` returns 1 for both directions; the F19 `BL`
             // first half and `thumb_hi_reg` (BX included) are 1 too. CLZ and
@@ -1929,7 +1999,7 @@ impl Instr {
     }
 
     /// The `arm_class_hist` bucket `GbaCpu::execute_arm` would have used.
-    fn hist_bucket(&self) -> usize {
+    pub(crate) fn hist_bucket(&self) -> usize {
         match self {
             Self::DataProc(d) => match d.operand {
                 Operand2::Register { .. } => 0,
@@ -1955,7 +2025,7 @@ impl Instr {
 
     /// Does this instruction leave R15 holding a run-time value the dispatch
     /// exit should probe on?
-    fn is_runtime_branch(&self) -> bool {
+    pub(crate) fn is_runtime_branch(&self) -> bool {
         match self {
             Self::Exchange(_) => true,
             Self::Block(b) => b.loads_pc(),
@@ -2581,6 +2651,7 @@ fn decode_data_proc_any_rd(inst: u32, cond: ArmCond) -> Option<DataProcImm> {
 /// Every volatile register is destroyed by this — which is safe only because
 /// guest registers live in memory behind `rbx` and CPSR is in `rsi`, both
 /// callee-saved.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_thunk_call(e: &mut Emitter, thunk: usize, takes_context: bool) {
     if takes_context {
         e.mov_rr_64(Reg::Rcx, CTX);
@@ -2593,6 +2664,7 @@ fn emit_thunk_call(e: &mut Emitter, thunk: usize, takes_context: bool) {
     e.alu_ri_64(AluOp::Add, Reg::Rsp, 32);
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_transfer(e: &mut Emitter, t: SingleTransfer, pc: u32, cfg: EmitCfg) {
     // `Rn == 15` is a constant inside a block; it is only ever a source here,
     // because `decode_transfer` rejects a writeback into it.
@@ -2674,6 +2746,7 @@ fn emit_transfer(e: &mut Emitter, t: SingleTransfer, pc: u32, cfg: EmitCfg) {
 /// interpreter's order, which `Rd == Rn` makes observable. The register
 /// offset needs no barrel shifter in this space, so it is a plain re-read;
 /// sign extension happens host-side on the thunk's zero-extended return.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_half(e: &mut Emitter, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
     let load_base = |e: &mut Emitter, dst: Reg| {
         if t.rn == 15 {
@@ -2733,12 +2806,14 @@ fn emit_half(e: &mut Emitter, t: HalfTransfer, pc: u32, cfg: EmitCfg) {
 
 /// An x86 source operand: an immediate, or a register already holding the value.
 #[derive(Debug, Clone, Copy)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 enum Src {
     Imm(u32),
     Reg(Reg),
 }
 
 /// Apply an ALU operation with either source form.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn alu(e: &mut Emitter, op: AluOp, dst: Reg, src: Src) {
     match src {
         Src::Imm(v) => e.alu_ri(op, dst, v),
@@ -2749,6 +2824,7 @@ fn alu(e: &mut Emitter, op: AluOp, dst: Reg, src: Src) {
 /// Where the shifter carry-out comes from, for a logical operation that has to
 /// publish it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 enum ShifterCarry {
     /// C is left as it was: `LSL #0`, and a rotation of zero on an immediate.
     Unchanged,
@@ -2762,6 +2838,7 @@ enum ShifterCarry {
 /// `need_carry` is `set_flags && is_logical` — the only case that consumes the
 /// shifter carry. When it is false the returned [`ShifterCarry::Unchanged`] is
 /// never read, which is why not capturing it is safe rather than merely cheap.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_operand2(
     e: &mut Emitter,
     operand: Operand2,
@@ -2814,6 +2891,7 @@ fn emit_operand2(
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_data_proc_imm(e: &mut Emitter, op: DataProcImm, pc: u32) {
     // MOV and MVN ignore Rn. With an immediate operand their result is a
     // constant, and so are N and Z, so nothing has to run at all.
@@ -2929,23 +3007,27 @@ fn emit_data_proc_imm(e: &mut Emitter, op: DataProcImm, pc: u32) {
 
 /// Does this opcode compute its result by subtracting, so that x86's CF is the
 /// inverse of ARM's C?
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn subtracts(opcode: u32) -> bool {
     matches!(opcode, 0x2 | 0x3 | 0x6 | 0x7 | 0xA)
 }
 
 /// `bt cpsr, 29` — put the guest carry into the host CF for `adc`.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_load_guest_carry(e: &mut Emitter) {
     e.bt_ri(CPSR, 29);
 }
 
 /// The same, inverted, for `sbb`: ARM's `SBC` is `op1 + !op2 + C`, which is
 /// `op1 - op2 - (1 - C)`, and x86's `sbb` subtracts `CF`. So CF must be `!C`.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_load_guest_carry_inverted(e: &mut Emitter) {
     e.bt_ri(CPSR, 29);
     e.cmc();
 }
 
 /// Merge a compile-time-constant N/Z/C into CPSR, leaving V alone.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_constant_logical_flags(e: &mut Emitter, result: u32, shifter_carry: Option<bool>) {
     let mut set = 0u32;
     let mut mask = N | Z;
@@ -2970,6 +3052,7 @@ fn emit_constant_logical_flags(e: &mut Emitter, result: u32, shifter_carry: Opti
 /// Extract N and Z from the flags the last x86 operation left, and apply the
 /// shifter carry. **V is not touched**, which is the ARM rule for a logical
 /// operation and differs from x86, where the operation cleared OF.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_logical_flags(e: &mut Emitter, shifter_carry: ShifterCarry) {
     e.lahf(); // ah: bit 7 = SF, bit 6 = ZF  ->  eax bits 15, 14
     e.mov_rr(PACK, FLAGS);
@@ -2996,6 +3079,7 @@ fn emit_logical_flags(e: &mut Emitter, shifter_carry: ShifterCarry) {
 ///
 /// `invert_carry` is set for the subtracting opcodes: x86 sets CF on borrow and
 /// ARM clears C on borrow, so the bit has to be flipped before it is read.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_arithmetic_flags(e: &mut Emitter, invert_carry: bool) {
     if invert_carry {
         e.cmc();
@@ -3021,7 +3105,7 @@ fn emit_arithmetic_flags(e: &mut Emitter, invert_carry: bool) {
     e.alu_rr(AluOp::Or, CPSR, PACK);
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
