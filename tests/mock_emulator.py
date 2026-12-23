@@ -185,7 +185,7 @@ class MockEmulator:
     # of accepting it and silently keeping the previous speed; this mock has to
     # agree or the e2e tests stop describing the shipped contract.
     MIN_SPEED = 0.05
-    MAX_SPEED = 16.0
+    MAX_SPEED = 6.0
 
     def set_speed(self, speed_str: str) -> str:
         """Sets emulator execution speed.
@@ -747,7 +747,7 @@ class MockEmulator:
                     raise KeyError(f"Missing key in state data: {key}")
 
             saved_speed = float(state_data["speed"])
-            if not 0.05 <= saved_speed <= 16.0:
+            if not self.MIN_SPEED <= saved_speed <= self.MAX_SPEED:
                 return "LOAD_STATE_ERROR Invalid speed"
             self.console_type = state_data["console_type"]
             self.playback_state = state_data["playback_state"]

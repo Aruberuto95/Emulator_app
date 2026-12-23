@@ -115,7 +115,7 @@ reservadas se rechazan conservando la asignación anterior.
 
 | Ajuste | Uso |
 | --- | --- |
-| SPEED | Izquierda/derecha: de 0.5x a 5x, en pasos de 0.1x |
+| SPEED | Izquierda/derecha: de 0.5x a 6x, en pasos de 0.1x |
 | FRAME SKIP | Izquierda/derecha: 0–9; aparece después de SPEED |
 | SCALE | Izquierda/derecha: escala de la ventana |
 | VSYNC | Izquierda/derecha o Enter/Espacio: activar/desactivar |
@@ -371,7 +371,7 @@ frecuencia son diagnósticos separados.
 La sonda `wall_clock_speed_ceiling_probe` mide el núcleo sin presentación GUI:
 
 ~~~powershell
-cmake -E env "EMU_BENCH_ROM=$rom" "EMU_STATE_DIR=$run" EMU_STATE_SLOT=0 EMU_BENCH_SPEEDS=1,5 EMU_BENCH_WINDOW_MS=8000 EMU_BENCH_REPEATS=3 EMU_BENCH_FRAME_SKIP=0 EMU_BENCH_AUDIO_HZ=48000 cargo test --locked --release -j 2 -p emulator_core wall_clock_speed_ceiling_probe -- --ignored --nocapture --test-threads=1
+cmake -E env "EMU_BENCH_ROM=$rom" "EMU_STATE_DIR=$run" EMU_STATE_SLOT=0 EMU_BENCH_SPEEDS=1,6 EMU_BENCH_WINDOW_MS=8000 EMU_BENCH_REPEATS=3 EMU_BENCH_FRAME_SKIP=0 EMU_BENCH_AUDIO_HZ=48000 cargo test --locked --release -j 2 -p emulator_core wall_clock_speed_ceiling_probe -- --ignored --nocapture --test-threads=1
 ~~~
 
 | Variable de sonda | Valores / predeterminado |
@@ -380,7 +380,7 @@ cmake -E env "EMU_BENCH_ROM=$rom" "EMU_STATE_DIR=$run" EMU_STATE_SLOT=0 EMU_BENC
 | `EMU_STATE_DIR`, `EMU_STATE_SLOT` | Escena; ranura `0` por defecto, sin directorio mide arranque |
 | `EMU_BENCH_WINDOW_MS` | 1–300000; 1500 por defecto |
 | `EMU_BENCH_REPEATS` | 1–20; 3 por defecto |
-| `EMU_BENCH_SPEEDS` | Lista admitida por el núcleo; `1,4,5` por defecto |
+| `EMU_BENCH_SPEEDS` | Lista admitida por el núcleo; `1,4,6` por defecto |
 | `EMU_BENCH_FRAME_SKIP` | 0–9; ausente conserva el estado |
 | `EMU_BENCH_AUDIO_HZ` | 8000–192000; NDS usa 48000 por defecto |
 

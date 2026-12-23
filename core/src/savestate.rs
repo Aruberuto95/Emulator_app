@@ -1534,7 +1534,7 @@ mod state_validation_tests {
         let marker = "\"speed\": ";
         let start = good.find(marker).expect("state carries a speed field") + marker.len();
         let end = start + good[start..].find(',').expect("speed field ends in a comma");
-        for bad in ["0.0000036", "0", "-1", "1000", "NaN", "inf"] {
+        for bad in ["0.0000036", "0", "-1", "6.1", "16.0", "1000", "NaN", "inf"] {
             let tampered = format!("{}{bad}{}", &good[..start], &good[end..]);
             std::fs::write(&path, &tampered).expect("write tampered state");
             let error = emu.load_state("speedtest", base);

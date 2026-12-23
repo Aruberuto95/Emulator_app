@@ -20,6 +20,27 @@ def test_cli_frame_skip_rejects_values_outside_core_range(value):
     assert "Frame skip" in result.stderr
 
 
+@pytest.mark.parametrize("value", ["6.1", "16.0"])
+def test_cli_speed_rejects_values_above_6x_cap(value):
+    result = subprocess.run(
+        [resolve_binary(), "--headless", "--ticks", "0", "--speed", value],
+        cwd=WORKSPACE, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "SET_SPEED_ERROR" in result.stderr
+
+
+def test_cli_speed_accepts_6x_cap(tmp_path):
+    import json
+    state_path = tmp_path / "speed6.json"
+    env = dict(os.environ, ALLOWED_DUMP_DIR=str(tmp_path))
+    result = subprocess.run(
+        [resolve_binary(), "--headless", "--ticks", "0", "--speed", "6.0",
+         "--dump-state", str(state_path)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(state_path.read_text(encoding="utf-8"))["speed"] == 6
+
+
 @pytest.mark.parametrize("value", [0, 9])
 def test_cli_frame_skip_accepts_core_boundaries(tmp_path, value):
     import json

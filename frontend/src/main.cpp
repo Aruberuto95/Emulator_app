@@ -383,16 +383,15 @@ static bool persist_battery(ffi::Emulator& emu, SDL_Window* window = nullptr) {
 // Slowest and fastest multipliers the SPEED settings row offers.
 //
 // Distinct from the core's accepted range (`ffi::min_speed()`/`ffi::max_speed()`,
-// currently 0.05..16): that range is about what `set_speed` will *honour*, this
+// currently 0.05..6): that range is about what `set_speed` will *honour*, this
 // one is about what is worth putting in front of a player. `ui_speed_bounds`
 // intersects the two, so the row can never offer a value the core would silently
 // drop, and raising the core's limits never has to be mirrored here.
 //
-// 5.0 is the target the consoles are measured against by
-// `wall_clock_speed_ceiling_probe` in core/src/emulator.rs. Reaching it is a
-// property of core throughput, host and scene; the achieved rate is measured below.
+// 6.0 is the fixed upper speed limit for GBC, GBA, and NDS (N64 remains 1.0x).
+// Reaching it is a property of core throughput, host and scene; the achieved rate is measured below.
 static constexpr float UI_SPEED_MIN = 0.5f;
-static constexpr float UI_SPEED_MAX = 5.0f;
+static constexpr float UI_SPEED_MAX = 6.0f;
 static constexpr float UI_SPEED_STEP = 0.1f;
 // Keep CLI, protocol and GUI aligned with Emulator::MAX_FRAME_SKIP.
 static constexpr int MAX_MANUAL_FRAME_SKIP = 9;

@@ -518,12 +518,61 @@ impl Emulator {
         // for real ROMs (nothing renders it) and has been removed. player_x/y now carry only
         // ROM-load defaults + savestate values, which is all the FFI getters/tests rely on.
         if self.console_type == crate::ffi::ConsoleType::Gbc && self.rom_loaded {
+            /// Computes a VBlank-aligned `[render_start, render_end)` cycle window within
+            /// `cycle_budget` for GBC fast-forward (`speed >= 2.0`), matching the NDS
+            /// approach so accumulated CPU overshoot never shifts rendering past `LY = 0`
+            /// or drops the VBlank `present_frame()` edge.
+            #[inline]
+            fn gbc_render_window(
+                speed: f32,
+                base_cycles: u32,
+                cycle_budget: u32,
+                ly: u8,
+                cycle_accumulator: u32,
+                double_speed: bool,
+            ) -> (u32, u32) {
+                if speed < 2.0 || base_cycles == 0 {
+                    return (0, cycle_budget);
+                }
+                let line_len = if double_speed { 912u32 } else { 456u32 };
+                let vblank_phase = 144u32 * line_len;
+                let phase = (u32::from(ly)
+                    .saturating_mul(line_len)
+                    .saturating_add(cycle_accumulator))
+                    % base_cycles;
+                let first_vblank = (vblank_phase + base_cycles - phase) % base_cycles;
+                if cycle_budget < first_vblank.saturating_add(base_cycles) {
+                    return (0, cycle_budget);
+                }
+                let last_vblank =
+                    first_vblank + (cycle_budget - first_vblank) / base_cycles * base_cycles;
+                (last_vblank - base_cycles, last_vblank)
+            }
+
+            #[inline]
+            fn gbc_apu_chunk(double_speed: bool, speed: f32) -> u32 {
+                // Batch APU ticks up to ~1 output sample (96/192 cycles at 1x, scaled by
+                // speed during fast-forward and capped at the frame sequencer period) to cut
+                // resampler overhead without drifting past the frame sequencer rate or missing
+                // NR50/51/52 edits.
+                let base_apu_chunk = if double_speed { 192u32 } else { 96u32 };
+                let frame_seq_rate = if double_speed { 16384u32 } else { 8192u32 };
+                if speed > 1.0 {
+                    (base_apu_chunk as f32 * speed)
+                        .round()
+                        .clamp(base_apu_chunk as f32, frame_seq_rate as f32) as u32
+                } else {
+                    base_apu_chunk
+                }
+            }
+
             self.gbc_mmu.buttons = self.buttons;
             self.gbc_mmu.apu.resampler.sample_count = 0;
 
             let mut cycles_run = 0u32;
             let mut instructions_run = 0u32;
             let mut apu_pending = 0u32;
+            let mut rtc_cycles_pending = 0u64;
             let mut last_apu_io = [
                 self.gbc_mmu.io[0x24],
                 self.gbc_mmu.io[0x25],
@@ -534,33 +583,85 @@ impl Emulator {
             // back/front buffers and their offsets, so any pre-borrowed slice would go stale.
             let audio_off = self.audio_offset;
             let video_len = 160 * 144;
-            let double_speed = self.gbc_cpu.double_speed;
-            // Batch APU ticks up to ~1 output sample (96/192 cycles at 1x, scaled by
-            // speed during fast-forward and capped at the frame sequencer period) to cut
-            // resampler overhead without drifting past the frame sequencer rate or missing
-            // NR50/51/52 edits.
-            let base_apu_chunk = if double_speed { 192u32 } else { 96u32 };
-            let frame_seq_rate = if double_speed { 16384u32 } else { 8192u32 };
-            let apu_chunk = if self.speed > 1.0 {
-                (base_apu_chunk as f32 * self.speed)
-                    .round()
-                    .clamp(base_apu_chunk as f32, frame_seq_rate as f32) as u32
-            } else {
-                base_apu_chunk
-            };
+            let mut double_speed = self.gbc_cpu.double_speed;
+            let mut gbc_base_cycles = base_cycles;
+            let mut gbc_cycle_budget = cycle_budget;
+            let mut apu_chunk = gbc_apu_chunk(double_speed, self.speed);
+            let mut rendered_this_tick = false;
+            let (mut render_start, mut render_end) = gbc_render_window(
+                self.speed,
+                gbc_base_cycles,
+                gbc_cycle_budget,
+                self.gbc_mmu.io[0x44],
+                self.gbc_ppu.cycle_accumulator,
+                double_speed,
+            );
 
-            while cycles_run < cycle_budget {
-                if instructions_run >= cycle_budget {
+            while cycles_run < gbc_cycle_budget {
+                if instructions_run >= gbc_cycle_budget {
                     break;
                 }
 
+                let prev_cycles = cycles_run;
                 let elapsed = self.gbc_cpu.step(&mut self.gbc_mmu);
                 cycles_run += elapsed;
                 instructions_run += 1;
                 apu_pending += elapsed;
+                rtc_cycles_pending += u64::from(elapsed);
 
-                let render_pixels =
-                    is_render_tick && in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+                // Detect mid-tick CGB KEY1 + STOP speed transitions so PPU, APU, RTC,
+                // render alignment, and remaining budget follow the new clock rate.
+                if self.gbc_cpu.double_speed != double_speed {
+                    let old_double_speed = double_speed;
+                    self.gbc_mmu.apu.tick(
+                        apu_pending,
+                        &mut self.gbc_mmu.io,
+                        &mut self.raw_audio_buffer,
+                        audio_off,
+                        old_double_speed,
+                        self.speed,
+                    );
+                    apu_pending = 0;
+                    last_apu_io = [
+                        self.gbc_mmu.io[0x24],
+                        self.gbc_mmu.io[0x25],
+                        self.gbc_mmu.io[0x26],
+                    ];
+                    self.gbc_mmu
+                        .mbc
+                        .rtc
+                        .tick_cycles(rtc_cycles_pending, old_double_speed);
+                    rtc_cycles_pending = 0;
+
+                    double_speed = self.gbc_cpu.double_speed;
+                    gbc_base_cycles = if double_speed { 140_448 } else { 70_224 };
+                    apu_chunk = gbc_apu_chunk(double_speed, self.speed);
+                    let remaining_old = gbc_cycle_budget.saturating_sub(cycles_run);
+                    let remaining_new = if old_double_speed && !double_speed {
+                        remaining_old / 2
+                    } else {
+                        remaining_old.saturating_mul(2)
+                    };
+                    gbc_cycle_budget = cycles_run.saturating_add(remaining_new);
+                    if self.speed >= 2.0 && !rendered_this_tick {
+                        let (rs, re) = gbc_render_window(
+                            self.speed,
+                            gbc_base_cycles,
+                            remaining_new,
+                            self.gbc_mmu.io[0x44],
+                            self.gbc_ppu.cycle_accumulator,
+                            double_speed,
+                        );
+                        render_start = cycles_run.saturating_add(rs);
+                        render_end = cycles_run.saturating_add(re);
+                    }
+                }
+
+                let render_pixels = is_render_tick
+                    && (self.speed < 2.0
+                        || (!rendered_this_tick
+                            && prev_cycles >= render_start
+                            && prev_cycles < render_end));
 
                 let vo = self.video_offset;
                 self.gbc_ppu.tick(
@@ -597,6 +698,9 @@ impl Emulator {
                     self.gbc_ppu.frame_completed = false;
                     if render_pixels {
                         self.present_frame();
+                        if self.speed >= 2.0 {
+                            rendered_this_tick = true;
+                        }
                     }
                 }
             }
@@ -611,11 +715,13 @@ impl Emulator {
                     self.speed,
                 );
             }
-            // RTC ticks at 1-second resolution (4.19 MHz), so batching once per tick is exact.
-            self.gbc_mmu
-                .mbc
-                .rtc
-                .tick_cycles(cycles_run as u64, double_speed);
+            // RTC ticks at 1-second resolution (4.19 MHz), so batching per speed epoch is exact.
+            if rtc_cycles_pending > 0 {
+                self.gbc_mmu
+                    .mbc
+                    .rtc
+                    .tick_cycles(rtc_cycles_pending, double_speed);
+            }
 
             self.cpu_cycles = self.cpu_cycles.wrapping_add(cycles_run as u64);
         } else if self.console_type == crate::ffi::ConsoleType::Gba && self.rom_loaded {
@@ -1211,7 +1317,7 @@ impl Emulator {
     /// These resource bounds also constrain CLI and interactive commands.
     /// N64's separate 1x ceiling applies to every entry point, including the UI.
     pub const MIN_SPEED: f32 = 0.05;
-    pub const MAX_SPEED: f32 = 16.0;
+    pub const MAX_SPEED: f32 = 6.0;
 
     /// The active console owns its speed ceiling; every host entry point shares it.
     pub fn max_speed(&self) -> f32 {
@@ -1643,12 +1749,16 @@ mod speed_scaling_tests {
     #[test]
     fn n64_speed_ceiling_applies_to_setters_and_cartridge_switches() {
         let mut emu = super::Emulator::new();
-        emu.set_speed(5.0);
-        assert_eq!(emu.get_speed(), 5.0);
+        emu.set_speed(6.0);
+        assert_eq!(emu.get_speed(), 6.0);
+        for rejected in [6.1, 16.0] {
+            emu.set_speed(rejected);
+            assert_eq!(emu.get_speed(), 6.0);
+        }
         emu.console_type = crate::ffi::ConsoleType::N64;
         emu.reset_on_rom_load();
         assert_eq!(emu.get_speed(), 1.0);
-        for speed in [1.01, 5.0, 16.0, f32::INFINITY, f32::NAN, 0.0, -1.0] {
+        for speed in [1.01, 5.0, 6.0, 6.1, 16.0, f32::INFINITY, f32::NAN, 0.0, -1.0] {
             emu.set_speed(speed);
             assert_eq!(emu.get_speed(), 1.0);
         }
@@ -1658,9 +1768,115 @@ mod speed_scaling_tests {
         assert_eq!(emu.get_speed(), 1.0);
         for console in [crate::ffi::ConsoleType::Gbc, crate::ffi::ConsoleType::Gba, crate::ffi::ConsoleType::Nds] {
             emu.console_type = console;
-            emu.set_speed(5.0);
-            assert_eq!(emu.get_speed(), 5.0);
+            emu.set_speed(6.0);
+            assert_eq!(emu.get_speed(), 6.0);
+            for rejected in [6.1, 16.0] {
+                emu.set_speed(rejected);
+                assert_eq!(emu.get_speed(), 6.0);
+            }
         }
+    }
+
+    fn mock_cgb_rom(code: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x0104..0x0134].copy_from_slice(&crate::rom::GBC_LOGO);
+        rom[0x0134..0x013D].copy_from_slice(b"CBGTEST00");
+        rom[0x0143] = 0xC0; // CGB-only cartridge
+        rom[0x0147] = 0x00; // ROM ONLY
+        rom[0x0148] = 0x00; // 32 KiB
+        rom[0x0149] = 0x00; // No RAM
+        let mut checksum = 0u8;
+        for &byte in &rom[0x0134..=0x014C] {
+            checksum = checksum.wrapping_sub(byte).wrapping_sub(1);
+        }
+        rom[0x014D] = checksum;
+        rom[0x0100..0x0103].copy_from_slice(&[0xC3, 0x50, 0x01]); // JP 0x0150
+        rom[0x0150..0x0150 + code.len()].copy_from_slice(code);
+        rom
+    }
+
+    #[test]
+    fn gbc_6x_vblank_aligned_render_no_stale_top_lines() {
+        // Tight loop at 0x0100: JR -2 (18 FE)
+        let rom = mock_cgb_rom(&[0x18, 0xFE]);
+        let phases: &[(u8, u32)] = &[
+            (0, 0),
+            (0, 79),
+            (0, 81),
+            (10, 37),
+            (143, 452),
+            (144, 0),
+            (153, 455),
+        ];
+        for &(ly, acc) in phases {
+            let mut emu = Emulator::new();
+            assert!(emu.load_rom(&rom), "synthetic CGB ROM must load");
+            emu.play();
+            emu.set_speed(6.0);
+            // Enable LCD + BG; set CGB BG palette 0 color 0 to pure green (0x03E0).
+            emu.gbc_mmu.io[0x40] = 0x91;
+            emu.gbc_mmu.bg_palette_ram[0] = 0xE0;
+            emu.gbc_mmu.bg_palette_ram[1] = 0x03;
+            emu.gbc_mmu.io[0x44] = ly;
+            emu.gbc_ppu.cycle_accumulator = acc;
+            emu.raw_video_buffer.fill(0x4210);
+            emu.front_video_buffer.fill(0x1234);
+
+            emu.tick();
+            let frame = emu.get_video_buffer();
+            assert_eq!(frame.len(), 160 * 144);
+            assert!(
+                frame.iter().all(|&p| p == 0x03E0),
+                "stale or missed pixels at phase (ly={ly}, acc={acc})"
+            );
+            assert!(emu.get_cpu_cycles() >= 6 * 70_224);
+
+            // Second consecutive 6.0x tick must also present a full green frame
+            // (repainting to pure red 0x001F confirms the present edge fired again).
+            emu.gbc_mmu.bg_palette_ram[0] = 0x1F;
+            emu.gbc_mmu.bg_palette_ram[1] = 0x00;
+            emu.tick();
+            assert!(
+                emu.get_video_buffer().iter().all(|&p| p == 0x001F),
+                "second 6.0x tick missed present_frame at phase (ly={ly}, acc={acc})"
+            );
+        }
+    }
+
+    #[test]
+    fn gbc_mid_tick_key1_double_speed_switch() {
+        // Burn a small loop first so KEY1 + STOP executes mid-tick, not at cycle 0.
+        // 0x0100: LD B, $40 (06 40); DEC B (05); JR NZ, -3 (20 FD);
+        //         LD A, $01 (3E 01); LDH ($4D), A (E0 4D); STOP 0 (10 00); JR -2 (18 FE)
+        let code = [
+            0x06, 0x40, 0x05, 0x20, 0xFD,
+            0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00, 0x18, 0xFE,
+        ];
+        let rom = mock_cgb_rom(&code);
+        let mut emu = Emulator::new();
+        assert!(emu.load_rom(&rom), "synthetic CGB ROM must load");
+        emu.play();
+        emu.set_speed(6.0);
+        emu.gbc_mmu.io[0x40] = 0x91;
+        emu.gbc_mmu.bg_palette_ram[0] = 0xE0;
+        emu.gbc_mmu.bg_palette_ram[1] = 0x03;
+        emu.raw_video_buffer.fill(0x4210);
+        emu.front_video_buffer.fill(0x1234);
+
+        emu.tick();
+        assert!(emu.gbc_cpu.double_speed, "KEY1 + STOP should engage double-speed");
+        assert_eq!(emu.gbc_mmu.io[0x4D] & 0x80, 0x80, "KEY1 bit 7 must reflect double-speed");
+        // Budget started at 6 * 70_224 = 421_344 normal cycles; after switching early,
+        // the remaining cycles are doubled so total cycles must approach 6 * 140_448.
+        assert!(
+            emu.get_cpu_cycles() > 800_000,
+            "remaining tick budget must rescale to double-speed (got {})",
+            emu.get_cpu_cycles()
+        );
+        assert!(
+            emu.get_video_buffer().iter().all(|&p| p == 0x03E0),
+            "post-switch 6.0x tick must still present a complete frame"
+        );
     }
     use super::*;
     use std::path::Path;
@@ -1907,7 +2123,7 @@ mod speed_scaling_tests {
     /// EMU_STATE_DIR / EMU_STATE_SLOT select the exact starting scene; without
     /// them each sample starts at boot, which does not certify gameplay speed.
     /// EMU_BENCH_WINDOW_MS (default 1500, max 300000), EMU_BENCH_REPEATS
-    /// (default 3, max 20), and EMU_BENCH_SPEEDS (default "1,4,5") control sampling.
+    /// (default 3, max 20), and EMU_BENCH_SPEEDS (default "1,4,6") control sampling.
     /// EMU_BENCH_FRAME_SKIP (0..=9) overrides the scene setting;
     /// EMU_BENCH_AUDIO_HZ (8000..=192000) overrides audio (NDS default 48000 Hz).
     /// Every sample warms one emulated second at 1x before setting its speed,
@@ -1944,7 +2160,7 @@ mod speed_scaling_tests {
         let window_ms = bounded("EMU_BENCH_WINDOW_MS", 1500, 300_000);
         let repeats = bounded("EMU_BENCH_REPEATS", 3, 20);
         let speeds: Vec<f32> = std::env::var("EMU_BENCH_SPEEDS")
-            .unwrap_or_else(|_| "1,4,5".to_string())
+            .unwrap_or_else(|_| "1,4,6".to_string())
             .split(',')
             .map(|s| s.trim().parse().expect("EMU_BENCH_SPEEDS must be comma-separated speeds"))
             .collect();

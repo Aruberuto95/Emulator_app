@@ -1327,7 +1327,9 @@ class TestTier2BoundaryCases(TestBase):
         session = self.spawn_interactive()
         try:
             assert "SET_SPEED_ERROR" in session.send_command("SET_SPEED 1000.0")
-            assert session.send_command("SET_SPEED 16.0") == "SET_SPEED_OK"
+            assert "SET_SPEED_ERROR" in session.send_command("SET_SPEED 16.0")
+            assert "SET_SPEED_ERROR" in session.send_command("SET_SPEED 6.1")
+            assert session.send_command("SET_SPEED 6.0") == "SET_SPEED_OK"
         finally:
             session.close()
 

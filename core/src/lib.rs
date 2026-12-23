@@ -416,7 +416,7 @@ mod tests {
         emu.set_speed(1000.0);
         assert_eq!(emu.get_speed(), 1.5);
 
-        // The bounds themselves are valid, and span the frontend's 0.5x..4x.
+        // The bounds themselves are valid, and span the frontend's 0.5x..6x.
         emu.set_speed(Emulator::MIN_SPEED);
         assert_eq!(emu.get_speed(), Emulator::MIN_SPEED);
         emu.set_speed(Emulator::MAX_SPEED);
