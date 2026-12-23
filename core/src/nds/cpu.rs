@@ -230,6 +230,55 @@ impl Default for Arm9Cpu {
     }
 }
 
+/// Detect a pure 3-instruction ARM busy-wait loop polling `DISPSTAT`/`VCOUNT`/`IF`/`IPCSYNC`.
+/// When the backward `BEQ`/`BNE` just fired, the polled IO register cannot change
+/// until peripherals tick after `run()`, so collapsing to `budget` is exact.
+#[inline]
+fn try_collapse_io_poll(
+    gba: &GbaCpu,
+    target_pc: u32,
+    read_word: impl Fn(u32) -> u32,
+) -> bool {
+    if gba.registers.get_flag(FLAG_T) {
+        return false;
+    }
+    let w0 = read_word(target_pc);
+    let w1 = read_word(target_pc.wrapping_add(4));
+    let w2 = read_word(target_pc.wrapping_add(8));
+    // w2: BEQ/BNE back to target_pc (imm24 = -4 words from target_pc + 16).
+    let cond2 = w2 >> 28;
+    if (cond2 != 0 && cond2 != 1) || ((w2 >> 24) & 0xF) != 0xA || (w2 & 0x00FF_FFFF) != 0x00FF_FFFC {
+        return false;
+    }
+    // w0: unconditional LDRH rd,[rn,#imm8] or LDR rd,[rn,#imm12], no writeback, rd != rn.
+    let (rn, rd, addr) = if (w0 & 0xFFF0_00F0) == 0xE1D0_00B0 {
+        let rn = ((w0 >> 16) & 0xF) as usize;
+        let rd = ((w0 >> 12) & 0xF) as usize;
+        let imm = ((w0 >> 4) & 0xF0) | (w0 & 0xF);
+        (rn, rd, gba.registers.gpr[rn].wrapping_add(imm))
+    } else if (w0 & 0xFFF0_0000) == 0xE590_0000 {
+        let rn = ((w0 >> 16) & 0xF) as usize;
+        let rd = ((w0 >> 12) & 0xF) as usize;
+        let imm = w0 & 0xFFF;
+        (rn, rd, gba.registers.gpr[rn].wrapping_add(imm))
+    } else {
+        return false;
+    };
+    if rn == 15 || rd == 15 || rd == rn {
+        return false;
+    }
+    // Only side-effect-free volatile status registers that update strictly between slices.
+    if !matches!(addr, 0x0400_0004 | 0x0400_0006 | 0x0400_0180 | 0x0400_0214) {
+        return false;
+    }
+    // w1: unconditional CMP rd,#imm or TST rd,#imm.
+    let op1 = w1 & 0xFFF0_F000;
+    if op1 != 0xE350_0000 && op1 != 0xE310_0000 {
+        return false;
+    }
+    ((w1 >> 16) & 0xF) as usize == rd
+}
+
 impl Arm9Cpu {
     pub fn new() -> Self {
         let mut cpu = GbaCpu::new();
@@ -358,7 +407,21 @@ impl Arm9Cpu {
             #[cfg(all(windows, target_arch = "x86_64"))]
             { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm9Core>(self, mmu, budget - used); }
             #[cfg(not(all(windows, target_arch = "x86_64")))]
-            { used += self.step(mmu); }
+            {
+                let before_pc = self.cpu.registers.gpr[15];
+                used += self.step(mmu);
+                if self.cpu.pc_modified
+                    && !self.cpu.halted
+                    && used < budget
+                    && before_pc.wrapping_sub(self.cpu.registers.gpr[15]) == 16
+                    && !((mmu.arm9_ime & 1) != 0
+                        && !self.cpu.registers.get_flag(FLAG_I)
+                        && (mmu.arm9_ie & mmu.arm9_if) != 0)
+                    && try_collapse_io_poll(&self.cpu, self.cpu.registers.gpr[15], |a| mmu.read_word_arm9(a))
+                {
+                    return budget;
+                }
+            }
             if was_halted && self.cpu.halted {
                 #[cfg(test)]
                 { mmu.arm9_halt_cycles = mmu.arm9_halt_cycles.wrapping_add(u64::from(budget.saturating_sub(used))); }
@@ -552,7 +615,21 @@ impl Arm7Cpu {
             #[cfg(all(windows, target_arch = "x86_64"))]
             { used += crate::jit::runner::step_or_block::<crate::jit::runner::Arm7Core>(self, mmu, budget - used); }
             #[cfg(not(all(windows, target_arch = "x86_64")))]
-            { used += self.step(mmu); }
+            {
+                let before_pc = self.cpu.registers.gpr[15];
+                used += self.step(mmu);
+                if self.cpu.pc_modified
+                    && !self.cpu.halted
+                    && used < budget
+                    && before_pc.wrapping_sub(self.cpu.registers.gpr[15]) == 16
+                    && !((mmu.arm7_ime & 1) != 0
+                        && !self.cpu.registers.get_flag(FLAG_I)
+                        && (mmu.arm7_ie & mmu.arm7_if) != 0)
+                    && try_collapse_io_poll(&self.cpu, self.cpu.registers.gpr[15], |a| mmu.read_word_arm7(a))
+                {
+                    return budget;
+                }
+            }
             if was_halted && self.cpu.halted {
                 return budget;
             }
@@ -751,5 +828,29 @@ mod tests {
         cpu7.flush_pipeline(&mut mmu);
         cpu7.step(&mut mmu);
         assert_eq!(cpu7.cpu.registers.gpr[14], 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn io_poll_loop_collapses_only_pure_status_waits() {
+        // LDRH r0, [r1, #6]; CMP r0, #192; BNE -4; WFI
+        let (mut cpu, mut mmu) = boot_arm9(&[0xE1D1_00B6, 0xE350_00C0, 0x1AFF_FFFC, 0xEE07_0F90]);
+        cpu.cpu.registers.gpr[1] = 0x0400_0000;
+        mmu.set_vcount(10);
+        assert_eq!(cpu.run(&mut mmu, 512), 512);
+        assert_eq!(cpu.cpu.registers.gpr[0], 10);
+        assert!(!cpu.cpu.halted);
+
+        // Once VCOUNT hits 192, the loop exits immediately into WFI.
+        mmu.set_vcount(192);
+        let _ = cpu.run(&mut mmu, 512);
+        assert!(cpu.cpu.halted, "loop must exit into WFI once VCOUNT == 192");
+        assert_eq!(cpu.cpu.registers.gpr[0], 192);
+
+        // Non-status memory read must NOT collapse.
+        assert!(!try_collapse_io_poll(&cpu.cpu, 0x0200_0000, |a| match a {
+            0x0200_0000 => 0xE592_0000, // LDR r0, [r2] (not IO)
+            0x0200_0004 => 0xE350_0000,
+            _ => 0x1AFF_FFFC,
+        }));
     }
 }

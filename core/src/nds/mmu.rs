@@ -69,6 +69,8 @@ impl IpcState {
 pub struct VramBank {
     pub data: Vec<u8>,
     pub control: u8,
+    /// Monotonic write version used by `TexSnapshot` to skip unchanged banks.
+    pub version: u64,
 }
 
 impl VramBank {
@@ -114,7 +116,7 @@ impl Default for VramManager {
 impl VramManager {
     pub fn new() -> Self {
         Self {
-            banks: LCDC_BANKS.map(|(_, size)| VramBank { data: vec![0; size], control: 0 }),
+            banks: LCDC_BANKS.map(|(_, size)| VramBank { data: vec![0; size], control: 0, version: 1 }),
         }
     }
 
@@ -142,6 +144,7 @@ impl VramManager {
     pub fn write_lcdc(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.lcdc_slot(offset) {
             self.banks[i].data[o] = val;
+            self.banks[i].version = self.banks[i].version.wrapping_add(1);
         }
     }
 
@@ -283,7 +286,10 @@ impl VramManager {
     }
     #[inline]
     pub fn write_bg_a(&mut self, offset: u32, val: u8) {
-        if let Some((i, o)) = self.fg_bank_slot(offset, 1) { self.banks[i].data[o] = val; }
+        if let Some((i, o)) = self.fg_bank_slot(offset, 1) {
+            self.banks[i].data[o] = val;
+            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+        }
     }
     #[inline]
     pub fn read_bg_b(&self, offset: u32) -> u8 {
@@ -291,7 +297,10 @@ impl VramManager {
     }
     #[inline]
     pub fn write_bg_b(&mut self, offset: u32, val: u8) {
-        if let Some((i, o)) = self.bg_b_slot(offset) { self.banks[i].data[o] = val; }
+        if let Some((i, o)) = self.bg_b_slot(offset) {
+            self.banks[i].data[o] = val;
+            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+        }
     }
     #[inline]
     pub fn read_obj_a(&self, offset: u32) -> u8 {
@@ -299,7 +308,10 @@ impl VramManager {
     }
     #[inline]
     pub fn write_obj_a(&mut self, offset: u32, val: u8) {
-        if let Some((i, o)) = self.fg_bank_slot(offset, 2) { self.banks[i].data[o] = val; }
+        if let Some((i, o)) = self.fg_bank_slot(offset, 2) {
+            self.banks[i].data[o] = val;
+            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+        }
     }
     #[inline]
     pub fn read_obj_b(&self, offset: u32) -> u8 {
@@ -307,7 +319,10 @@ impl VramManager {
     }
     #[inline]
     pub fn write_obj_b(&mut self, offset: u32, val: u8) {
-        if let Some((i, o)) = self.obj_b_slot(offset) { self.banks[i].data[o] = val; }
+        if let Some((i, o)) = self.obj_b_slot(offset) {
+            self.banks[i].data[o] = val;
+            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+        }
     }
 
     /// Resolve a writable contiguous slice inside VRAM for fast halfword/word stores.
@@ -328,7 +343,10 @@ impl VramManager {
         };
         let (bank_idx, off) = slot?;
         let end = off.checked_add(n)?;
-        self.banks[bank_idx].data.get_mut(off..end)
+        let bank = &mut self.banks[bank_idx];
+        let slice = bank.data.get_mut(off..end)?;
+        bank.version = bank.version.wrapping_add(1);
+        Some(slice)
     }
 
     pub fn read_tex_image(&self, offset: u32) -> u8 {
@@ -631,6 +649,9 @@ pub struct NdsMmu {
     pub prof_cpu_on: bool,
     pub arm7_cycles_run: u64,
     pub gx_raster_enabled: bool,
+    /// When true (non-final frames during fast-forward), skip audio mixing/resampling
+    /// while still advancing active channel cursors, loops, and one-shot state.
+    pub apu_skip_mix: bool,
     /// Read unconditionally by `jit::runner` / `jit::exec_mem`; always `false` in release.
     pub tp_read_watch_on: bool,
 
@@ -731,6 +752,7 @@ impl NdsMmu {
             prof_cpu_ns: 0, prof_cpu9_ns: 0, prof_cpu_on: false,
             arm7_cycles_run: 0,
             gx_raster_enabled: true,
+            apu_skip_mix: false,
             tp_read_watch_on: false,
             #[cfg(test)] arm9_halt_cycles: 0,
         }
@@ -758,7 +780,9 @@ impl NdsMmu {
         self.timers9 = NdsTimers::default();
         self.timers7 = NdsTimers::default();
         self.rtc = NdsRtc::default();
+        let out_hz = self.apu.resampler.output_hz().round() as u32;
         self.apu = NdsApu::new();
+        self.apu.resampler.set_output_rate(out_hz);
         self.dma9_internal_src = [0; 4];
         self.dma9_internal_dst = [0; 4];
         self.dma7_internal_src = [0; 4];
@@ -779,6 +803,7 @@ impl NdsMmu {
         self.has_3d_activity = false;
         self.apu_pending = 0;
         self.apu_mix_dirty = false;
+        self.apu_skip_mix = false;
         self.ipc_yield = false;
     }
 
@@ -1156,6 +1181,10 @@ impl NdsMmu {
 
     pub fn tick_apu(&mut self, cycles: u32, audio_buffer: &mut [i16], audio_offset: usize, speed: f32) {
         self.apu_pending = self.apu_pending.saturating_add(cycles);
+        if self.apu_skip_mix {
+            // Defer fast-forward advancement until flush_apu or the render window.
+            return;
+        }
         if !self.apu_mix_dirty && self.apu_pending < self.apu_cycles_to_next_edge() {
             return;
         }
@@ -1165,6 +1194,13 @@ impl NdsMmu {
     pub fn flush_apu(&mut self, audio_buffer: &mut [i16], audio_offset: usize, speed: f32) {
         let cycles = std::mem::take(&mut self.apu_pending);
         self.apu_mix_dirty = false;
+        if cycles == 0 {
+            return;
+        }
+        if self.apu_skip_mix {
+            self.apu_advance_channels_fast(cycles);
+            return;
+        }
         self.render_apu(cycles, audio_buffer, audio_offset, speed);
     }
 
@@ -1177,6 +1213,80 @@ impl NdsMmu {
             self.apu.resampler.tick(span, l, r, cycles_per_sample, audio_buffer, audio_offset);
             self.apu_advance_channels(span);
             remaining -= span;
+        }
+    }
+
+    /// Advance active APU channel state across `cycles` without mixing or resampling.
+    /// PCM8/PCM16 and PSG square channels advance analytically in O(1); ADPCM and
+    /// noise preserve exact loop/LFSR state by stepping through timer overflows.
+    fn apu_advance_channels_fast(&mut self, cycles: u32) {
+        for i in 0..16 {
+            if !self.apu.channels[i].active {
+                continue;
+            }
+            let mut ch = self.apu.channels[i];
+            let period = ch.period_cycles();
+            let total_acc = u64::from(ch.timer_acc) + u64::from(cycles);
+            let steps = total_acc / u64::from(period);
+            ch.timer_acc = (total_acc % u64::from(period)) as u32;
+            if steps > 0 {
+                match ch.format() {
+                    fmt @ (0 | 1) => {
+                        let stride = if fmt == 0 { 1u64 } else { 2u64 };
+                        let total_bytes = u64::from(ch.total_bytes());
+                        let pos = u64::from(ch.cursor).saturating_add(steps.saturating_mul(stride));
+                        if pos >= total_bytes {
+                            match ch.repeat_mode() {
+                                1 | 3 => {
+                                    let loop_start = u64::from(ch.loop_start_bytes());
+                                    let loop_len = total_bytes.saturating_sub(loop_start).max(stride);
+                                    let rel = (pos - loop_start) % loop_len;
+                                    ch.cursor = (loop_start + rel) as u32;
+                                }
+                                _ => {
+                                    ch.active = false;
+                                    ch.cnt &= !(1 << 31);
+                                    ch.timer_acc = 0;
+                                    if ch.cnt & (1 << 15) != 0 {
+                                        ch.held = true;
+                                    } else {
+                                        ch.sample = 0;
+                                    }
+                                }
+                            }
+                        } else {
+                            ch.cursor = pos as u32;
+                        }
+                        if ch.active {
+                            ch.sample = if fmt == 0 {
+                                (self.read_byte_arm7(ch.sad.wrapping_add(ch.cursor)) as i8 as i16) << 8
+                            } else {
+                                self.read_halfword_arm7(ch.sad.wrapping_add(ch.cursor)) as i16
+                            };
+                        }
+                    }
+                    3 if i < 14 => {
+                        if i >= 8 {
+                            let phase = (u64::from(ch.psg_phase) + steps) & 7;
+                            ch.psg_phase = phase as u8;
+                            let duty = ((ch.cnt >> 24) & 7) as u8;
+                            ch.sample = if duty == 7 || (phase as u8) < 7 - duty { -0x7FFF } else { 0x7FFF };
+                        }
+                    }
+                    _ => {
+                        // Cap ADPCM/noise stepping to avoid unbounded loops on extreme dividers.
+                        let bounded = steps.min(4096);
+                        for _ in 0..bounded {
+                            self.apu_step_channel(i, &mut ch);
+                            if !ch.active {
+                                ch.timer_acc = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            self.apu.channels[i] = ch;
         }
     }
 
@@ -1899,6 +2009,7 @@ impl NdsMmu {
                 for i in [2usize, 3] {
                     if let Some(slot) = self.vram.banks[i].arm7_window_slot(off) {
                         self.vram.banks[i].data[slot] = val;
+                        self.vram.banks[i].version = self.vram.banks[i].version.wrapping_add(1);
                         break;
                     }
                 }
@@ -2262,6 +2373,9 @@ impl Snap for VramBank {
         let size = self.data.len();
         snap_bytes(v, &mut self.data, size, "vram bank size mismatch");
         self.control.snap(v);
+        if v.loading() {
+            self.version = self.version.wrapping_add(1);
+        }
     }
 }
 
@@ -2563,5 +2677,47 @@ mod tests {
         assert_eq!(mmu.read_word_arm9(0x0200_0800), 0xCAFE_BABE);
         mmu.write_word_arm7(0x0200_0804, 0xDEAD_BEEF);
         assert_eq!(mmu.read_word_arm7(0x0200_0804), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn reset_preserves_apu_output_rate_and_vram_version_tracks_writes() {
+        let mut mmu = NdsMmu::new();
+        mmu.apu.resampler.set_output_rate(48_000);
+        mmu.reset();
+        assert_eq!(mmu.apu.resampler.output_hz(), 48_000.0);
+
+        mmu.write_byte_arm9(0x0400_0240, 0x80); // Bank A LCDC
+        let v0 = mmu.vram.banks[0].version;
+        mmu.write_byte_arm9(0x0680_0000, 0x42);
+        assert_ne!(mmu.vram.banks[0].version, v0);
+        let v1 = mmu.vram.banks[0].version;
+        mmu.write_word_arm9(0x0680_0004, 0x1234_5678);
+        assert_ne!(mmu.vram.banks[0].version, v1);
+    }
+
+    #[test]
+    fn apu_skip_mix_advances_channels_without_emitting_samples() {
+        let mut mmu = NdsMmu::new();
+        mmu.write_halfword_arm7(0x0400_0500, 0x807F);
+        mmu.write_word_arm7(0x0200_0000, 0x4030_2010);
+        // Channel 0: PCM8 loop, period = 2 * (0x10000 - 0xFF00) = 512 cycles.
+        mmu.write_word_arm7(0x0400_0404, 0x0200_0000);
+        mmu.write_halfword_arm7(0x0400_0408, 0xFF00);
+        mmu.write_word_arm7(0x0400_040C, 1); // 4 bytes
+        mmu.write_word_arm7(0x0400_0400, 0x8800_007F);
+
+        let mut buf = vec![0i16; 8192];
+        mmu.apu_skip_mix = true;
+        mmu.tick_apu(512 * 3, &mut buf, 0, 1.0);
+        mmu.flush_apu(&mut buf, 0, 1.0);
+        assert_eq!(mmu.apu.resampler.sample_count, 0);
+        assert_eq!(mmu.apu.channels[0].cursor, 3);
+        assert_eq!(mmu.apu.channels[0].sample, 0x40 << 8);
+
+        // One more step wraps cleanly to cursor 0 (loop).
+        mmu.tick_apu(512, &mut buf, 0, 1.0);
+        mmu.flush_apu(&mut buf, 0, 1.0);
+        assert_eq!(mmu.apu.channels[0].cursor, 0);
+        assert_eq!(mmu.apu.channels[0].sample, 0x10 << 8);
     }
 }

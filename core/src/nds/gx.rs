@@ -231,6 +231,7 @@ struct RasterState {
 #[derive(Default)]
 struct TexSnapshot {
     controls: [u8; 7],
+    versions: [u64; 7],
     banks: [Vec<u8>; 7],
 }
 
@@ -238,14 +239,23 @@ impl TexSnapshot {
     fn capture(&mut self, vram: &VramManager) {
         for i in 0..7 {
             let ctl = vram.banks[i].control;
-            self.controls[i] = ctl;
+            let ver = vram.banks[i].version;
             if ctl & 0x87 == 0x83 {
                 let src = &vram.banks[i].data;
-                if self.banks[i].len() != src.len() {
-                    self.banks[i].resize(src.len(), 0);
+                let unchanged = self.controls[i] == ctl
+                    && self.versions[i] == ver
+                    && self.banks[i].len() == src.len();
+                self.controls[i] = ctl;
+                self.versions[i] = ver;
+                if !unchanged {
+                    if self.banks[i].len() != src.len() {
+                        self.banks[i].resize(src.len(), 0);
+                    }
+                    self.banks[i].copy_from_slice(src);
                 }
-                self.banks[i].copy_from_slice(src);
             } else {
+                self.controls[i] = ctl;
+                self.versions[i] = ver;
                 self.banks[i].clear();
             }
         }

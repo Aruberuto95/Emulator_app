@@ -924,7 +924,8 @@ impl Emulator {
             // Select a whole frame ending at the last VBlank inside this tick.
             // A budget-relative final frame can begin mid-scanout after a load
             // or fractional speed, or omit line zero when a CPU slice straddles it.
-            let (render_start, render_end) = if self.speed >= 2.0 {
+            let is_ff = self.speed >= 2.0;
+            let (render_start, render_end) = if is_ff {
                 let vcount = u16::from_le_bytes([self.nds_mmu.arm9_io[6], self.nds_mmu.arm9_io[7]]);
                 let phase = (u32::from(vcount) * 2130
                     + self.nds_ppu.cycle_accumulator % base_cycles) % base_cycles;
@@ -955,8 +956,17 @@ impl Emulator {
 
                 // Skip composition outside the selected frame. VCOUNT, DMA,
                 // timers and both display IRQs still advance on every frame.
-                let render_pixels = is_render_tick &&
-                    bus_cycles_run >= render_start && bus_cycles_run < render_end;
+                let in_render_window = bus_cycles_run >= render_start && bus_cycles_run < render_end;
+                let render_pixels = is_render_tick && in_render_window;
+                // Keep audio/video parity across `tick_with_video(false)` vs `tick()`:
+                // gate APU fast-forward skipping on `in_render_window`, not `is_render_tick`.
+                let skip_apu_now = is_ff && !in_render_window;
+                if skip_apu_now != self.nds_mmu.apu_skip_mix {
+                    let prev_speed = if is_ff { 1.0 } else { self.speed };
+                    self.nds_mmu.flush_apu(&mut self.raw_audio_buffer, audio_off, prev_speed);
+                    self.nds_mmu.apu_skip_mix = skip_apu_now;
+                }
+                let apu_speed = if is_ff { 1.0 } else { self.speed };
                 // Keep every swap's immutable inputs during fast-forward. The
                 // PPU resolves the published job only when composing pixels,
                 // including games that submit geometry less than once a frame.
@@ -1005,7 +1015,7 @@ impl Emulator {
                 // of CPU speed or instruction overshoot. One frame is 560190 cycles.
                 self.nds_mmu.tick_nds_timers(bus_elapsed);
                 self.nds_mmu
-                    .tick_apu(bus_elapsed, &mut self.raw_audio_buffer, audio_off, self.speed);
+                    .tick_apu(bus_elapsed, &mut self.raw_audio_buffer, audio_off, apu_speed);
 
                 let vo = self.video_offset;
                 let video_slice = &mut self.raw_video_buffer[vo..vo + 256 * 384];
@@ -1031,8 +1041,10 @@ impl Emulator {
             // Close the APU's deferral before `get_audio_buffer` is allowed to
             // see this tick's samples: `tick_apu` holds cycles until the mix can
             // change, so without this the tail of every frame would be missing.
+            let flush_speed = if is_ff { 1.0 } else { self.speed };
             self.nds_mmu
-                .flush_apu(&mut self.raw_audio_buffer, audio_off, self.speed);
+                .flush_apu(&mut self.raw_audio_buffer, audio_off, flush_speed);
+            self.nds_mmu.apu_skip_mix = false;
 
             self.cpu_cycles = self.cpu_cycles.wrapping_add(bus_cycles_run as u64);
         } else {
