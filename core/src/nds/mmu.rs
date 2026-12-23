@@ -32,6 +32,44 @@ impl<'a> VramSlotView<'a> {
             .unwrap_or(0)
     }
 
+    /// Read a little-endian `u16` with a single bounds check when contained in one 16 KB slot.
+    #[inline(always)]
+    pub fn read_u16(&self, offset: usize) -> u16 {
+        if let Some(s) = self.row_slice(offset, 2) {
+            return u16::from_le_bytes([s[0], s[1]]);
+        }
+        u16::from_le_bytes([self.read(offset), self.read(offset.wrapping_add(1))])
+    }
+
+    /// Read a little-endian `u32` with a single bounds check when contained in one 16 KB slot.
+    #[inline(always)]
+    pub fn read_u32(&self, offset: usize) -> u32 {
+        if let Some(s) = self.row_slice(offset, 4) {
+            return u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        }
+        u32::from_le_bytes([
+            self.read(offset),
+            self.read(offset.wrapping_add(1)),
+            self.read(offset.wrapping_add(2)),
+            self.read(offset.wrapping_add(3)),
+        ])
+    }
+
+    /// Borrow an 8-byte slice when contained in one mapped 16 KB slot.
+    #[inline(always)]
+    pub fn row8(&self, offset: usize) -> Option<&'a [u8]> {
+        self.row_slice(offset, 8)
+    }
+
+    /// Borrow a contiguous slice of `len` bytes when contained in one mapped 16 KB slot.
+    #[inline(always)]
+    pub fn row_slice(&self, offset: usize, len: usize) -> Option<&'a [u8]> {
+        let slot = self.slots.get(offset >> 14)?;
+        let inner = offset & 0x3FFF;
+        let end = inner.checked_add(len)?;
+        slot.get(inner..end)
+    }
+
     #[inline]
     fn fill_bank(&mut self, start_slot: usize, data: &'a [u8]) {
         for (i, chunk) in data.chunks_exact(0x4000).enumerate() {
@@ -65,15 +103,52 @@ impl IpcState {
     }
 }
 
+/// Maximum number of 4 KiB dirty-tracking chunks in a single VRAM bank (128 KiB / 4 KiB).
+pub const VRAM_BANK_CHUNKS: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct VramBank {
     pub data: Vec<u8>,
     pub control: u8,
     /// Monotonic write version used by `TexSnapshot` to skip unchanged banks.
     pub version: u64,
+    /// Per-4 KiB chunk write versions (non-serialized; savestate v5 compatible).
+    pub chunk_versions: [u32; VRAM_BANK_CHUNKS],
 }
 
 impl VramBank {
+    /// Bump bank and touched 4 KiB chunk version for a single-byte write at `offset`.
+    #[inline(always)]
+    pub fn bump_version_at(&mut self, offset: usize) {
+        self.version = self.version.wrapping_add(1);
+        let c = (offset >> 12).min(VRAM_BANK_CHUNKS - 1);
+        self.chunk_versions[c] = self.chunk_versions[c].wrapping_add(1);
+    }
+
+    /// Bump bank and touched 4 KiB chunk versions for a contiguous write `[offset, offset + len)`.
+    #[inline(always)]
+    pub fn bump_version_range(&mut self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.version = self.version.wrapping_add(1);
+        let first = (offset >> 12).min(VRAM_BANK_CHUNKS - 1);
+        let last = (offset.saturating_add(len - 1) >> 12).min(VRAM_BANK_CHUNKS - 1);
+        for c in first..=last {
+            self.chunk_versions[c] = self.chunk_versions[c].wrapping_add(1);
+        }
+    }
+
+    /// Bump bank version and every chunk version (used on snapshot load).
+    #[inline]
+    pub fn bump_all_chunks(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        let chunks = ((self.data.len() + 0xFFF) >> 12).min(VRAM_BANK_CHUNKS);
+        for c in 0..chunks {
+            self.chunk_versions[c] = self.chunk_versions[c].wrapping_add(1);
+        }
+    }
+
     #[inline]
     pub fn arm7_window_slot(&self, offset: u32) -> Option<usize> {
         if self.control & 0x80 == 0 || self.control & 0x07 != 2 {
@@ -116,7 +191,12 @@ impl Default for VramManager {
 impl VramManager {
     pub fn new() -> Self {
         Self {
-            banks: LCDC_BANKS.map(|(_, size)| VramBank { data: vec![0; size], control: 0, version: 1 }),
+            banks: LCDC_BANKS.map(|(_, size)| VramBank {
+                data: vec![0; size],
+                control: 0,
+                version: 1,
+                chunk_versions: [1; VRAM_BANK_CHUNKS],
+            }),
         }
     }
 
@@ -144,7 +224,7 @@ impl VramManager {
     pub fn write_lcdc(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.lcdc_slot(offset) {
             self.banks[i].data[o] = val;
-            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+            self.banks[i].bump_version_at(o);
         }
     }
 
@@ -288,7 +368,7 @@ impl VramManager {
     pub fn write_bg_a(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.fg_bank_slot(offset, 1) {
             self.banks[i].data[o] = val;
-            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+            self.banks[i].bump_version_at(o);
         }
     }
     #[inline]
@@ -299,7 +379,7 @@ impl VramManager {
     pub fn write_bg_b(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.bg_b_slot(offset) {
             self.banks[i].data[o] = val;
-            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+            self.banks[i].bump_version_at(o);
         }
     }
     #[inline]
@@ -310,7 +390,7 @@ impl VramManager {
     pub fn write_obj_a(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.fg_bank_slot(offset, 2) {
             self.banks[i].data[o] = val;
-            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+            self.banks[i].bump_version_at(o);
         }
     }
     #[inline]
@@ -321,7 +401,7 @@ impl VramManager {
     pub fn write_obj_b(&mut self, offset: u32, val: u8) {
         if let Some((i, o)) = self.obj_b_slot(offset) {
             self.banks[i].data[o] = val;
-            self.banks[i].version = self.banks[i].version.wrapping_add(1);
+            self.banks[i].bump_version_at(o);
         }
     }
 
@@ -346,6 +426,11 @@ impl VramManager {
         let bank = &mut self.banks[bank_idx];
         let slice = bank.data.get_mut(off..end)?;
         bank.version = bank.version.wrapping_add(1);
+        let first = (off >> 12).min(VRAM_BANK_CHUNKS - 1);
+        let last = (off.saturating_add(n.saturating_sub(1)) >> 12).min(VRAM_BANK_CHUNKS - 1);
+        for c in first..=last {
+            bank.chunk_versions[c] = bank.chunk_versions[c].wrapping_add(1);
+        }
         Some(slice)
     }
 
@@ -628,6 +713,8 @@ pub struct NdsMmu {
     pub(crate) dma7_internal_dst: [u32; 4],
     pub palette_ram: [u8; 4096],
     pub oam: [u8; 2048],
+    /// Monotonic OAM write counter used by `NdsPpu` scanline bucketing (non-serialized).
+    pub oam_version: u32,
     pub has_3d_activity: bool,
     pub timers9: NdsTimers,
     pub timers7: NdsTimers,
@@ -732,6 +819,7 @@ impl NdsMmu {
             dma7_internal_src: [0; 4], dma7_internal_dst: [0; 4],
             palette_ram: [0; 4096],
             oam: [0; 2048],
+            oam_version: 1,
             has_3d_activity: false,
             timers9: NdsTimers::default(),
             timers7: NdsTimers::default(),
@@ -800,6 +888,7 @@ impl NdsMmu {
         self.sqrt_cnt = 0; self.sqrt_param = 0;
         self.palette_ram = [0; 4096];
         self.oam = [0; 2048];
+        self.oam_version = self.oam_version.wrapping_add(1);
         self.has_3d_activity = false;
         self.apu_pending = 0;
         self.apu_mix_dirty = false;
@@ -1947,6 +2036,7 @@ impl NdsMmu {
             }
             0x07 => {
                 self.oam[(addr as usize) & 0x7FF] = val;
+                self.oam_version = self.oam_version.wrapping_add(1);
             }
             _ => {}
         }
@@ -2097,7 +2187,7 @@ impl NdsMmu {
                 for i in [2usize, 3] {
                     if let Some(slot) = self.vram.banks[i].arm7_window_slot(off) {
                         self.vram.banks[i].data[slot] = val;
-                        self.vram.banks[i].version = self.vram.banks[i].version.wrapping_add(1);
+                        self.vram.banks[i].bump_version_at(slot);
                         break;
                     }
                 }
@@ -2266,6 +2356,7 @@ impl NdsMmu {
                 let off = (addr as usize) & 0x7FF;
                 if let Some(dst) = off.checked_add(bytes.len()).and_then(|e| self.oam.get_mut(off..e)) {
                     dst.copy_from_slice(bytes);
+                    self.oam_version = self.oam_version.wrapping_add(1);
                     return true;
                 }
             }
@@ -2462,7 +2553,7 @@ impl Snap for VramBank {
         snap_bytes(v, &mut self.data, size, "vram bank size mismatch");
         self.control.snap(v);
         if v.loading() {
-            self.version = self.version.wrapping_add(1);
+            self.bump_all_chunks();
         }
     }
 }
@@ -2542,6 +2633,9 @@ impl Snap for NdsMmu {
         self.dma7_internal_dst.snap(v);
         self.palette_ram.snap(v);
         self.oam.snap(v);
+        if v.loading() {
+            self.oam_version = self.oam_version.wrapping_add(1);
+        }
         self.has_3d_activity.snap(v);
         self.timers9.snap(v);
         self.timers7.snap(v);
