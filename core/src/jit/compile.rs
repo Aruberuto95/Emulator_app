@@ -753,7 +753,7 @@ pub fn compile_with(
                 let slot_idx = EARLY_EXIT_SLOTS[early_count];
                 early_exits[early_count] = Some(EarlyExit { cycles, last_addr: addrs[i] });
                 early_count += 1;
-                emit_branch_taken_exit(&mut e, op, pc);
+                emit_branch_taken_exit(&mut e, op, pc, slot_idx);
                 let hist = hist_for(thumb, &unconditional_hist);
                 match link {
                     Some(slots) => exits.push(emit_linked_exit(
@@ -1264,7 +1264,7 @@ fn emit_block_transfer(e: &mut Emitter, b: BlockTransfer, pc: u32, cfg: EmitCfg)
 /// `CTX_EXIT_IDX` is 0 when a block runs to its end, so only this path writes
 /// it and the common case pays nothing.
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn emit_branch_taken_exit(e: &mut Emitter, op: &Instr, pc: u32) {
+fn emit_branch_taken_exit(e: &mut Emitter, op: &Instr, pc: u32, slot_idx: u8) {
     let target = match op {
         Instr::Branch(b) => {
             if b.link {
@@ -1277,7 +1277,7 @@ fn emit_branch_taken_exit(e: &mut Emitter, op: &Instr, pc: u32) {
     };
     e.mov_mi(gpr_slot(15), target);
     e.mov_mi(Mem::new(CTX, CTX_PC_MODIFIED), 1);
-    e.mov_mi(Mem::new(CTX, CTX_EXIT_IDX), 1);
+    e.mov_mi(Mem::new(CTX, CTX_EXIT_IDX), u32::from(slot_idx));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

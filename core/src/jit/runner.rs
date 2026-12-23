@@ -5000,7 +5000,22 @@ mod tests {
         assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
         assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
         assert_eq!(jcyc, icyc);
-        assert!(jc.cpu.registers.gpr[3] > 15, "loop executed multiple iterations in place");
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert!(jc.cpu.registers.gpr[3] > 15, "loop executed multiple iterations in place");
+        } else {
+            // Without AArch64's direct self-loop back-edge, call 1 runs one
+            // unlinked iteration and installs the self-link for call 2.
+            assert_eq!(jc.cpu.registers.gpr[3], 11, "one unlinked iteration: r3 = 10 + 1");
+            assert_eq!(jit.link_stats().0, 1, "unlinked exit installed the self-link");
+            let before = jit.compiled_instrs;
+            let jcyc = jit.try_step(&mut jc, &mut jm, 32, 60).expect("linked vcount self-loop");
+            let retired = jit.compiled_instrs - before;
+            let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+            assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+            assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+            assert_eq!(jcyc, icyc);
+            assert!(jc.cpu.registers.gpr[3] > 15, "linked loop executed multiple iterations");
+        }
         // Now satisfy VCOUNT == 192 and verify clean fall-through exit:
         jm.set_vcount(192);
         im.set_vcount(192);
@@ -5032,7 +5047,25 @@ mod tests {
         assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
         assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
         assert_eq!(jcyc, icyc);
-        assert_eq!(jc.cpu.registers.gpr[4], 1);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(jc.cpu.registers.gpr[4], 1);
+        } else {
+            // Without AArch64's direct self-loop back-edge, call 1 runs one
+            // unlinked iteration and installs the self-link; call 2 runs the
+            // remaining iterations in place and exits through the fall-through.
+            assert_eq!(jc.cpu.registers.gpr[1], 0xFFFF_FFFD);
+            assert_eq!(jc.cpu.registers.gpr[4], 0);
+            assert_eq!(jit_e.link_stats().0, 1, "unlinked exit installed the self-link");
+            let before = jc.cpu.instrs;
+            let jcyc = jit_e.try_step(&mut jc, &mut jm, 32, 64).expect("linked early self-loop");
+            let retired = jc.cpu.instrs - before;
+            let icyc: u32 = (0..retired).map(|_| ic.step(&mut im)).sum();
+            assert_eq!(jc.cpu.registers.gpr, ic.cpu.registers.gpr);
+            assert_eq!(jc.cpu.registers.cpsr, ic.cpu.registers.cpsr);
+            assert_eq!(jcyc, icyc);
+            assert_eq!(jc.cpu.registers.gpr[1], 0);
+            assert_eq!(jc.cpu.registers.gpr[4], 1);
+        }
 
         // 2. Multi-conditional trace (3 early exits: slots 1, 3, 4 + terminal fall-through).
         let multi_cond = [
