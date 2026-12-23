@@ -100,6 +100,7 @@ struct ObjPixel {
 
 struct ScanCtx {
     win: [u8; 240],
+    win_active: bool,
     bg_mos_h: u16,
     bg_mos_v: u16,
     obj_mos_h: u16,
@@ -250,6 +251,7 @@ impl GbaPpu {
         let mosaic = io_u16(&mmu.io, 0x4C);
         let ctx = ScanCtx {
             win: self.build_window_mask(ly, mmu, dispcnt),
+            win_active: (dispcnt & 0xE000) != 0,
             bg_mos_h: (mosaic & 0xF) + 1,
             bg_mos_v: ((mosaic >> 4) & 0xF) + 1,
             obj_mos_h: ((mosaic >> 8) & 0xF) + 1,
@@ -435,21 +437,37 @@ impl GbaPpu {
                 } else {
                     vram_offset((char_base + tile_idx * 32 + final_py * 4) as u32)
                 };
-                for i in 0..run {
-                    let sx = x + i;
-                    if (ctx.win[sx] & win_bit) == 0 {
-                        continue;
+                if !ctx.win_active && !is_8bpp && !hflip {
+                    for i in 0..run {
+                        let px = start_px + i;
+                        let b = mmu.vram[row_addr + (px >> 1)];
+                        let idx = if (px & 1) == 0 { b & 0x0F } else { b >> 4 };
+                        if idx != 0 {
+                            scanline[x + i].insert(
+                                pal_u16(&mmu.palette_ram, pal_base + idx as usize * 2),
+                                z,
+                                source,
+                                false,
+                            );
+                        }
                     }
-                    let fpx = if hflip { 7 - (start_px + i) } else { start_px + i };
-                    let idx = if is_8bpp {
-                        mmu.vram[row_addr + fpx]
-                    } else {
-                        let b = mmu.vram[row_addr + (fpx >> 1)];
-                        if (fpx & 1) == 0 { b & 0x0F } else { b >> 4 }
-                    };
-                    if idx != 0 {
-                        let p_off = if is_8bpp { idx as usize * 2 } else { pal_base + idx as usize * 2 };
-                        scanline[sx].insert(pal_u16(&mmu.palette_ram, p_off), z, source, false);
+                } else {
+                    for i in 0..run {
+                        let sx = x + i;
+                        if ctx.win_active && (ctx.win[sx] & win_bit) == 0 {
+                            continue;
+                        }
+                        let fpx = if hflip { 7 - (start_px + i) } else { start_px + i };
+                        let idx = if is_8bpp {
+                            mmu.vram[row_addr + fpx]
+                        } else {
+                            let b = mmu.vram[row_addr + (fpx >> 1)];
+                            if (fpx & 1) == 0 { b & 0x0F } else { b >> 4 }
+                        };
+                        if idx != 0 {
+                            let p_off = if is_8bpp { idx as usize * 2 } else { pal_base + idx as usize * 2 };
+                            scanline[sx].insert(pal_u16(&mmu.palette_ram, p_off), z, source, false);
+                        }
                     }
                 }
                 x += run;
@@ -638,11 +656,13 @@ impl GbaPpu {
     ) -> bool {
         let mut obj = [ObjPixel::default(); 240];
         let mut has_semi = false;
+        let mut any_obj = false;
         for idx in (0..128usize).rev() {
             let oam_addr = idx * 8;
             let attr0 = oam_u16(&mmu.oam, oam_addr);
             let mode = (attr0 >> 10) & 3;
-            if mode == 2 {
+            // Skip window-mode sprites and non-rotscale disabled sprites before reading attr1/attr2.
+            if mode == 2 || (attr0 & 0x0300) == 0x0200 {
                 continue;
             }
             let attr2 = oam_u16(&mmu.oam, oam_addr + 4);
@@ -657,13 +677,26 @@ impl GbaPpu {
                     p.priority = priority;
                     p.semi = semi;
                     has_semi |= semi;
+                    any_obj = true;
                 }
             });
         }
-        for x in 0..240 {
-            let p = &obj[x];
-            if p.present && (ctx.win[x] & WIN_OBJ_BIT) != 0 {
-                scanline[x].insert(p.color, layer_z(p.priority, 5), 5, p.semi);
+        if !any_obj {
+            return false;
+        }
+        if ctx.win_active {
+            for x in 0..240 {
+                let p = &obj[x];
+                if p.present && (ctx.win[x] & WIN_OBJ_BIT) != 0 {
+                    scanline[x].insert(p.color, layer_z(p.priority, 5), 5, p.semi);
+                }
+            }
+        } else {
+            for x in 0..240 {
+                let p = &obj[x];
+                if p.present {
+                    scanline[x].insert(p.color, layer_z(p.priority, 5), 5, p.semi);
+                }
             }
         }
         has_semi

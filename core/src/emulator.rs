@@ -726,13 +726,21 @@ impl Emulator {
             self.cpu_cycles = self.cpu_cycles.wrapping_add(cycles_run as u64);
         } else if self.console_type == crate::ffi::ConsoleType::Gba && self.rom_loaded {
             self.gba_mmu.apu.resampler.sample_count = 0;
-            let mut cycles_run = 0;
-            let mut instructions_run = 0;
+            let mut cycles_run = 0u32;
 
             // Buffers are borrowed per flush (not hoisted): present_frame() swaps the
             // back/front buffers and their offsets, so any pre-borrowed slice would go stale.
             let audio_off = self.audio_offset;
             let video_len = 240 * 160;
+            let is_fast_forward = self.speed >= 2.0;
+            // During fast-forward (>= 2x), emit one clean 1.0x-rate audio frame on the
+            // final video frame instead of aliasing/mixing all skipped intermediate frames.
+            let apu_speed = if is_fast_forward { 1.0 } else { self.speed };
+            let audio_start = if is_fast_forward {
+                cycle_budget.saturating_sub(base_cycles)
+            } else {
+                0
+            };
 
             let mut keyinput = 0x03FFu16;
             if self.buttons.a {
@@ -768,44 +776,29 @@ impl Emulator {
 
             self.gba_mmu.write_halfword_safe(0x04000130, keyinput);
 
-            // Batching scheduler: instead of ticking timers/PPU/APU/DMA after every
-            // instruction (~150k calls/frame, ~76% of runtime), accumulate the CPU's
-            // cycle debt in mmu.pending_cycles and flush tick_system_components() only
-            // when the next observable event is due (PPU boundary, timer overflow, APU
-            // frame-seq step, audio-sample cap) or the CPU wrote an IO register. Every
-            // IF raise still lands on its exact cycle: the flush batch is clamped
-            // internally to those same boundaries, and a flush always runs after the
-            // instruction that crossed the event — the same instruction boundary at
-            // which the old per-instruction tick raised it.
-            //
-            // Known skew (accepted): the io_dirty flush runs after the writing
-            // instruction, so the flushed batch renders its pre-write cycles with the
-            // post-write register values — a register change lands retroactively by up
-            // to one batch (~381 cycles, ~23 us). Per-instruction ticking had the same
-            // skew at ~1 instruction; no game-visible effect has been traced to it.
-            let mut until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, self.speed);
-            while cycles_run < cycle_budget {
-                // Livelock guard, not a speed limiter: every real step consumes >=1 cycle,
-                // so instructions_run can never legitimately exceed cycle_budget. Bounding it
-                // by cycle_budget makes the guard scale with speed (the old fixed 200_000 cap
-                // throttled GBA fast-forward to ~1.4x, since THUMB code averages ~2 cyc/instr)
-                // while still stopping a pathological zero-cycle loop; cycle_budget is already
-                // bounded by `Emulator::cycle_budget`, so per-tick work stays finite.
-                if instructions_run as u32 >= cycle_budget {
-                    break;
+            // Batching scheduler: accumulate CPU cycles inside `GbaCpu::run_slice` until
+            // the next observable event (PPU boundary, timer overflow, APU event when mixing
+            // is active) or an IO register write (`io_dirty`), then flush peripherals.
+            let mut is_final_frame = in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+            self.gba_mmu
+                .apu
+                .set_skip_audio_mix(is_fast_forward && !is_final_frame);
+            let mut until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, apu_speed);
+            if is_fast_forward && !is_final_frame {
+                let to_audio = audio_start.saturating_sub(cycles_run);
+                if to_audio > 0 {
+                    until_event = until_event.min(to_audio);
                 }
+            }
 
+            while cycles_run < cycle_budget {
+                let budget_rem = cycle_budget - cycles_run;
                 if self.gba_cpu.halted {
                     // Jump straight to the next event while halted: IF bits only change
                     // at event boundaries, so this wakes the CPU with the same
-                    // granularity as ticking cycle-by-cycle. until_event is never
-                    // coarser than one scanline segment (<= 1232 cycles), which keeps
-                    // the per-scanline wake timing that fades and transitions need.
-                    let chunk = (cycle_budget - cycles_run).min(until_event).max(1);
-                    // See the non-halted step below: only the final video frame of the
-                    // budget is rasterized; fast-forward frames advance timing-only.
-                    let render_pixels =
-                        is_render_tick && in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+                    // granularity as ticking cycle-by-cycle.
+                    let chunk = budget_rem.min(until_event).max(1);
+                    let render_pixels = is_render_tick && is_final_frame;
                     let batch = self.gba_mmu.pending_cycles + chunk;
                     self.gba_mmu.pending_cycles = 0;
                     let vo = self.video_offset;
@@ -814,12 +807,11 @@ impl Emulator {
                         &mut self.raw_video_buffer[vo..vo + video_len],
                         &mut self.raw_audio_buffer,
                         audio_off,
-                        self.speed,
+                        apu_speed,
                         &mut self.gba_ppu,
                         render_pixels,
                     );
                     self.gba_mmu.io_dirty = false;
-                    until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, self.speed);
                     if self.gba_ppu.frame_completed {
                         self.gba_ppu.frame_completed = false;
                         if render_pixels {
@@ -827,24 +819,36 @@ impl Emulator {
                         }
                     }
                     cycles_run += chunk;
-                    // step() returns ~1 cycle while still halted and clears `halted` (honoring
-                    // IntrWait flags) the moment an enabled interrupt is pending.
-                    let halt_step = self.gba_cpu.step(&mut self.gba_mmu);
+                    let halt_step = self.gba_cpu.run_slice(&mut self.gba_mmu, 1);
                     cycles_run += halt_step;
                     self.gba_mmu.pending_cycles += halt_step;
+                    is_final_frame = in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+                    self.gba_mmu
+                        .apu
+                        .set_skip_audio_mix(is_fast_forward && !is_final_frame);
+                    until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, apu_speed);
+                    if is_fast_forward && !is_final_frame {
+                        let to_audio = audio_start.saturating_sub(cycles_run);
+                        if to_audio > 0 {
+                            until_event = until_event.min(to_audio);
+                        }
+                    }
                     continue;
                 }
 
-                let elapsed = self.gba_cpu.step(&mut self.gba_mmu);
+                let slice_budget = until_event
+                    .saturating_sub(self.gba_mmu.pending_cycles)
+                    .min(budget_rem)
+                    .max(1);
+                let elapsed = self.gba_cpu.run_slice(&mut self.gba_mmu, slice_budget);
+                if elapsed == 0 {
+                    break;
+                }
                 cycles_run += elapsed;
-                instructions_run += 1;
                 self.gba_mmu.pending_cycles += elapsed;
 
                 if self.gba_mmu.pending_cycles >= until_event || self.gba_mmu.io_dirty {
-                    // Only rasterize the final video frame of this tick; intermediate
-                    // fast-forward frames advance timing-only (see `in_final_frames`).
-                    let render_pixels =
-                        is_render_tick && in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+                    let render_pixels = is_render_tick && is_final_frame;
                     let pending = self.gba_mmu.pending_cycles;
                     self.gba_mmu.pending_cycles = 0;
                     let vo = self.video_offset;
@@ -853,14 +857,13 @@ impl Emulator {
                         &mut self.raw_video_buffer[vo..vo + video_len],
                         &mut self.raw_audio_buffer,
                         audio_off,
-                        self.speed,
+                        apu_speed,
                         &mut self.gba_ppu,
                         render_pixels,
                     );
                     // Clear AFTER the flush: IO writes made during the flush itself
                     // (PPU DISPSTAT updates, DMA transfers into IO) need no re-flush.
                     self.gba_mmu.io_dirty = false;
-                    until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, self.speed);
                     // Present only on the VBlank edge (see GBC path) to avoid tearing.
                     if self.gba_ppu.frame_completed {
                         self.gba_ppu.frame_completed = false;
@@ -868,12 +871,22 @@ impl Emulator {
                             self.present_frame();
                         }
                     }
+                    is_final_frame = in_final_frames(cycles_run, base_cycles, cycle_budget, 1);
+                    self.gba_mmu
+                        .apu
+                        .set_skip_audio_mix(is_fast_forward && !is_final_frame);
+                    until_event = self.gba_mmu.cycles_to_next_event(&self.gba_ppu, apu_speed);
+                    if is_fast_forward && !is_final_frame {
+                        let to_audio = audio_start.saturating_sub(cycles_run);
+                        if to_audio > 0 {
+                            until_event = until_event.min(to_audio);
+                        }
+                    }
                 }
             }
 
-            // Drain any leftover cycle debt before this tick returns: the frontend
-            // reads the audio buffer (resampler sample_count) and video state per
-            // tick, so pending cycles must never carry across tick() calls.
+            // Always restore normal audio mixing before draining leftover debt and returning.
+            self.gba_mmu.apu.set_skip_audio_mix(false);
             if self.gba_mmu.pending_cycles > 0 {
                 let pending = self.gba_mmu.pending_cycles;
                 self.gba_mmu.pending_cycles = 0;
@@ -883,7 +896,7 @@ impl Emulator {
                     &mut self.raw_video_buffer[vo..vo + video_len],
                     &mut self.raw_audio_buffer,
                     audio_off,
-                    self.speed,
+                    apu_speed,
                     &mut self.gba_ppu,
                     is_render_tick,
                 );

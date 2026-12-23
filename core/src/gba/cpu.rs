@@ -387,6 +387,177 @@ impl GbaCpu {
         self.pc_modified = false;
     }
 
+    /// Check whether a halted CPU should wake on pending interrupts, reading
+    /// `IE`/`IF` (and the BIOS `IntrWait` flags at `0x0300_7FF8`) directly.
+    #[inline]
+    fn poll_halt_wake(&mut self, mmu: &GbaMmu) {
+        let reg_ie = u32::from(mmu.ie);
+        let reg_if = u32::from(mmu.r_if);
+        let bios_if = if self.intr_wait_flags != 0 {
+            u32::from(u16::from_le_bytes([mmu.iwram[0x7FF8], mmu.iwram[0x7FF9]]))
+        } else {
+            0
+        };
+        if ((reg_if | bios_if) & self.intr_wait_flags) != 0 || (reg_if & reg_ie) != 0 {
+            self.halted = false;
+        }
+    }
+
+    /// Recompute a 1-entry code-page tag for direct safe fetches in `run_slice`.
+    /// Returns `(region_tag, start_addr, end_addr)` where tag is:
+    /// - `8` = ROM (`0x08..=0x0C`, past the RTC header registers `0x0800_00C4..=0xC8`)
+    /// - `3` = IWRAM (`0x0300_0000..=0x03FF_FFFC`)
+    /// - `2` = EWRAM (`0x0200_0000..=0x02FF_FFFC`)
+    /// - `0` = cold fallback (BIOS, VRAM, EEPROM, RTC header range, out-of-bounds ROM)
+    #[inline]
+    fn classify_fetch_region(pc: u32, rom_len: usize) -> (u8, u32, u32) {
+        let region = (pc >> 24) & 0x0F;
+        match region {
+            0x08..=0x0C if rom_len >= 4 => {
+                let base = (pc & 0xFF00_0000) | if region == 0x08 { 0xCC } else { 0 };
+                let end = (pc & 0xFF00_0000).wrapping_add((rom_len - 4) as u32);
+                if pc >= base && pc < end {
+                    (8, base, end)
+                } else {
+                    (0, 0, 0)
+                }
+            }
+            0x03 => (3, pc & 0xFF00_0000, (pc & 0xFF00_0000) | 0x00FF_FFFC),
+            0x02 => (2, pc & 0xFF00_0000, (pc & 0xFF00_0000) | 0x00FF_FFFC),
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// Execute up to `budget` cycles of GBA instructions inside a tight loop,
+    /// stopping early on `mmu.io_dirty`, `self.halted`, or the livelock guard.
+    ///
+    /// Keeps `is_thumb`, a 1-entry safe fetch-region tag, and the slice-invariant
+    /// IRQ assertion state in locals so sequential ROM/IWRAM/EWRAM code bypasses
+    /// full MMU dispatch, per-instruction `bios_protected` updates, and outer
+    /// scheduler checks. Self-modifying code in IWRAM/EWRAM remains coherent
+    /// because fetches read directly from `mmu.iwram`/`mmu.ewram`.
+    pub fn run_slice(&mut self, mmu: &mut GbaMmu, budget: u32) -> u32 {
+        if self.halted {
+            self.poll_halt_wake(mmu);
+            return 1;
+        }
+
+        let mut cycles_run = 0u32;
+        let mut instrs_run = 0u32;
+        let irq_asserted = (mmu.ime & 1) != 0 && (mmu.ie & mmu.r_if) != 0;
+        let rom_len = mmu.rom.len();
+
+        let mut is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+        if self.pc_modified {
+            self.flush_pipeline(mmu);
+            is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+        }
+        let initial_pc = self.registers.gpr[15];
+        let (mut fetch_tag, mut region_start, mut region_end) =
+            Self::classify_fetch_region(initial_pc, rom_len);
+        if fetch_tag != 0 {
+            let instr_size = if is_thumb { 2 } else { 4 };
+            let exec_pc = initial_pc.wrapping_sub(instr_size * 2);
+            mmu.on_fetch_pc(exec_pc < 0x4000);
+        }
+
+        while cycles_run < budget && instrs_run < budget && !mmu.io_dirty && !self.halted {
+            if irq_asserted && (self.registers.cpsr & FLAG_I) == 0 {
+                self.trigger_irq(mmu);
+                cycles_run += 4;
+                break;
+            }
+
+            let pc = self.registers.gpr[15];
+            let inst = self.pipeline[0];
+            self.pipeline[0] = self.pipeline[1];
+
+            let cycles = if is_thumb {
+                let fetch_pc = pc & !1;
+                if fetch_tag != 0 && fetch_pc >= region_start && fetch_pc < region_end {
+                    let off = fetch_pc & 0x00FF_FFFF;
+                    self.pipeline[1] = match fetch_tag {
+                        8 => {
+                            let i = off as usize;
+                            u16::from_le_bytes([mmu.rom[i], mmu.rom[i + 1]]) as u32
+                        }
+                        3 => {
+                            let i = (off & 0x7FFF) as usize;
+                            u16::from_le_bytes([mmu.iwram[i], mmu.iwram[(i + 1) & 0x7FFF]]) as u32
+                        }
+                        _ => {
+                            let i = (off & 0x3_FFFF) as usize;
+                            u16::from_le_bytes([mmu.ewram[i], mmu.ewram[(i + 1) & 0x3_FFFF]]) as u32
+                        }
+                    };
+                } else {
+                    let exec_pc = pc.wrapping_sub(4);
+                    mmu.on_fetch_pc(exec_pc < 0x4000);
+                    self.pipeline[1] = mmu.fetch_halfword(fetch_pc) as u32;
+                    (fetch_tag, region_start, region_end) =
+                        Self::classify_fetch_region(pc, rom_len);
+                }
+                self.execute_thumb(inst as u16, mmu)
+            } else {
+                let fetch_pc = pc & !3;
+                if fetch_tag != 0 && fetch_pc >= region_start && fetch_pc < region_end {
+                    let off = fetch_pc & 0x00FF_FFFF;
+                    self.pipeline[1] = match fetch_tag {
+                        8 => {
+                            let i = off as usize;
+                            u32::from_le_bytes([
+                                mmu.rom[i],
+                                mmu.rom[i + 1],
+                                mmu.rom[i + 2],
+                                mmu.rom[i + 3],
+                            ])
+                        }
+                        3 => {
+                            let i = (off & 0x7FFC) as usize;
+                            u32::from_le_bytes([
+                                mmu.iwram[i],
+                                mmu.iwram[i + 1],
+                                mmu.iwram[i + 2],
+                                mmu.iwram[i + 3],
+                            ])
+                        }
+                        _ => {
+                            let i = (off & 0x3_FFFC) as usize;
+                            u32::from_le_bytes([
+                                mmu.ewram[i],
+                                mmu.ewram[i + 1],
+                                mmu.ewram[i + 2],
+                                mmu.ewram[i + 3],
+                            ])
+                        }
+                    };
+                } else {
+                    let exec_pc = pc.wrapping_sub(8);
+                    mmu.on_fetch_pc(exec_pc < 0x4000);
+                    self.pipeline[1] = mmu.fetch_word(fetch_pc);
+                    (fetch_tag, region_start, region_end) =
+                        Self::classify_fetch_region(pc, rom_len);
+                }
+                self.execute_arm(inst, mmu)
+            };
+
+            cycles_run += cycles;
+            instrs_run += 1;
+
+            if self.pc_modified {
+                self.flush_pipeline(mmu);
+                is_thumb = (self.registers.cpsr & FLAG_T) != 0;
+                let next_pc = self.registers.gpr[15];
+                (fetch_tag, region_start, region_end) =
+                    Self::classify_fetch_region(next_pc, rom_len);
+            } else {
+                self.registers.gpr[15] = pc.wrapping_add(if is_thumb { 2 } else { 4 });
+            }
+        }
+
+        cycles_run
+    }
+
     /// Execute one instruction and return the cycles it consumed.
     ///
     /// Pipeline invariant: while the instruction at address `A` executes,
@@ -397,16 +568,7 @@ impl GbaCpu {
     /// the pipeline from the branch target via `flush_pipeline`.
     pub fn step(&mut self, mmu: &mut GbaMmu) -> u32 {
         if self.halted {
-            let reg_ie = mmu.read_halfword_safe(0x0400_0200) as u32;
-            let reg_if = mmu.read_halfword_safe(0x0400_0202) as u32;
-            let bios_if = if self.intr_wait_flags != 0 {
-                mmu.read_halfword_safe(0x0300_7FF8) as u32
-            } else {
-                0
-            };
-            if ((reg_if | bios_if) & self.intr_wait_flags) != 0 || (reg_if & reg_ie) != 0 {
-                self.halted = false;
-            }
+            self.poll_halt_wake(mmu);
             return 1;
         }
 

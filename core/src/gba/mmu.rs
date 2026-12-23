@@ -195,23 +195,39 @@ impl GbaMmu {
         Some(to_next + (ticks_to_ovf - 1) * prescaler)
     }
 
-    pub fn cycles_to_next_event(&self, ppu: &crate::gba::ppu::GbaPpu, speed: f32) -> u32 {
-        let mut next = ppu.cycles_to_next_boundary();
+    #[inline]
+    fn next_timer_overflow(&self) -> Option<u32> {
+        let mut min_ovf: Option<u32> = None;
         for i in 0..4 {
             if let Some(c) = self.timer_cycles_to_overflow(i) {
-                next = next.min(c);
+                min_ovf = Some(min_ovf.map_or(c, |m| m.min(c)));
             }
         }
-        next = next.min(self.apu.cycles_to_next_frame_seq());
-        let out_hz = self.apu.resampler.output_hz();
-        let cps = if self.last_cps_key == (speed.to_bits(), out_hz.to_bits()) {
-            self.cached_cps
-        } else {
-            ((16_777_216.0 * speed as f64) / out_hz) as u32
-        };
-        next.min(cps.max(1)).max(1)
+        min_ovf
     }
 
+    pub fn cycles_to_next_event(&self, ppu: &crate::gba::ppu::GbaPpu, speed: f32) -> u32 {
+        let mut next = ppu.cycles_to_next_boundary();
+        if let Some(c) = self.next_timer_overflow() {
+            next = next.min(c);
+        }
+        // Only clamp batches to APU frame-sequencer/sample boundaries when audio mixing
+        // is actually active; during fast-forward skipped frames or powered-off sound,
+        // timers and PPU boundaries alone govern observable events.
+        if !self.apu.skip_audio_mix && (self.apu.soundcnt_x & 0x80) != 0 {
+            next = next.min(self.apu.cycles_to_next_frame_seq());
+            let out_hz = self.apu.resampler.output_hz();
+            let cps = if self.last_cps_key == (speed.to_bits(), out_hz.to_bits()) {
+                self.cached_cps
+            } else {
+                ((16_777_216.0 * speed as f64) / out_hz) as u32
+            };
+            next = next.min(cps.max(1));
+        }
+        next.max(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_system_components(
         &mut self,
         elapsed: u32,
@@ -229,22 +245,12 @@ impl GbaMmu {
             self.last_cps_key = key;
         }
 
-        let any_clamp_timer = self
-            .timers
-            .iter()
-            .any(|t| (t.control & 0x0080) != 0 && (t.control & 0x0004) == 0);
-
         let mut remaining = elapsed;
         while remaining > 0 {
-            let mut step = remaining;
-            if any_clamp_timer {
-                for i in 0..4 {
-                    if let Some(c) = self.timer_cycles_to_overflow(i) {
-                        step = step.min(c);
-                    }
-                }
-                step = step.max(1);
-            }
+            let step = match self.next_timer_overflow() {
+                Some(c) => remaining.min(c).max(1),
+                None => remaining,
+            };
 
             // APU strictly before timers so overflow pops take effect on the overflow cycle.
             self.apu.tick(step, audio_buf, audio_off, speed);
@@ -720,31 +726,47 @@ impl GbaMmu {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn contiguous(&self, addr: u32, n: u32) -> Option<&[u8]> {
+        let region = (addr >> 24) & 0x0F;
         let off = addr & 0x00FF_FFFF;
-        match (addr >> 24) & 0x0F {
-            0x02 => mirrored_pow2(&self.ewram, off, 0x3_FFFF, n),
+        match region {
+            0x08..=0x0C => {
+                if off > 0xC8 || region != 0x08 || !(addr == 0x0800_00C4 || addr == 0x0800_00C6 || addr == 0x0800_00C8) {
+                    let start = off as usize;
+                    self.rom.get(start..start + n as usize)
+                } else {
+                    None
+                }
+            }
             0x03 => mirrored_pow2(&self.iwram, off, 0x7FFF, n),
+            0x02 => mirrored_pow2(&self.ewram, off, 0x3_FFFF, n),
             0x05 => mirrored_pow2(&self.palette_ram, off, 0x3FF, n),
             0x06 => {
                 let o = vram_offset(off);
                 if o + n as usize <= 0x1_8000 { self.vram.get(o..o + n as usize) } else { None }
             }
             0x07 => mirrored_pow2(&self.oam, off, 0x3FF, n),
-            0x08..=0x0D if !self.is_eeprom_addr(addr) && !(addr == 0x0800_00C4 || addr == 0x0800_00C6 || addr == 0x0800_00C8) => {
-                self.rom.get(off as usize..(off as usize) + n as usize)
-            }
+            0x0D => self.contiguous_rom_cold(addr, off, n),
             _ => None,
         }
     }
 
-    #[inline]
+    #[inline(never)]
+    fn contiguous_rom_cold(&self, addr: u32, off: u32, n: u32) -> Option<&[u8]> {
+        if self.is_eeprom_addr(addr) {
+            return None;
+        }
+        let start = off as usize;
+        self.rom.get(start..start + n as usize)
+    }
+
+    #[inline(always)]
     fn contiguous_mut(&mut self, addr: u32, n: u32) -> Option<&mut [u8]> {
         let off = addr & 0x00FF_FFFF;
         match (addr >> 24) & 0x0F {
-            0x02 => mirrored_pow2_mut(&mut self.ewram, off, 0x3_FFFF, n),
             0x03 => mirrored_pow2_mut(&mut self.iwram, off, 0x7FFF, n),
+            0x02 => mirrored_pow2_mut(&mut self.ewram, off, 0x3_FFFF, n),
             0x05 => mirrored_pow2_mut(&mut self.palette_ram, off, 0x3FF, n),
             0x06 => {
                 let o = vram_offset(off);
@@ -872,7 +894,12 @@ impl GbaMmu {
 
     pub fn reset_sound_registers(&mut self) {
         self.io[0x60..0xB0].fill(0);
+        // Preserve the host output sample rate across BIOS RegisterRamReset (SWI 0x01)
+        // so games like Pokemon Emerald do not silently revert 48 kHz back to 44.1 kHz.
+        let out_hz = self.apu.resampler.output_hz().round() as u32;
         self.apu = GbaApu::new();
+        self.apu.resampler.set_output_rate(out_hz);
+        self.last_cps_key = (0, 0);
         self.io[0x88] = 0x00;
         self.io[0x89] = 0x02;
     }
@@ -1123,5 +1150,15 @@ mod tests {
         mmu.timers[0].counter = 0x1234;
         mmu.write_byte(0x04000102, 0xC0);
         assert_eq!(mmu.timers[0].counter, 0x1234);
+    }
+
+    #[test]
+    fn reset_sound_registers_preserves_output_sample_rate() {
+        let mut mmu = GbaMmu::new(vec![]);
+        mmu.apu.resampler.set_output_rate(48_000);
+        mmu.last_cps_key = (1.0f32.to_bits(), 48_000.0f64.to_bits());
+        mmu.reset_sound_registers();
+        assert_eq!(mmu.apu.resampler.output_hz(), 48_000.0);
+        assert_eq!(mmu.last_cps_key, (0, 0));
     }
 }

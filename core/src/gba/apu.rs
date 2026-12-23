@@ -4,6 +4,8 @@ use crate::psg::{
 };
 
 const FIFO_LEN: usize = 32;
+const _: () = assert!(FIFO_LEN.is_power_of_two());
+const FIFO_MASK: usize = FIFO_LEN - 1;
 const SOUNDCNT_H_HI_FIFO_A_RESET: u8 = 0x08;
 const SOUNDCNT_H_HI_FIFO_B_RESET: u8 = 0x80;
 const SOUNDBIAS_LEVEL_MASK: u16 = 0x03FF;
@@ -45,9 +47,9 @@ impl SoundFifo {
     #[inline]
     pub fn push(&mut self, val: i8) {
         if self.count < FIFO_LEN {
-            let at = self.write_ptr % FIFO_LEN;
+            let at = self.write_ptr & FIFO_MASK;
             self.buffer[at] = val;
-            self.write_ptr = (at + 1) % FIFO_LEN;
+            self.write_ptr = (at + 1) & FIFO_MASK;
             self.count += 1;
         }
     }
@@ -55,9 +57,9 @@ impl SoundFifo {
     #[inline]
     pub fn pop(&mut self) -> Option<i8> {
         if self.count > 0 {
-            let at = self.read_ptr % FIFO_LEN;
+            let at = self.read_ptr & FIFO_MASK;
             let val = self.buffer[at];
-            self.read_ptr = (at + 1) % FIFO_LEN;
+            self.read_ptr = (at + 1) & FIFO_MASK;
             self.count -= 1;
             Some(val)
         } else {
@@ -87,6 +89,8 @@ pub struct GbaApu {
     pub cycles_since_overflow_b: u32,
     pub overflow_period_a: u32,
     pub overflow_period_b: u32,
+    inv_period_a: f32,
+    inv_period_b: f32,
 
     pub soundcnt_h: u16,
     pub soundcnt_x: u16,
@@ -137,6 +141,8 @@ impl GbaApu {
             cycles_since_overflow_b: 0,
             overflow_period_a: 0,
             overflow_period_b: 0,
+            inv_period_a: 0.0,
+            inv_period_b: 0.0,
             soundcnt_h: 0,
             soundcnt_x: 0x80,
             soundbias: SOUNDBIAS_DEFAULT,
@@ -280,10 +286,20 @@ impl GbaApu {
         }
     }
 
+    #[inline]
+    fn set_overflow_period(period: &mut u32, inv: &mut f32, value: u32) {
+        *period = value;
+        *inv = if value == 0 { 0.0 } else { 1.0 / value as f32 };
+    }
+
     pub fn on_timer_overflow(&mut self, timer_index: usize) {
         let timer_a = ((self.soundcnt_h & 0x0400) != 0) as usize;
         if timer_index == timer_a {
-            self.overflow_period_a = self.cycles_since_overflow_a.max(1);
+            Self::set_overflow_period(
+                &mut self.overflow_period_a,
+                &mut self.inv_period_a,
+                self.cycles_since_overflow_a.max(1),
+            );
             self.cycles_since_overflow_a = 0;
             self.prev_sample_a = self.current_sample_a;
             if let Some(v) = self.fifo_a.pop() {
@@ -296,7 +312,11 @@ impl GbaApu {
 
         let timer_b = ((self.soundcnt_h & 0x4000) != 0) as usize;
         if timer_index == timer_b {
-            self.overflow_period_b = self.cycles_since_overflow_b.max(1);
+            Self::set_overflow_period(
+                &mut self.overflow_period_b,
+                &mut self.inv_period_b,
+                self.cycles_since_overflow_b.max(1),
+            );
             self.cycles_since_overflow_b = 0;
             self.prev_sample_b = self.current_sample_b;
             if let Some(v) = self.fifo_b.pop() {
@@ -319,14 +339,14 @@ impl GbaApu {
     }
 
     #[inline]
-    fn reset_ds_pair(prev: &mut i8, cur: &mut i8, age: &mut u32, period: &mut u32) {
+    fn reset_ds_pair(prev: &mut i8, cur: &mut i8, age: &mut u32, period: &mut u32, inv: &mut f32) {
         let frozen = Self::ds_ramp(*prev, *cur, *age, *period)
             .round()
             .clamp(-128.0, 127.0) as i8;
         *prev = frozen;
         *cur = frozen;
         *age = 0;
-        *period = 0;
+        Self::set_overflow_period(period, inv, 0);
     }
 
     pub fn reset_ds_a_interpolation(&mut self) {
@@ -335,6 +355,7 @@ impl GbaApu {
             &mut self.current_sample_a,
             &mut self.cycles_since_overflow_a,
             &mut self.overflow_period_a,
+            &mut self.inv_period_a,
         );
     }
 
@@ -344,6 +365,7 @@ impl GbaApu {
             &mut self.current_sample_b,
             &mut self.cycles_since_overflow_b,
             &mut self.overflow_period_b,
+            &mut self.inv_period_b,
         );
     }
 
@@ -438,8 +460,22 @@ impl GbaApu {
 
     fn current_mix(&self, ds_mid: u32) -> (f32, f32) {
         let h = self.soundcnt_h;
-        let inv_a = if self.overflow_period_a == 0 { 0.0 } else { 1.0 / self.overflow_period_a as f32 };
-        let inv_b = if self.overflow_period_b == 0 { 0.0 } else { 1.0 / self.overflow_period_b as f32 };
+        // Re-sync cached reciprocals only if an external path (e.g., savestate restore)
+        // mutated `overflow_period_*` directly without going through `set_overflow_period`.
+        let inv_a = if self.overflow_period_a == 0 {
+            0.0
+        } else if self.inv_period_a != 0.0 {
+            self.inv_period_a
+        } else {
+            1.0 / self.overflow_period_a as f32
+        };
+        let inv_b = if self.overflow_period_b == 0 {
+            0.0
+        } else if self.inv_period_b != 0.0 {
+            self.inv_period_b
+        } else {
+            1.0 / self.overflow_period_b as f32
+        };
 
         let ds_val = |prev: i8, cur: i8, age: u32, inv_p: f32, vol_100: bool| -> f32 {
             let raw = if inv_p == 0.0 {
